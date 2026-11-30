@@ -198,6 +198,42 @@ rustOnly("@ailu-ai/graph-sdk governance — a governed resume needs the engine's
     ]);
   });
 
+  it("resumes a run whose tool was sent back for changes, with the comment, and runs nothing (ADR 0061)", async () => {
+    const engine = new InMemoryApprovalEngine();
+    const { state, request } = await suspendedForRefund(engine, "run_gov_changes");
+    await engine.requestChanges(request.id, "alice", "Refund 40, not 400.");
+    const resumed = await resumeCatalogGraph(catalogGatedGraph(), state, {
+      approvalEngine: engine,
+      changeRequests: [
+        { name: "refund", requestedBy: "assistant", resolvedBy: "alice", comment: "Refund 40, not 400." }
+      ]
+    });
+    expect(["suspended", "completed"]).toContain(resumed.status);
+    expect((await engine.getById(request.id))?.status).toBe("changes_requested");
+    const pending = await engine.getPending("run_gov_changes" as never);
+    expect(pending.every((next) => next.id !== request.id)).toBe(true);
+  });
+
+  it("refuses a resume that drops or alters the reviewer's change request (ADR 0061)", async () => {
+    const engine = new InMemoryApprovalEngine();
+    const { state, request } = await suspendedForRefund(engine, "run_gov_changes_dropped");
+    await engine.requestChanges(request.id, "alice", "Refund 40, not 400.");
+    const dropped = await resumeCatalogGraph(catalogGatedGraph(), state, {
+      approvalEngine: engine
+    }).catch((error: unknown) => error);
+    expect(dropped).toMatchObject({ code: "AILU_APPROVAL_NOT_GRANTED" });
+    expect((dropped as { problems: string[] }).problems).toEqual([
+      `request ${request.id} (tool:refund) was sent back for changes, but the resume does not carry them`
+    ]);
+    const altered = await resumeCatalogGraph(catalogGatedGraph(), state, {
+      approvalEngine: engine,
+      changeRequests: [
+        { name: "refund", requestedBy: "assistant", resolvedBy: "alice", comment: "Refund 4 000." }
+      ]
+    }).catch((error: unknown) => error);
+    expect(altered).toMatchObject({ code: "AILU_APPROVAL_NOT_GRANTED" });
+  });
+
   it("refuses a grant that names another approver than the engine recorded", async () => {
     const engine = new InMemoryApprovalEngine();
     const { state, request } = await suspendedForRefund(engine, "run_gov_other_approver");

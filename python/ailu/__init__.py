@@ -894,6 +894,7 @@ class GraphRunner:
         state: Mapping[str, Any],
         *,
         approved_tools: Optional[List[Mapping[str, Any]]] = None,
+        change_requests: Optional[List[Mapping[str, Any]]] = None,
         is_cancelled: Optional[Callable[[], bool]] = None,
         checkpointer: Optional[Checkpointer] = None,
     ) -> Dict[str, Any]:
@@ -902,12 +903,16 @@ class GraphRunner:
         Args:
             state: The suspended run's state.
             approved_tools: Tools to unlock, as for :meth:`approve_and_resume`.
+            change_requests: Tools sent back to their agent (ADR 0061),
+                ``[{"name", "requestedBy", "resolvedBy", "comment"}]``.
             is_cancelled: As for :meth:`run`.
             checkpointer: As for :meth:`run`.
         """
         spec = {**self._base, "state": dict(state)}
         if approved_tools:
             spec["approvedTools"] = [dict(tool) for tool in approved_tools]
+        if change_requests:
+            spec["changeRequests"] = [dict(change) for change in change_requests]
         return self._call(_native.engine_resume, spec, is_cancelled, checkpointer)
 
     def approve_and_resume(
@@ -1183,6 +1188,7 @@ class InMemoryApprovalEngine:
             "status": "pending",
             "resolved_by": None,
             "rejection_reason": None,
+            "change_request": None,
         }
         self._requests[stored["id"]] = stored
         return dict(stored)
@@ -1192,6 +1198,14 @@ class InMemoryApprovalEngine:
 
     def reject(self, request_id: str, resolved_by: str, reason: str) -> Dict[str, Any]:
         return self._resolve(request_id, resolved_by, "rejected", reason)
+
+    def request_changes(self, request_id: str, resolved_by: str, comment: str) -> Dict[str, Any]:
+        """Send the request back to its agent with ``comment`` (ADR 0061)."""
+        if not comment.strip():
+            raise ValueError(f"a change request on {request_id!r} needs a comment")
+        resolved = self._resolve(request_id, resolved_by, "changes_requested", None)
+        self._requests[request_id]["change_request"] = comment
+        return {**resolved, "change_request": comment}
 
     def get_pending(self, run_id: Optional[str] = None) -> List[Dict[str, Any]]:
         return [
@@ -1275,6 +1289,7 @@ def _ensure_approvals_granted(
     state: Mapping[str, Any],
     engine: ApprovalEngine,
     approved_tools: List[Mapping[str, Any]],
+    change_requests: Optional[List[Mapping[str, Any]]] = None,
 ) -> None:
     """Refuse a resume the engine has not authorized; the approval engine is only read."""
     refusal = json.loads(
@@ -1298,6 +1313,11 @@ def _ensure_approvals_granted(
                 "subject": stored.get("subject"),
                 "requestedBy": stored.get("requested_by"),
                 "resolvedBy": stored.get("resolved_by"),
+                **(
+                    {"changeRequest": stored["change_request"]}
+                    if stored.get("change_request") is not None
+                    else {}
+                ),
             }
         )
     problems = json.loads(
@@ -1308,6 +1328,7 @@ def _ensure_approvals_granted(
                     "subgraphs": subgraphs,
                     "state": dict(state),
                     "approvedTools": [dict(tool) for tool in approved_tools],
+                    "changeRequests": [dict(change) for change in change_requests or []],
                     "approvals": approvals,
                 }
             )
@@ -1505,6 +1526,7 @@ def resume_catalog_graph(
     state: Mapping[str, Any],
     *,
     approved_tools: Optional[List[Mapping[str, Any]]] = None,
+    change_requests: Optional[List[Mapping[str, Any]]] = None,
     nodes: Optional[Mapping[str, HostNode]] = None,
     tools: Optional[Mapping[str, Callable[[Any], Any]]] = None,
     subgraphs: Optional[List[Mapping[str, Any]]] = None,
@@ -1522,7 +1544,10 @@ def resume_catalog_graph(
     Pass the same ``nodes``, ``tools`` and ``subgraphs`` as the run: they are
     code, not state. ``approved_tools`` (``[{"name", "requestedBy",
     "resolvedBy"}]``) unlocks tools a person approved; the engine refuses a
-    grant whose approver is empty or requested it. Other arguments as for
+    grant whose approver is empty or requested it. ``change_requests``
+    (``[{"name", "requestedBy", "resolvedBy", "comment"}]``, ADR 0061) sends
+    tools back to their agent: its next call of the tool gets the comment
+    instead of running, once. Other arguments as for
     :func:`run_catalog_graph`.
 
     With ``approval_engine``, the resume first checks it and raises
@@ -1538,7 +1563,7 @@ def resume_catalog_graph(
     children = _children(subgraphs)
     if approval_engine is not None:
         _ensure_approvals_granted(
-            definition, children, state, approval_engine, approved_tools or []
+            definition, children, state, approval_engine, approved_tools or [], change_requests
         )
     runner = _catalog_runner(
         definition,
@@ -1554,6 +1579,7 @@ def resume_catalog_graph(
     outcome = runner.resume(
         state,
         approved_tools=approved_tools,
+        change_requests=change_requests,
         is_cancelled=is_cancelled,
         checkpointer=checkpointer,
     )

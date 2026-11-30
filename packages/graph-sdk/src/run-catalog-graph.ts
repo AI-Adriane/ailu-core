@@ -56,6 +56,7 @@ import {
   rustEngineAvailable,
   tryCreateRustRunner,
   type ApprovedToolWire,
+  type ChangeRequestWire,
   type AsyncNodeFn,
   type RustRunnerParts
 } from "./rust-engine.js";
@@ -366,6 +367,7 @@ type ResumeCatalogOptions = Pick<
 > & {
   /** Prior grants to verify against the approval reader and return to Rust. */
   approvedTools?: ApprovedToolWire[];
+  changeRequests?: ChangeRequestWire[];
 } & (
     | (LegacyCatalogPersistence & { approvalEngine?: ApprovalEngine })
     | (ProtectedCatalogPersistence & { approvalEngine: ApprovalReader })
@@ -639,6 +641,7 @@ export const resumeCatalogGraph = async (
   if (persistence !== undefined) requireProtectedPersistence();
   let approvalReader: ApprovalReader | undefined = options.approvalEngine;
   let approvedTools = options.approvedTools ?? [];
+  const changeRequests = structuredClone(options.changeRequests ?? []);
   if (persistence !== undefined) {
     const getById = approvalReader?.getById;
     if (typeof getById !== "function") {
@@ -666,7 +669,7 @@ export const resumeCatalogGraph = async (
           state,
           approvalReader,
           approvedTools,
-          options.subgraphs
+          options.subgraphs, changeRequests
         );
   const runner = tryCreateRustRunner<ChannelValues>(
     assembleParts(
@@ -881,7 +884,7 @@ const ensureApprovalsGranted = async (
   state: GraphState,
   engine: ApprovalReader,
   approvedTools: ApprovedToolWire[],
-  subgraphs: GraphDefinition[] | undefined
+  subgraphs: GraphDefinition[] | undefined, changeRequests: ChangeRequestWire[]
 ): Promise<Record<string, unknown>> => {
   const { refusal } = engineApprovalPlan({ graph: definition, subgraphs: subgraphs ?? [], state });
   if (refusal !== undefined) {
@@ -899,7 +902,8 @@ const ensureApprovalsGranted = async (
             status: request.status,
             subject: structuredClone(request.subject),
             requestedBy: request.requestedBy,
-            resolvedBy: request.resolvedBy
+            resolvedBy: request.resolvedBy,
+            ...(request.changeRequest !== undefined ? { changeRequest: request.changeRequest } : {})
           };
   }
   const problems = engineResumeProblems({
@@ -907,6 +911,7 @@ const ensureApprovalsGranted = async (
     subgraphs: subgraphs ?? [],
     state,
     approvedTools,
+    changeRequests,
     approvals
   });
   if (problems.length > 0) {

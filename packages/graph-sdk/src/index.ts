@@ -195,7 +195,7 @@ export type {
 } from "./observability.js";
 // The approve/resume provenance wire shape `{ name, requestedBy, resolvedBy }` the Rust
 // guard-rail validates — the control plane builds it from ApprovalEngine decisions.
-export type { ApprovedToolWire } from "./rust-engine.js";
+export type { ApprovedToolWire, ChangeRequestWire } from "./rust-engine.js";
 
 // Execute a *catalog* graph (a plain GraphDefinition whose nodes carry the shared
 // `node.metadata.component` / `node.metadata.agent` carrier) on the Rust engine. This

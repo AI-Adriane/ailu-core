@@ -1097,6 +1097,47 @@ def test_a_rejected_tool_refuses_the_resume():
     assert refunds == []
 
 
+def test_a_tool_sent_back_for_changes_resumes_with_the_comment_and_runs_nothing():
+    # ADR 0061: the resume must carry the reviewer's comment; nothing runs on it.
+    _force_mock_env()
+    engine = ailu.InMemoryApprovalEngine()
+    refunds = []
+    assistant = {
+        **_ASSISTANT,
+        "metadata": {
+            "agent": {
+                "toolNames": ["refund"],
+                "approvalToolNames": ["refund"],
+                "suspendForApproval": True,
+                "outputChannel": "answer",
+            }
+        },
+    }
+    graph = _catalog_graph([assistant])
+    tools = {"refund": lambda tool_input: refunds.append(tool_input) or {"ok": True}}
+    paused = ailu.run_catalog_graph(graph, tools=tools, approval_engine=engine)
+    [pending] = engine.get_pending(paused["state"]["runId"])
+    engine.request_changes(pending["id"], "alice", "Refund 40, not 400.")
+    assert _refused(
+        lambda: ailu.resume_catalog_graph(
+            graph, paused["state"], tools=tools, approval_engine=engine
+        )
+    ) == [
+        f"request {pending['id']} (tool:refund) was sent back for changes, but the resume does not carry them"
+    ]
+    change = {
+        "name": "refund",
+        "requestedBy": "assistant",
+        "resolvedBy": "alice",
+        "comment": "Refund 40, not 400.",
+    }
+    resumed = ailu.resume_catalog_graph(
+        graph, paused["state"], tools=tools, approval_engine=engine, change_requests=[change]
+    )
+    assert resumed["status"] in ("suspended", "completed")
+    assert refunds == []
+
+
 def test_a_conditioned_tool_is_gated_per_call_and_its_grant_is_that_call():
     # ADR 0046: the mock calls `refund` with `{}` — `amount` is missing, so the gate opens
     # (fail-closed), files the call's key, input and what crossed; a name grant unlocks
