@@ -211,7 +211,14 @@ rustOnly("@ailu-ai/graph-sdk governance — a governed resume needs the engine's
     expect(["suspended", "completed"]).toContain(resumed.status);
     expect((await engine.getById(request.id))?.status).toBe("changes_requested");
     const pending = await engine.getPending("run_gov_changes" as never);
-    expect(pending.every((next) => next.id !== request.id)).toBe(true);
+    if (resumed.status === "suspended") {
+      // The agent proposed again: a new request, stashed in place of the answered one.
+      expect(pending).toHaveLength(1);
+      expect(pending[0]!.id).not.toBe(request.id);
+      expect(resumed.state.channels[APPROVAL_IDS_CHANNEL]).toEqual([pending[0]!.id]);
+    } else {
+      expect(pending).toEqual([]);
+    }
   });
 
   it("refuses a resume that drops or alters the reviewer's change request (ADR 0061)", async () => {

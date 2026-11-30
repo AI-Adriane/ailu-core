@@ -648,6 +648,14 @@ fn waits_on_a_granted_call(graph: &Value, subgraphs: &[Value], state: &Value) ->
             })
 }
 
+/// Whether the resume that produced `state` carried change requests (ADR 0061).
+fn sends_changes_back(state: &Value) -> bool {
+    channels_of(state)
+        .and_then(|channels| channels.get(ailu_graph_runtime::CHANGE_REQUESTS_CHANNEL))
+        .and_then(Value::as_array)
+        .is_some_and(|changes| !changes.is_empty())
+}
+
 /// Whether a state waits at a human gate — its own, or any descendant's.
 fn waits_at_a_gate(graph: &Value, subgraphs: &[Value], state: &Value) -> bool {
     needs_approval_check(state)
@@ -695,6 +703,9 @@ pub fn filing_plan(input: &FilingInput) -> FilingPlan {
             // call waits on a new decision (ADR 0051 review R1).
             || (is_suspended(&input.state)
                 && waits_on_a_granted_call(&input.graph, subgraphs, &input.state))
+            // ADR 0061: a resume that sent a tool back for changes made the agent propose again:
+            // even the very same call is a new proposal, decided again.
+            || (is_suspended(&input.state) && sends_changes_back(&input.state))
     });
     let refusal = if needs_approval_check(&input.state) {
         refusal_of(&input.graph, subgraphs, &input.state)
@@ -1141,6 +1152,33 @@ mod tests {
             check_changes(waiting_on_refund(), sent_back("approved", None), unknown),
             vec!["tool 'refund' has no request sent back for these changes by 'alice' in the approval engine".to_owned()]
         );
+    }
+
+    #[test]
+    fn the_same_call_proposed_again_after_changes_is_filed_again() {
+        // ADR 0061: the agent may propose the very call it was sent back on; the request it
+        // answered is resolved, so the new proposal needs a new request.
+        let previous = waiting_on_refund();
+        let mut again = waiting_on_refund();
+        again["channels"]["__changeRequests"] =
+            json!([{ "name": "refund", "comment": "Refund 40." }]);
+        let plan = filing_plan(&FilingInput {
+            graph: gated_agent(),
+            subgraphs: None,
+            state: again,
+            previous_state: Some(previous.clone()),
+        });
+        assert!(plan.clear_approval_ids);
+        assert_eq!(plan.requests.len(), 1);
+        assert_eq!(plan.requests[0].subject.description, "tool:refund");
+        let unchanged = filing_plan(&FilingInput {
+            graph: gated_agent(),
+            subgraphs: None,
+            state: previous.clone(),
+            previous_state: Some(previous),
+        });
+        assert!(!unchanged.clear_approval_ids);
+        assert!(unchanged.requests.is_empty());
     }
 
     #[test]

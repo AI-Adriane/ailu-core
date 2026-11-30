@@ -1136,6 +1136,11 @@ def test_a_tool_sent_back_for_changes_resumes_with_the_comment_and_runs_nothing(
     )
     assert resumed["status"] in ("suspended", "completed")
     assert refunds == []
+    if resumed["status"] == "suspended":
+        # The agent proposed again: a new request, stashed in place of the answered one.
+        [again] = engine.get_pending(paused["state"]["runId"])
+        assert again["id"] != pending["id"]
+        assert resumed["state"]["channels"]["__approvalIds"] == [again["id"]]
 
 
 def test_a_conditioned_tool_is_gated_per_call_and_its_grant_is_that_call():
