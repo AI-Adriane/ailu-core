@@ -123,6 +123,22 @@ describe("approval attestation", () => {
     expect(verifyChain([first, orphan])).toBe(false);
   });
 
+  it("signs a change request by the hash of its comment only (ADR 0061)", () => {
+    const attestor = new Ed25519Attestor();
+    const record = attestor.attest(
+      resolved({ status: "changes_requested", changeRequest: "Refund 40, not 400." })
+    );
+
+    expect(record.status).toBe("changes_requested");
+    expect(record.changeRequestSha256).toBe(
+      "e81871c6626bb79d03caaebe0323e313c2a75f686521044890a277110184d9cc"
+    );
+    expect(JSON.stringify(record)).not.toContain("Refund 40");
+    expect(verifyAttestation(record)).toBe(true);
+    expect(verifyAttestation({ ...record, changeRequestSha256: "0".repeat(64) })).toBe(false);
+    expect(attestor.attest(resolved())).not.toHaveProperty("changeRequestSha256");
+  });
+
   it("refuses to attest a pending approval", () => {
     const attestor = new Ed25519Attestor();
     expect(() => attestor.attest(resolved({ status: "pending", resolvedBy: undefined }))).toThrow();

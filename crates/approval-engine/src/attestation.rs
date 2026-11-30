@@ -403,7 +403,7 @@ mod tests {
         assert_eq!(record.view.status, "changes_requested");
         assert_eq!(
             record.view.change_request_sha256.as_deref(),
-            Some(sha256_hex("Refund 40, not 400.").as_str())
+            Some("e81871c6626bb79d03caaebe0323e313c2a75f686521044890a277110184d9cc")
         );
         let wire = serde_json::to_string(&record).unwrap();
         assert!(!wire.contains("Refund 40"), "the comment is never signed in clear");

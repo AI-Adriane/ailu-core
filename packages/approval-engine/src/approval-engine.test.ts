@@ -4,6 +4,7 @@ import type { ArtifactRef } from "@ailu-ai/artifact-store";
 
 import {
   ApprovalAlreadyResolvedError,
+  ApprovalEmptyChangeRequestError,
   ApprovalSelfApprovalError
 } from "./errors.js";
 import { InMemoryApprovalEngine } from "./in-memory-approval-engine.js";
@@ -58,6 +59,34 @@ describe("InMemoryApprovalEngine", () => {
 
     expect(resolved.status).toBe("rejected");
     expect(resolved.rejectionReason).toBe("Missing business context");
+  });
+
+  it("requestChanges resolves the approval with the comment (ADR 0061)", async () => {
+    const engine = new InMemoryApprovalEngine();
+    const approval = await engine.request({ runId, nodeId, requestedBy: "node:agent-review", subject });
+
+    const resolved = await engine.requestChanges(approval.id, "user:bob", "Refund 40, not 400.");
+
+    expect(resolved.status).toBe("changes_requested");
+    expect(resolved.changeRequest).toBe("Refund 40, not 400.");
+    expect(resolved.rejectionReason).toBeUndefined();
+    expect(await engine.getPending(runId)).toEqual([]);
+    await expect(engine.approve(approval.id, "user:carol")).rejects.toBeInstanceOf(
+      ApprovalAlreadyResolvedError
+    );
+  });
+
+  it("requestChanges needs a comment and another principal", async () => {
+    const engine = new InMemoryApprovalEngine();
+    const approval = await engine.request({ runId, nodeId, requestedBy: "node:agent-review", subject });
+
+    await expect(engine.requestChanges(approval.id, "user:bob", "  ")).rejects.toBeInstanceOf(
+      ApprovalEmptyChangeRequestError
+    );
+    await expect(
+      engine.requestChanges(approval.id, "node:agent-review", "Smaller amount.")
+    ).rejects.toBeInstanceOf(ApprovalSelfApprovalError);
+    expect((await engine.getById(approval.id))?.status).toBe("pending");
   });
 
   it("self-approval throws ApprovalSelfApprovalError", async () => {

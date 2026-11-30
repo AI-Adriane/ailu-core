@@ -20,3 +20,10 @@ export class ApprovalNotFoundError extends Error {
     this.name = "ApprovalNotFoundError";
   }
 }
+
+export class ApprovalEmptyChangeRequestError extends Error {
+  public constructor(approvalId: ApprovalId) {
+    super(`A change request on approval '${String(approvalId)}' needs a comment.`);
+    this.name = "ApprovalEmptyChangeRequestError";
+  }
+}

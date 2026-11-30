@@ -4,6 +4,7 @@ import type { ApprovalEngine, RequestApprovalParams } from "./interfaces.js";
 import type { ApprovalId, ApprovalRequest } from "./types.js";
 import {
   ApprovalAlreadyResolvedError,
+  ApprovalEmptyChangeRequestError,
   ApprovalNotFoundError,
   ApprovalSelfApprovalError
 } from "./errors.js";
@@ -56,6 +57,30 @@ export class InMemoryApprovalEngine implements ApprovalEngine {
       resolvedBy,
       resolvedAt: new Date(),
       rejectionReason: reason
+    };
+
+    this.approvals.set(id, resolved);
+    return resolved;
+  }
+
+  public async requestChanges(
+    id: ApprovalId,
+    resolvedBy: string,
+    comment: string
+  ): Promise<ApprovalRequest> {
+    const approval = this.getOrThrow(id);
+    if (comment.trim().length === 0) {
+      throw new ApprovalEmptyChangeRequestError(id);
+    }
+    this.ensureCanResolve(approval, resolvedBy);
+
+    const resolved: ApprovalRequest = {
+      ...approval,
+      status: "changes_requested",
+      resolvedBy,
+      resolvedAt: new Date(),
+      rejectionReason: undefined,
+      changeRequest: comment
     };
 
     this.approvals.set(id, resolved);
