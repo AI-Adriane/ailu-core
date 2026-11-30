@@ -762,6 +762,12 @@ pub fn resume_problems(input: &ResumeCheckInput) -> Vec<String> {
                     grant.name
                 )
             })
+            .chain(input.change_requests.iter().map(|change| {
+                format!(
+                    "tool '{}' is sent back for changes, but the run is not suspended: it waits on no approval",
+                    change.name
+                )
+            }))
             .collect();
     }
     let subgraphs = input.subgraphs.as_deref().unwrap_or_default();
@@ -1134,6 +1140,18 @@ mod tests {
         assert_eq!(
             check_changes(waiting_on_refund(), sent_back("approved", None), unknown),
             vec!["tool 'refund' has no request sent back for these changes by 'alice' in the approval engine".to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_change_request_needs_a_suspended_run() {
+        let mut state = waiting_on_refund();
+        state["status"] = json!("completed");
+        let invented = json!([{ "name": "refund", "requestedBy": "assistant", "resolvedBy": "alice",
+                                "comment": "Refund 40." }]);
+        assert_eq!(
+            check_changes(state, json!({}), invented),
+            vec!["tool 'refund' is sent back for changes, but the run is not suspended: it waits on no approval".to_owned()]
         );
     }
 
