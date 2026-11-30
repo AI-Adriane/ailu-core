@@ -4,7 +4,7 @@ import type { ArtifactRef } from "@ailu-ai/artifact-store";
 
 import {
   ApprovalAlreadyResolvedError,
-  ApprovalEmptyChangeRequestError,
+  ApprovalInvalidChangeRequestError,
   ApprovalSelfApprovalError
 } from "./errors.js";
 import { InMemoryApprovalEngine } from "./in-memory-approval-engine.js";
@@ -81,8 +81,11 @@ describe("InMemoryApprovalEngine", () => {
     const approval = await engine.request({ runId, nodeId, requestedBy: "node:agent-review", subject });
 
     await expect(engine.requestChanges(approval.id, "user:bob", "  ")).rejects.toBeInstanceOf(
-      ApprovalEmptyChangeRequestError
+      ApprovalInvalidChangeRequestError
     );
+    await expect(
+      engine.requestChanges(approval.id, "user:bob", "x".repeat(2001))
+    ).rejects.toBeInstanceOf(ApprovalInvalidChangeRequestError);
     await expect(
       engine.requestChanges(approval.id, "node:agent-review", "Smaller amount.")
     ).rejects.toBeInstanceOf(ApprovalSelfApprovalError);

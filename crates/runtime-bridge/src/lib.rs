@@ -15,7 +15,7 @@ use ailu_agents_core::{
     SkillMiddleware, StructuredOutputMiddleware, TerseMiddleware, ToolDefinition,
     APPROVED_TOOLS_CHANNEL, CHANGE_REQUESTS_CHANNEL, DEFAULT_AGENT_OUTPUT_CHANNEL,
 };
-use ailu_approval_engine::ApprovalError;
+use ailu_approval_engine::{ApprovalError, MAX_CHANGE_REQUEST_CHARS};
 use ailu_artifact_store::{ArtifactId, ArtifactStore, InMemoryArtifactStore};
 use ailu_components::ComponentRegistry;
 use ailu_fs_backend::{
@@ -813,9 +813,6 @@ fn validate_approved_tools(tools: &[ApprovedTool]) -> BridgeResult<Vec<String>> 
     names.dedup();
     Ok(names)
 }
-
-/// The longest comment a change request may carry into the agent's conversation (ADR 0061).
-const MAX_CHANGE_REQUEST_CHARS: usize = 2_000;
 
 /// Validate the change requests of a resume (ADR 0061) and write them into
 /// `__changeRequests`, sorted by tool; with none, remove the channel. Same provenance rule as a

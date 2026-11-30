@@ -794,6 +794,12 @@ pub fn resume_problems(input: &ResumeCheckInput) -> Vec<String> {
                 grant.name
             )
         }));
+        problems.extend(input.change_requests.iter().map(|change| {
+            format!(
+                "tool '{}' is sent back for changes, but the run filed no approval request it could answer",
+                change.name
+            )
+        }));
         return problems;
     }
 
@@ -1128,6 +1134,20 @@ mod tests {
         assert_eq!(
             check_changes(waiting_on_refund(), sent_back("approved", None), unknown),
             vec!["tool 'refund' has no request sent back for these changes by 'alice' in the approval engine".to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_change_request_needs_a_filed_request() {
+        let state = suspended(
+            "assistant",
+            json!({ "agentResult": { "approvalRequests": [] } }),
+        );
+        let invented = json!([{ "name": "refund", "requestedBy": "assistant", "resolvedBy": "alice",
+                                "comment": "Refund 40." }]);
+        assert_eq!(
+            check_changes(state, json!({}), invented),
+            vec!["tool 'refund' is sent back for changes, but the run filed no approval request it could answer".to_owned()]
         );
     }
 

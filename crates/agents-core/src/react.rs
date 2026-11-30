@@ -232,6 +232,25 @@ impl ReActAgent {
     }
 
     /// Show the agent only these channels in its seed `State` (context isolation).
+    /// The state the seed message shows the model: every channel but the input blocks', the
+    /// visible ones when a list is set, and never `__changeRequests` — a reviewer's comment
+    /// reaches the model only as the observation of the tool it is about (ADR 0061).
+    fn seed_state(&self, channels: &BTreeMap<String, Value>) -> Value {
+        Value::Object(
+            channels
+                .iter()
+                .filter(|(key, _)| Some(key.as_str()) != self.input_blocks_channel.as_deref())
+                .filter(|(key, _)| key.as_str() != CHANGE_REQUESTS_CHANNEL)
+                .filter(|(key, _)| {
+                    self.visible_channels
+                        .as_ref()
+                        .is_none_or(|visible| visible.iter().any(|name| name == *key))
+                })
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        )
+    }
+
     pub fn with_visible_channels(mut self, channels: Vec<String>) -> Self {
         self.visible_channels = Some(channels);
         self
@@ -347,19 +366,7 @@ impl ReActAgent {
         // `Value`'s Display is compact JSON — same output as `serde_json::to_string`. The
         // full state is injected; a `ContextBudgetMiddleware` (ADR 0025 phase 3d, installed
         // when the SDK requests it) trims this seed message in `before_run` if a cap is set.
-        let state_value = Value::Object(
-            channels
-                .iter()
-                .filter(|(key, _)| Some(key.as_str()) != self.input_blocks_channel.as_deref())
-                .filter(|(key, _)| {
-                    self.visible_channels
-                        .as_ref()
-                        .is_none_or(|visible| visible.iter().any(|name| name == *key))
-                })
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect(),
-        );
-        let state_str = state_value.to_string();
+        let state_str = self.seed_state(channels).to_string();
         let seed_text = format!("Input: {input}\nState: {state_str}");
         let mut conversation = match input_blocks {
             Some(blocks) if !blocks.is_empty() => {
@@ -804,6 +811,28 @@ fn parse_action(rest: &str) -> (String, Value) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_seed_never_shows_a_change_request() {
+        let agent = ReActAgent::new(
+            "assistant",
+            "agent",
+            Arc::new(ailu_llm_gateway::DefaultLlmGateway::new()),
+        );
+        let channels: BTreeMap<String, Value> = [
+            ("question".to_owned(), serde_json::json!("refund order 7")),
+            (
+                CHANGE_REQUESTS_CHANNEL.to_owned(),
+                serde_json::json!([{ "name": "refund", "comment": "Refund 40." }]),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let seed = agent.seed_state(&channels).to_string();
+        assert!(seed.contains("refund order 7"));
+        assert!(!seed.contains("Refund 40."));
+    }
+
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 

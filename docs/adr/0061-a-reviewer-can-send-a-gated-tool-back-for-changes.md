@@ -1,7 +1,6 @@
 # ADR 0061: A reviewer can send a gated tool back for changes
 
 - Status: Proposed. Public API change: maintainer review before release.
-- Product reference: decision 925 (option B, "request changes").
 - Related: ADR 0045 (catalog approvals decided by the engine), ADR 0046 (each call is its own
   request), ADR 0051 (call keys and grants), ADR 0053 D4 (a rejected tool ends the run).
 
@@ -26,7 +25,8 @@ through its own gate.
 `requestChanges(id, resolvedBy, comment)` in TypeScript (optional so existing engines keep
 compiling; an engine without it offers no change requests). Python's `InMemoryApprovalEngine`
 gains `request_changes`. The rules are the resolution rules: a pending request, a resolver who is
-not the requester, and a non-blank comment. Nothing runs.
+not the requester, and a comment of 1 to 2,000 characters, checked before the request is
+resolved (the request stays pending otherwise). Nothing runs.
 
 ### D2. The attestation signs the comment's hash, never the comment
 
@@ -41,7 +41,8 @@ A governed resume accepts `changeRequests` (`[{ name, requestedBy, resolvedBy, c
 
 1. `resume_problems` accepts a tool request recorded as `changes_requested` only if the resume
    carries that comment from that resolver, and refuses a change request the store does not hold.
-   A human gate sent back for changes is refused: it has no agent to send the comment to.
+   A human gate sent back for changes is refused: it has no agent to send the comment to. A run
+   that filed no request refuses every change request.
 2. The bridge validates each change request like a grant (a resolver who is not the requester; a
    comment of 1 to 2,000 characters; a tool not granted in the same resume), then writes
    `[{ name, comment }]`, sorted by name, into `__changeRequests`. A resume without change requests
@@ -52,7 +53,9 @@ A governed resume accepts `changeRequests` (`[{ name, requestedBy, resolvedBy, c
    `tool_error:changes_requested:<comment>` as its observation instead of opening a gate or
    running. The trace records `observation:changes_requested:<tool>`, never the comment. The next
    call of that tool in the same execution is gated as usual, so the agent's new proposal becomes
-   a new request (ADR 0046).
+   a new request (ADR 0046). The seed message's state never shows `__changeRequests`: the comment
+   reaches the model only as that observation. The model may repeat it in its own reasoning or
+   answer, which the engine does not filter.
 
 ### D4. Invariants
 

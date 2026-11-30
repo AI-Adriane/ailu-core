@@ -4,10 +4,13 @@ import type { ApprovalEngine, RequestApprovalParams } from "./interfaces.js";
 import type { ApprovalId, ApprovalRequest } from "./types.js";
 import {
   ApprovalAlreadyResolvedError,
-  ApprovalEmptyChangeRequestError,
+  ApprovalInvalidChangeRequestError,
   ApprovalNotFoundError,
   ApprovalSelfApprovalError
 } from "./errors.js";
+
+/** The longest comment a change request may carry (ADR 0061); the resume enforces it too. */
+export const MAX_CHANGE_REQUEST_CHARS = 2000;
 
 const createApprovalId = (): ApprovalId =>
   `approval-${Date.now()}-${Math.random().toString(36).slice(2, 8)}` as ApprovalId;
@@ -69,8 +72,9 @@ export class InMemoryApprovalEngine implements ApprovalEngine {
     comment: string
   ): Promise<ApprovalRequest> {
     const approval = this.getOrThrow(id);
-    if (comment.trim().length === 0) {
-      throw new ApprovalEmptyChangeRequestError(id);
+    const length = [...comment.trim()].length;
+    if (length === 0 || length > MAX_CHANGE_REQUEST_CHARS) {
+      throw new ApprovalInvalidChangeRequestError(id);
     }
     this.ensureCanResolve(approval, resolvedBy);
 

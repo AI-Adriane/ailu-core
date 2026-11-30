@@ -18,6 +18,9 @@ pub(crate) fn now_string() -> String {
         .to_string()
 }
 
+/// The longest comment a change request may carry (ADR 0061); the resume enforces it too.
+pub const MAX_CHANGE_REQUEST_CHARS: usize = 2_000;
+
 pub struct RequestApprovalParams {
     pub run_id: RunId,
     pub node_id: NodeId,
@@ -153,8 +156,9 @@ impl ApprovalEngine for InMemoryApprovalEngine {
             .get(id.0.as_str())
             .ok_or_else(|| ApprovalError::NotFound(id.0.clone()))?
             .clone();
-        if comment.trim().is_empty() {
-            return Err(ApprovalError::EmptyChangeRequest(id.0.clone()));
+        let length = comment.trim().chars().count();
+        if length == 0 || length > MAX_CHANGE_REQUEST_CHARS {
+            return Err(ApprovalError::InvalidChangeRequest(id.0.clone()));
         }
         Self::ensure_can_resolve(&request, resolved_by)?;
         let resolved = ApprovalRequest {
@@ -272,7 +276,15 @@ mod tests {
         let request = engine.request(params());
         assert_eq!(
             engine.request_changes(&request.id, "alice", "   "),
-            Err(ApprovalError::EmptyChangeRequest(request.id.0.clone()))
+            Err(ApprovalError::InvalidChangeRequest(request.id.0.clone()))
+        );
+        assert_eq!(
+            engine.request_changes(
+                &request.id,
+                "alice",
+                &"x".repeat(MAX_CHANGE_REQUEST_CHARS + 1)
+            ),
+            Err(ApprovalError::InvalidChangeRequest(request.id.0.clone()))
         );
         assert_eq!(
             engine.request_changes(&request.id, "assistant", "Smaller amount."),

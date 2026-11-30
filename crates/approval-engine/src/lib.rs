@@ -15,6 +15,8 @@ pub use attestation::{
     canonical_json, hash_view, verify_attestation, verify_chain, AttestationRecord,
     AttestationView, Ed25519Attestor,
 };
-pub use engine::{ApprovalEngine, InMemoryApprovalEngine, RequestApprovalParams};
+pub use engine::{
+    ApprovalEngine, InMemoryApprovalEngine, RequestApprovalParams, MAX_CHANGE_REQUEST_CHARS,
+};
 pub use error::ApprovalError;
 pub use types::{ApprovalId, ApprovalRequest, ApprovalStatus};

@@ -21,9 +21,11 @@ export class ApprovalNotFoundError extends Error {
   }
 }
 
-export class ApprovalEmptyChangeRequestError extends Error {
+export class ApprovalInvalidChangeRequestError extends Error {
   public constructor(approvalId: ApprovalId) {
-    super(`A change request on approval '${String(approvalId)}' needs a comment.`);
-    this.name = "ApprovalEmptyChangeRequestError";
+    super(
+      `A change request on approval '${String(approvalId)}' needs a comment of 1 to 2000 characters.`
+    );
+    this.name = "ApprovalInvalidChangeRequestError";
   }
 }

@@ -1201,8 +1201,10 @@ class InMemoryApprovalEngine:
 
     def request_changes(self, request_id: str, resolved_by: str, comment: str) -> Dict[str, Any]:
         """Send the request back to its agent with ``comment`` (ADR 0061)."""
-        if not comment.strip():
-            raise ValueError(f"a change request on {request_id!r} needs a comment")
+        if not 0 < len(comment.strip()) <= 2000:
+            raise ValueError(
+                f"a change request on {request_id!r} needs a comment of 1 to 2000 characters"
+            )
         resolved = self._resolve(request_id, resolved_by, "changes_requested", None)
         self._requests[request_id]["change_request"] = comment
         return {**resolved, "change_request": comment}
