@@ -205,7 +205,12 @@ rustOnly("@ailu-ai/graph-sdk governance — a governed resume needs the engine's
     const resumed = await resumeCatalogGraph(catalogGatedGraph(), state, {
       approvalEngine: engine,
       changeRequests: [
-        { name: "refund", requestedBy: "assistant", resolvedBy: "alice", comment: "Refund 40, not 400." }
+        {
+          name: "refund",
+          requestedBy: "assistant",
+          resolvedBy: "alice",
+          comment: "Refund 40, not 400."
+        }
       ]
     });
     expect(["suspended", "completed"]).toContain(resumed.status);
