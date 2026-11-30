@@ -14,6 +14,10 @@ pub enum ApprovalStatus {
     Pending,
     Approved,
     Rejected,
+    /// The reviewer sent the action back to the agent with a comment (ADR 0061): the request is
+    /// resolved, nothing ran, and the agent may propose again.
+    #[serde(rename = "changes_requested")]
+    ChangesRequested,
 }
 
 /// A request for human approval, filed by an agent/node. `subject` is free-form
@@ -33,5 +37,8 @@ pub struct ApprovalRequest {
     pub resolved_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rejection_reason: Option<String>,
+    /// What the reviewer asked to change, set only when `status` is `changes_requested`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_request: Option<String>,
     pub created_at: String,
 }

@@ -35,6 +35,14 @@ pub trait ApprovalEngine {
         resolved_by: &str,
         reason: &str,
     ) -> Result<ApprovalRequest, ApprovalError>;
+    /// Send the request back to its agent with `comment` (ADR 0061): resolved as
+    /// `changes_requested`, by another principal than the requester, with a non-blank comment.
+    fn request_changes(
+        &self,
+        id: &ApprovalId,
+        resolved_by: &str,
+        comment: &str,
+    ) -> Result<ApprovalRequest, ApprovalError>;
     fn get_pending(&self, run_id: Option<&RunId>) -> Vec<ApprovalRequest>;
     fn get_by_id(&self, id: &ApprovalId) -> Option<ApprovalRequest>;
 }
@@ -80,6 +88,7 @@ impl ApprovalEngine for InMemoryApprovalEngine {
             resolved_by: None,
             resolved_at: None,
             rejection_reason: None,
+            change_request: None,
             created_at: now_string(),
         };
         self.approvals
@@ -127,6 +136,33 @@ impl ApprovalEngine for InMemoryApprovalEngine {
             resolved_by: Some(resolved_by.to_owned()),
             resolved_at: Some(now_string()),
             rejection_reason: Some(reason.to_owned()),
+            ..request
+        };
+        approvals.insert(id.0.clone(), resolved.clone());
+        Ok(resolved)
+    }
+
+    fn request_changes(
+        &self,
+        id: &ApprovalId,
+        resolved_by: &str,
+        comment: &str,
+    ) -> Result<ApprovalRequest, ApprovalError> {
+        let mut approvals = self.approvals.borrow_mut();
+        let request = approvals
+            .get(id.0.as_str())
+            .ok_or_else(|| ApprovalError::NotFound(id.0.clone()))?
+            .clone();
+        if comment.trim().is_empty() {
+            return Err(ApprovalError::EmptyChangeRequest(id.0.clone()));
+        }
+        Self::ensure_can_resolve(&request, resolved_by)?;
+        let resolved = ApprovalRequest {
+            status: ApprovalStatus::ChangesRequested,
+            resolved_by: Some(resolved_by.to_owned()),
+            resolved_at: Some(now_string()),
+            rejection_reason: None,
+            change_request: Some(comment.to_owned()),
             ..request
         };
         approvals.insert(id.0.clone(), resolved.clone());
@@ -207,5 +243,52 @@ mod tests {
             engine.reject(&request.id, "bob", "too late"),
             Err(ApprovalError::AlreadyResolved(_))
         ));
+    }
+
+    #[test]
+    fn requests_changes_with_a_comment_and_resolves_the_request() {
+        let engine = InMemoryApprovalEngine::new();
+        let request = engine.request(params());
+        let resolved = engine
+            .request_changes(&request.id, "alice", "Refund 40, not 400.")
+            .unwrap();
+        assert_eq!(resolved.status, ApprovalStatus::ChangesRequested);
+        assert_eq!(resolved.resolved_by.as_deref(), Some("alice"));
+        assert_eq!(resolved.change_request.as_deref(), Some("Refund 40, not 400."));
+        assert_eq!(resolved.rejection_reason, None);
+        assert!(engine.get_pending(None).is_empty());
+        assert!(matches!(
+            engine.approve(&request.id, "bob"),
+            Err(ApprovalError::AlreadyResolved(_))
+        ));
+    }
+
+    #[test]
+    fn a_change_request_needs_a_comment_and_another_principal() {
+        let engine = InMemoryApprovalEngine::new();
+        let request = engine.request(params());
+        assert_eq!(
+            engine.request_changes(&request.id, "alice", "   "),
+            Err(ApprovalError::EmptyChangeRequest(request.id.0.clone()))
+        );
+        assert_eq!(
+            engine.request_changes(&request.id, "assistant", "Smaller amount."),
+            Err(ApprovalError::SelfApproval(request.id.0.clone()))
+        );
+        assert_eq!(engine.get_pending(None).len(), 1);
+    }
+
+    #[test]
+    fn the_status_reads_and_writes_as_changes_requested() {
+        let engine = InMemoryApprovalEngine::new();
+        let request = engine.request(params());
+        let resolved = engine
+            .request_changes(&request.id, "alice", "Smaller amount.")
+            .unwrap();
+        let wire = serde_json::to_value(&resolved).unwrap();
+        assert_eq!(wire["status"], "changes_requested");
+        assert_eq!(wire["changeRequest"], "Smaller amount.");
+        let back: ApprovalRequest = serde_json::from_value(wire).unwrap();
+        assert_eq!(back, resolved);
     }
 }

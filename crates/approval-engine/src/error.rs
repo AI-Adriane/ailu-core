@@ -10,4 +10,6 @@ pub enum ApprovalError {
     SelfApproval(String),
     #[error("cannot attest a pending approval '{0}'")]
     Pending(String),
+    #[error("a change request on '{0}' needs a comment")]
+    EmptyChangeRequest(String),
 }
