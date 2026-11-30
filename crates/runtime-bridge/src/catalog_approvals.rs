@@ -1099,7 +1099,11 @@ mod tests {
         let changes = json!([{ "name": "refund", "requestedBy": "assistant", "resolvedBy": "alice",
                                "comment": "Refund 40, not 400." }]);
         assert_eq!(
-            check_changes(waiting_on_refund(), sent_back("changes_requested", Some("Refund 40, not 400.")), changes),
+            check_changes(
+                waiting_on_refund(),
+                sent_back("changes_requested", Some("Refund 40, not 400.")),
+                changes
+            ),
             Vec::<String>::new()
         );
     }

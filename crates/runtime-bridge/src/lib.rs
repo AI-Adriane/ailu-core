@@ -13,7 +13,7 @@ use ailu_agents_core::{
     BudgetTrim, CompressMiddleware, ContextBudgetMiddleware, EventSink, InMemoryToolRegistry,
     MemoryMiddleware, MiddlewareStack, ReActAgent, RedactMiddleware, ReflectionMiddleware,
     SkillMiddleware, StructuredOutputMiddleware, TerseMiddleware, ToolDefinition,
-    APPROVED_TOOLS_CHANNEL, DEFAULT_AGENT_OUTPUT_CHANNEL,
+    APPROVED_TOOLS_CHANNEL, CHANGE_REQUESTS_CHANNEL, DEFAULT_AGENT_OUTPUT_CHANNEL,
 };
 use ailu_approval_engine::ApprovalError;
 use ailu_artifact_store::{ArtifactId, ArtifactStore, InMemoryArtifactStore};
@@ -59,7 +59,7 @@ use crate::node_journal::{
     effect_key, hash_node_input, NodeReplayLog, NodeReplayOutcome, NodeResultWire,
 };
 use crate::protected_persistence::{protocol, PersistenceSpec, ProtectedSink};
-use crate::spec::{AgentSpec, ApprovedTool, EngineSpec, FsPolicyRule, RunOutcome};
+use crate::spec::{AgentSpec, ApprovedTool, ChangeRequest, EngineSpec, FsPolicyRule, RunOutcome};
 use crate::tool_journal::{hash_tool_input, ToolReplayLog, ToolReplayOutcome, ToolResultWire};
 
 pub type BridgeResult<T> = Result<T, String>;
@@ -706,6 +706,11 @@ async fn drive(
                 );
             }
 
+            // ADR 0061: tools sent back for changes — validated, then written into
+            // `__changeRequests`; a resume without any clears what a previous one wrote, so a
+            // comment reaches the agent for one proposal only.
+            apply_change_requests(&mut state, &spec.change_requests, &spec.approved_tools)?;
+
             let run_id = state.run_id.clone();
             // Seed the runtime's (fresh) checkpointer with the suspended state so
             // `resume` can load it, then resume — the runtime advances past the gate
@@ -807,6 +812,57 @@ fn validate_approved_tools(tools: &[ApprovedTool]) -> BridgeResult<Vec<String>> 
     names.sort();
     names.dedup();
     Ok(names)
+}
+
+/// The longest comment a change request may carry into the agent's conversation (ADR 0061).
+const MAX_CHANGE_REQUEST_CHARS: usize = 2_000;
+
+/// Validate the change requests of a resume (ADR 0061) and write them into
+/// `__changeRequests`, sorted by tool; with none, remove the channel. Same provenance rule as a
+/// grant: a non-blank resolver who is not the requester. A comment is non-blank and bounded, and a
+/// tool cannot be granted and sent back in the same resume.
+fn apply_change_requests(
+    state: &mut GraphState,
+    changes: &[ChangeRequest],
+    grants: &[ApprovedTool],
+) -> BridgeResult<()> {
+    if changes.is_empty() {
+        state.channels.remove(CHANGE_REQUESTS_CHANNEL);
+        return Ok(());
+    }
+    let mut entries = Vec::with_capacity(changes.len());
+    for change in changes {
+        if change.resolved_by.trim().is_empty() || change.resolved_by == change.requested_by {
+            let error = ApprovalError::SelfApproval(format!("tool:{}", change.name));
+            return Err(format!("approval guard-rail rejected resume: {error}"));
+        }
+        let comment = change.comment.trim();
+        if comment.is_empty() || comment.chars().count() > MAX_CHANGE_REQUEST_CHARS {
+            return Err(format!(
+                "approval guard-rail rejected resume: the change request for tool '{}' needs a comment of 1 to {MAX_CHANGE_REQUEST_CHARS} characters",
+                change.name
+            ));
+        }
+        if grants.iter().any(|grant| grant.name == change.name) {
+            return Err(format!(
+                "approval guard-rail rejected resume: tool '{}' is both granted and sent back for changes",
+                change.name
+            ));
+        }
+        entries.push((change.name.clone(), comment.to_owned()));
+    }
+    entries.sort();
+    entries.dedup_by(|a, b| a.0 == b.0);
+    state.channels.insert(
+        CHANGE_REQUESTS_CHANNEL.to_owned(),
+        Value::Array(
+            entries
+                .into_iter()
+                .map(|(name, comment)| json!({ "name": name, "comment": comment }))
+                .collect(),
+        ),
+    );
+    Ok(())
 }
 
 /// Seed the runtime's checkpointer with a suspended state so `resume` can load it.
@@ -4833,6 +4889,68 @@ mod tests {
         assert!(update_map(parse_update_value("[1,2,3]")).is_empty());
         let map = update_map(parse_update_value("{\"a\":1}"));
         assert_eq!(map.get("a"), Some(&json!(1)));
+    }
+
+    fn change(name: &str, resolved_by: &str, comment: &str) -> ChangeRequest {
+        ChangeRequest {
+            name: name.to_owned(),
+            requested_by: "assistant".to_owned(),
+            resolved_by: resolved_by.to_owned(),
+            comment: comment.to_owned(),
+        }
+    }
+
+    fn suspended_state() -> GraphState {
+        serde_json::from_value(json!({ "runId": "run-1", "graphId": "g", "currentNodeId": "assistant", "status": "suspended",
+            "channels": {}, "version": 1, "createdAt": "0", "updatedAt": "0" }))
+        .expect("state parses")
+    }
+
+    #[test]
+    fn change_requests_are_written_sorted_then_cleared_by_a_resume_without_any() {
+        let mut state = suspended_state();
+        apply_change_requests(
+            &mut state,
+            &[
+                change("wire", "alice", "Not this week."),
+                change("refund", "alice", " Refund 40. "),
+            ],
+            &[],
+        )
+        .expect("valid change requests");
+        assert_eq!(
+            state.channels.get(CHANGE_REQUESTS_CHANNEL),
+            Some(&json!([{ "name": "refund", "comment": "Refund 40." },
+                         { "name": "wire", "comment": "Not this week." }]))
+        );
+        apply_change_requests(&mut state, &[], &[]).expect("nothing to apply");
+        assert!(!state.channels.contains_key(CHANGE_REQUESTS_CHANNEL));
+    }
+
+    #[test]
+    fn a_change_request_follows_the_grant_rules() {
+        let mut state = suspended_state();
+        for bad in [
+            change("refund", "", "Refund 40."),
+            change("refund", "assistant", "Refund 40."),
+            change("refund", "alice", "   "),
+            change("refund", "alice", &"x".repeat(MAX_CHANGE_REQUEST_CHARS + 1)),
+        ] {
+            assert!(apply_change_requests(&mut state, &[bad], &[]).is_err());
+        }
+        let grant = ApprovedTool {
+            name: "refund".to_owned(),
+            requested_by: "assistant".to_owned(),
+            resolved_by: "alice".to_owned(),
+            key: None,
+        };
+        assert!(apply_change_requests(
+            &mut state,
+            &[change("refund", "bob", "Refund 40.")],
+            &[grant]
+        )
+        .is_err());
+        assert!(!state.channels.contains_key(CHANGE_REQUESTS_CHANNEL));
     }
 
     #[test]

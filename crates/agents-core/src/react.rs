@@ -26,6 +26,21 @@ use crate::memory_tools::{MemoryWrite, REMEMBER_MEMORY_TOOL};
 use crate::middleware::{Flow, MiddlewareStack, RunCtx, ToolCallCtx, ToolControl};
 use crate::todos::{TodoItem, WRITE_TODOS_TOOL};
 use crate::tools::{approval_key, crossings, ApprovalScope, InMemoryToolRegistry};
+use ailu_graph_runtime::CHANGE_REQUESTS_CHANNEL;
+
+/// Marks, in an execution's spent set, a change request whose comment the agent already got.
+const SPENT_CHANGE_REQUEST: &str = "changes:";
+
+/// The comment a reviewer sent back for `tool` (ADR 0061), from the engine-owned channel.
+fn change_request_for<'a>(channels: &'a BTreeMap<String, Value>, tool: &str) -> Option<&'a str> {
+    channels
+        .get(CHANGE_REQUESTS_CHANNEL)?
+        .as_array()?
+        .iter()
+        .find(|entry| entry.get("name").and_then(Value::as_str) == Some(tool))?
+        .get("comment")?
+        .as_str()
+}
 
 /// Default model, matching the TS `DEFAULT_MODEL`.
 pub const DEFAULT_MODEL: &str = "claude-opus-4-8";
@@ -594,6 +609,26 @@ impl ReActAgent {
             trace.push(format!("observation:tool_not_found:{name}"));
             return Ok(ToolOutcome::NotFound);
         };
+
+        // ADR 0061: a gated tool the reviewer sent back for changes. Its next call in this
+        // execution gets the comment as its observation instead of a gate, once: nothing runs,
+        // and the agent's next proposal is gated as usual. The comment goes to the model only;
+        // the trace names the tool, never the text.
+        if definition.requires_approval {
+            if let Some(comment) = change_request_for(ctx.channels, &definition.name) {
+                let marker = format!("{SPENT_CHANGE_REQUEST}{}", definition.name);
+                if spent_grants.insert(marker) {
+                    trace.push(format!("observation:changes_requested:{name}"));
+                    Self::push_observation(
+                        conversation,
+                        tool_call_id,
+                        name,
+                        format!("tool_error:changes_requested:{comment}"),
+                    );
+                    return Ok(ToolOutcome::Executed);
+                }
+            }
+        }
 
         // ADR 0025 phase 3c: the approval gate (now intrinsic to the stack) + any installed
         // before_tool middleware (fs policy, …) decide here. The gate is enforced even with

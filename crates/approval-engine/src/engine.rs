@@ -254,7 +254,10 @@ mod tests {
             .unwrap();
         assert_eq!(resolved.status, ApprovalStatus::ChangesRequested);
         assert_eq!(resolved.resolved_by.as_deref(), Some("alice"));
-        assert_eq!(resolved.change_request.as_deref(), Some("Refund 40, not 400."));
+        assert_eq!(
+            resolved.change_request.as_deref(),
+            Some("Refund 40, not 400.")
+        );
         assert_eq!(resolved.rejection_reason, None);
         assert!(engine.get_pending(None).is_empty());
         assert!(matches!(

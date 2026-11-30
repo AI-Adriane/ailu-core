@@ -406,7 +406,10 @@ mod tests {
             Some("e81871c6626bb79d03caaebe0323e313c2a75f686521044890a277110184d9cc")
         );
         let wire = serde_json::to_string(&record).unwrap();
-        assert!(!wire.contains("Refund 40"), "the comment is never signed in clear");
+        assert!(
+            !wire.contains("Refund 40"),
+            "the comment is never signed in clear"
+        );
         assert!(verify_attestation(&record));
         let mut tampered = record.clone();
         tampered.view.change_request_sha256 = Some(sha256_hex("Refund 400."));
@@ -418,7 +421,9 @@ mod tests {
         let attestor = Ed25519Attestor::from_seed(&[7; 32]);
         let record = attestor.attest(&resolved("approval-1"), None).unwrap();
         assert_eq!(record.view.change_request_sha256, None);
-        assert!(!serde_json::to_string(&record).unwrap().contains("changeRequestSha256"));
+        assert!(!serde_json::to_string(&record)
+            .unwrap()
+            .contains("changeRequestSha256"));
     }
 
     #[test]
