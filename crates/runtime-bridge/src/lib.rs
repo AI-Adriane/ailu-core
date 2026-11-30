@@ -3231,6 +3231,7 @@ mod tests {
             state: None,
             replay_journal: None,
             approved_tools: vec![],
+            change_requests: vec![],
             agents: [("assistant".to_owned(), agent_spec)].into_iter().collect(),
             component_nodes: BTreeMap::new(),
             map_agents: BTreeMap::new(),
@@ -4968,6 +4969,7 @@ mod tests {
             initial_data: BTreeMap::new(),
             state: Some(suspended),
             replay_journal: None,
+            change_requests: vec![],
             approved_tools: vec![ApprovedTool {
                 name: "refund".to_owned(),
                 requested_by: "assistant".to_owned(),
@@ -5039,6 +5041,7 @@ mod tests {
             initial_data: BTreeMap::new(),
             state: Some(suspended),
             replay_journal: None,
+            change_requests: vec![],
             approved_tools: vec![ApprovedTool {
                 name: "refund".to_owned(),
                 requested_by: "assistant".to_owned(),
@@ -5207,6 +5210,7 @@ mod tests {
             }),
             replay_journal: Some(journal_json),
             approved_tools: vec![],
+            change_requests: vec![],
             agents: BTreeMap::new(),
             component_nodes: BTreeMap::new(),
             map_agents: BTreeMap::new(),
@@ -5974,6 +5978,7 @@ mod tests {
             state: None,
             replay_journal: None,
             approved_tools: vec![],
+            change_requests: vec![],
             agents: [("researcher".to_owned(), agent_spec)]
                 .into_iter()
                 .collect(),
