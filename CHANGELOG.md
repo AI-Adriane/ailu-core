@@ -3,6 +3,23 @@
 All notable changes to the Ailu engine are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Added
+
+- A reviewer can send a gated tool back to its agent with a comment (ADR 0061): approval
+  status `changes_requested`, `request_changes` / `requestChanges` on the approval engines, and
+  `changeRequests` / `change_requests` on the governed catalog resume (Rust, TypeScript, Python).
+  The agent's next call of that tool gets the comment as its observation, once; nothing runs, and
+  its new proposal is gated. A human gate cannot be sent back for changes.
+- Attestations of a `changes_requested` decision sign `changeRequestSha256`, the hash of the
+  comment, never the comment.
+
+### Changed
+
+- The Rust `ApprovalEngine` trait gains `request_changes`: an implementation outside this
+  repository must add it. The TypeScript `requestChanges` is optional.
+
 ## 2.11.0 — 2026-12-14
 
 Minor release. Additive: a capsule built from passages without `revision` or `content` keeps
