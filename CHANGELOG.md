@@ -3,15 +3,18 @@
 All notable changes to the Ailu engine are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## 2.10.0 — 2026-12-03
+
+Minor release. Opt-in protected persistence for native catalog runs (ADR 0061). Additive:
+hosts that keep `checkpointer` behave as before. Rust engine, TypeScript and Python SDKs ship
+together.
 
 - TypeScript native catalog start and resume can opt into [ADR 0061](docs/adr/0061-protected-persistence.md)
   protected persistence. The host can atomically fence checkpoint, lifecycle event, and approval
   writes and return the checkpoint that won.
 - Python and the C ABI do not expose protected catalog start or resume, the awaited transition
   callback, or typed transition receipts and errors. Their existing callback and error contracts
-  need dedicated binding designs and qualification. Before tagging a release with this feature,
-  the maintainer must name the parity release for each binding here.
+  need dedicated binding designs and qualification. Parity release for both bindings: 2.11.0.
 
 ## 2.9.0 — 2026-11-14
 
