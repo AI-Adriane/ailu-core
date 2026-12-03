@@ -126,6 +126,31 @@ and nested maps receive deterministic shares that can reject work below the tota
 An agent handler from the removed TypeScript engine was called. Build agents with `agentNode` and
 run them with `app.run()`.
 
+### AILU_PROTECTED_PERSISTENCE_UNAVAILABLE
+
+The native addon lacks the dedicated protected catalog start and resume entry points.
+Install an addon that supports ADR 0061 before running with `persistence`.
+
+### AILU_RUN_AUTHORITY_LOST
+
+The protected store refused the proposal. The error's `reason` is `epoch`, `deadline`,
+`revision`, or `status`. Obtain a new authorized checkpoint and cursor before resuming.
+
+### AILU_TRANSITION_ALREADY_COMMITTED
+
+The store returned a receipt for a proposal it had already committed. The error carries
+the stored `receipt` for reconciliation. Continuing requires a new authorized read.
+
+### AILU_TRANSITION_PROTOCOL
+
+The protected options or the store response violated the transition protocol. Inspect
+the fence, revision cursor, checkpoint identity, and cancellation replacement rules.
+
+### AILU_TRANSITION_STORAGE
+
+The protected store failed to establish a commit result. The host owns reconciliation
+and any exact proposal retry. Restore authority from the store before driving more graph work.
+
 ## Models
 
 ### AILU_UNKNOWN_PROVIDER

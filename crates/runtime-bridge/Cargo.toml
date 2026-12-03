@@ -18,6 +18,7 @@ ailu-llm-gateway = { path = "../llm-gateway" }
 ailu-memory = { path = "../memory" }
 ailu-skills = { path = "../skills" }
 async-trait = "0.1"
+getrandom = "0.4"
 serde = { workspace = true }
 sha2 = "0.10"
 serde_json = { workspace = true }

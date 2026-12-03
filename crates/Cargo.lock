@@ -332,6 +332,7 @@ dependencies = [
  "ailu-memory",
  "ailu-skills",
  "async-trait",
+ "getrandom 0.4.3",
  "serde",
  "serde_json",
  "sha2",

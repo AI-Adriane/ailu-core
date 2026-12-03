@@ -3,6 +3,16 @@
 All notable changes to the Ailu engine are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+- TypeScript native catalog start and resume can opt into [ADR 0061](docs/adr/0061-protected-persistence.md)
+  protected persistence. The host can atomically fence checkpoint, lifecycle event, and approval
+  writes and return the checkpoint that won.
+- Python and the C ABI do not expose protected catalog start or resume, the awaited transition
+  callback, or typed transition receipts and errors. Their existing callback and error contracts
+  need dedicated binding designs and qualification. Before tagging a release with this feature,
+  the maintainer must name the parity release for each binding here.
+
 ## 2.9.0 — 2026-11-14
 
 Minor release. Output-token defaults, cache-write accounting and one dependency

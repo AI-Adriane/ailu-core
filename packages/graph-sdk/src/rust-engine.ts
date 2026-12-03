@@ -23,6 +23,19 @@ import type {
 import type { RustComponentConfig } from "./components.js";
 import type { ChannelValues, TypedGraphState } from "./typed.js";
 
+import {
+  ProtectedPersistenceUnavailableError,
+  RunAuthorityLostError,
+  TransitionAlreadyCommittedError,
+  TransitionProtocolError,
+  TransitionStorageError,
+  type AuthorityLossReason,
+  type NativeTransition,
+  type PersistenceBinding,
+  type TransitionReceipt,
+  type TransitionResult
+} from "./native-persistence.js";
+
 /**
  * Optional bridge to the Rust engine's async run/resume/approve entry points
  * (`@ailu-ai/napi`). Mirrors {@link import("./rust-validator.js").tryRustValidate}:
@@ -58,7 +71,18 @@ export type EngineCancelCallback = () => Promise<string>;
  */
 export type EngineCheckpointCallback = (checkpointJson: string) => Promise<string>;
 
+type ProtectedEngineEntry = (
+  specJson: string,
+  onNode: EngineNodeCallback,
+  onCondition: EngineConditionCallback,
+  onEvent: EngineEventCallback,
+  onTransition: (proposalJson: string) => Promise<string>,
+  isCancelled?: EngineCancelCallback
+) => Promise<string>;
+
 type NativeEngine = {
+  engineRunProtected?: ProtectedEngineEntry;
+  engineResumeProtected?: ProtectedEngineEntry;
   engineRun(
     specJson: string,
     onNode: EngineNodeCallback,
@@ -170,6 +194,16 @@ export const rethrowEngineError = (error: unknown): never => {
   }
   throw error;
 };
+
+export function requireProtectedPersistence(): void {
+  const native = loadNativeEngine();
+  if (
+    typeof native?.engineRunProtected !== "function" ||
+    typeof native.engineResumeProtected !== "function"
+  ) {
+    throw new ProtectedPersistenceUnavailableError();
+  }
+}
 
 /** True when the native addon exposes the async run bridge (execution can use Rust). */
 export const rustEngineAvailable = (): boolean => loadNativeEngine() !== null;
@@ -583,6 +617,7 @@ type EngineSpecWire = {
 
 /** The `RunOutcome` shape the Rust bridge serializes back. */
 type RunOutcomeWire = {
+  approvalRefusal?: string;
   state: GraphState;
   status: string;
   /**
@@ -641,6 +676,34 @@ type ConditionPayload = { name: string; state: Record<string, unknown> };
  * boundary. The `GraphState` fields the seam doesn't carry are filled with inert
  * placeholders (SDK conditions and the SDK's own node logic read `state.channels`).
  */
+type ProtectedRunResult =
+  | { ok: true; outcome: RunOutcomeWire }
+  | {
+      ok: false;
+      error: { message: string } & (
+        | { kind: "authorityLost"; reason: AuthorityLossReason }
+        | { kind: "alreadyCommitted"; receipt: TransitionReceipt }
+        | { kind: "protocol" | "storage" | "engine" }
+      );
+    };
+
+function protectedOutcome(reply: ProtectedRunResult): RunOutcomeWire {
+  if (reply.ok) return reply.outcome;
+  const { error } = reply;
+  switch (error.kind) {
+    case "authorityLost":
+      throw new RunAuthorityLostError(error.reason, error.message);
+    case "alreadyCommitted":
+      throw new TransitionAlreadyCommittedError(error.receipt, error.message);
+    case "storage":
+      throw new TransitionStorageError(error.message);
+    case "protocol":
+      throw new TransitionProtocolError(error.message);
+    case "engine":
+      return rethrowEngineError(new Error(error.message));
+  }
+}
+
 export class RustGraphRunner<TState extends ChannelValues> {
   private readonly native: NativeEngine;
   private readonly parts: RustRunnerParts<TState>;
@@ -748,6 +811,18 @@ export class RustGraphRunner<TState extends ChannelValues> {
     const event = JSON.parse(payloadJson) as RunEvent;
     for (const subscriber of this.eventSubscribers) {
       subscriber(event);
+    }
+  };
+
+  private readonly onProtectedEvent: EngineEventCallback = (payloadJson) => {
+    const event = JSON.parse(payloadJson) as RunEvent;
+    for (const subscriber of this.eventSubscribers) {
+      try {
+        // Observers run after the commit. Their failures cannot change its result.
+        void Promise.resolve(subscriber(event)).catch(() => undefined);
+      } catch {
+        // A synchronous observer failure is equally independent of the run.
+      }
     }
   };
 
@@ -872,8 +947,15 @@ export class RustGraphRunner<TState extends ChannelValues> {
     return out;
   }
 
-  private outcomeToState(outcomeJson: string): TypedGraphState<TState> {
-    const outcome = JSON.parse(outcomeJson) as RunOutcomeWire;
+  private approvalRefusal?: string;
+
+  public protectedApprovalRefusal(): string | undefined {
+    return this.approvalRefusal;
+  }
+
+  private outcomeToState(outcome: RunOutcomeWire | string): TypedGraphState<TState> {
+    if (typeof outcome === "string") outcome = JSON.parse(outcome) as RunOutcomeWire;
+    this.approvalRefusal = outcome.approvalRefusal;
     // ADR 0038: capture a record-mode run's journal so callers can persist it (`recordedJournal`).
     this.lastReplayJournal = outcome.replayJournal;
     // ADR 0040: capture the entry state (record mode) + the run's pending approvals (the requested
@@ -922,12 +1004,48 @@ export class RustGraphRunner<TState extends ChannelValues> {
     };
   }
 
+  private async invokeProtected(
+    entry: "start" | "resume",
+    spec: EngineSpecWire,
+    binding: PersistenceBinding,
+    approvalRecords?: Record<string, unknown>
+  ): Promise<TypedGraphState<TState>> {
+    const nativeEntry =
+      entry === "start" ? this.native.engineRunProtected : this.native.engineResumeProtected;
+    if (typeof nativeEntry !== "function") throw new ProtectedPersistenceUnavailableError();
+    const response = await nativeEntry(
+      JSON.stringify({ ...spec, persistence: { ...binding.spec, approvalRecords } }),
+      this.onNode,
+      this.onCondition,
+      this.onProtectedEvent,
+      async (proposal) => {
+        let decision: TransitionResult;
+        try {
+          decision = await binding.commit(JSON.parse(proposal) as NativeTransition);
+        } catch (error) {
+          if (error instanceof TransitionProtocolError) {
+            return JSON.stringify({ kind: "protocolError", message: error.message });
+          }
+          throw error;
+        }
+        try {
+          return JSON.stringify(decision) ?? "null";
+        } catch {
+          return JSON.stringify({ kind: "protocolError", message: "Transition result is not JSON." });
+        }
+      },
+      this.cancelArg
+    );
+    return this.outcomeToState(protectedOutcome(JSON.parse(response) as ProtectedRunResult));
+  }
+
   /** Start a fresh run on the Rust engine. `streamTokens` opts into per-token streaming (ADR 0033). */
   public async run(
     runId: RunId,
     initialData: Record<string, unknown>,
     inbox: Record<string, unknown[]> = {},
-    streamTokens = false
+    streamTokens = false,
+    persistence?: PersistenceBinding
   ): Promise<TypedGraphState<TState>> {
     const spec: EngineSpecWire = {
       ...this.baseSpec(),
@@ -937,14 +1055,17 @@ export class RustGraphRunner<TState extends ChannelValues> {
       inbox,
       streamTokens
     };
-    const outcomeJson = await this.native.engineRun(
-      JSON.stringify(spec),
-      this.onNode,
-      this.onCondition,
-      this.onEvent,
-      this.cancelArg,
-      this.checkpointArg
-    ).catch(rethrowEngineError);
+    if (persistence !== undefined) return this.invokeProtected("start", spec, persistence);
+    const outcomeJson = await this.native
+      .engineRun(
+        JSON.stringify(spec),
+        this.onNode,
+        this.onCondition,
+        this.onEvent,
+        this.cancelArg,
+        this.checkpointArg
+      )
+      .catch(rethrowEngineError);
     return this.outcomeToState(outcomeJson);
   }
 
@@ -959,17 +1080,28 @@ export class RustGraphRunner<TState extends ChannelValues> {
    */
   public async resume(
     state: GraphState,
-    approvedTools: ApprovedToolWire[] = []
+    approvedTools: ApprovedToolWire[] = [],
+    persistence?: PersistenceBinding,
+    approvalRecords?: Record<string, unknown>
   ): Promise<TypedGraphState<TState>> {
-    const spec: EngineSpecWire = { ...this.baseSpec(), ...this.checkpointSpec, state, approvedTools };
-    const outcomeJson = await this.native.engineResume(
-      JSON.stringify(spec),
-      this.onNode,
-      this.onCondition,
-      this.onEvent,
-      this.cancelArg,
-      this.checkpointArg
-    ).catch(rethrowEngineError);
+    const spec: EngineSpecWire = {
+      ...this.baseSpec(),
+      ...this.checkpointSpec,
+      state,
+      approvedTools
+    };
+    if (persistence !== undefined)
+      return this.invokeProtected("resume", spec, persistence, approvalRecords);
+    const outcomeJson = await this.native
+      .engineResume(
+        JSON.stringify(spec),
+        this.onNode,
+        this.onCondition,
+        this.onEvent,
+        this.cancelArg,
+        this.checkpointArg
+      )
+      .catch(rethrowEngineError);
     return this.outcomeToState(outcomeJson);
   }
 

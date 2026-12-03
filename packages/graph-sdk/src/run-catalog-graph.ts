@@ -52,12 +52,18 @@ import {
   engineApprovalsToCheck,
   engineCatalogSpec,
   engineResumeProblems,
+  requireProtectedPersistence,
   rustEngineAvailable,
   tryCreateRustRunner,
   type ApprovedToolWire,
   type AsyncNodeFn,
   type RustRunnerParts
 } from "./rust-engine.js";
+import {
+  capturePersistence,
+  TransitionProtocolError,
+  type NativePersistence
+} from "./native-persistence.js";
 import type { ChannelValues } from "./typed.js";
 import { ApprovalNotGrantedError, ApprovalRefusedError, HostNodeBindingError } from "./errors.js";
 
@@ -217,7 +223,7 @@ export type CatalogRunOutcome = {
 };
 
 /** Options for {@link runCatalogGraph} / {@link resumeCatalogGraph}. */
-export type RunCatalogGraphOptions = {
+type CatalogGraphOptions = {
   /** Trusted host limits, never taken from graph data or channels. */
   fanOutLimits?: FanOutLimits;
   /** A stable run id. Defaults to a generated one. */
@@ -244,15 +250,6 @@ export type RunCatalogGraphOptions = {
    * previous behaviour (a run that can only complete, suspend or fail).
    */
   signal?: AbortSignal;
-  /**
-   * The host's checkpoint store (ADR 0049 D1). When present, every checkpoint the run writes —
-   * node completion, state mutation, suspension, cancellation, failure — is handed to its
-   * `save` and **awaited before the run goes on**, so a host that dies mid-run can resume from
-   * the last one instead of starting over. A `save` that rejects stops the run: the call fails
-   * with the engine's `CheckpointSaveFailed`. Omit it to keep checkpoints in the engine's memory
-   * only, as before.
-   */
-  checkpointer?: Pick<Checkpointer, "save">;
   /**
    * Opt into per-token streaming (ADR 0033 phase 13 / ADR 0060). When true, an agent node's LLM call
    * streams real provider deltas, surfaced as `token_delta` {@link RunEvent}s over {@link onEvent} — so
@@ -328,6 +325,51 @@ export type RunCatalogGraphOptions = {
    */
   subgraphs?: GraphDefinition[];
 };
+
+type LegacyCatalogPersistence = {
+  /**
+   * The host's checkpoint store (ADR 0049 D1). When present, every checkpoint the run writes —
+   * node completion, state mutation, suspension, cancellation, failure — is handed to its
+   * `save` and **awaited before the run goes on**, so a host that dies mid-run can resume from
+   * the last one instead of starting over. A `save` that rejects stops the run: the call fails
+   * with the engine's `CheckpointSaveFailed`. Omit it to keep checkpoints in the engine's memory
+   * only, as before.
+   */
+  checkpointer?: Pick<Checkpointer, "save">;
+  persistence?: never;
+};
+
+type ProtectedCatalogPersistence = {
+  checkpointer?: never;
+  persistence: NativePersistence;
+};
+
+/** Options for starting a catalog graph with legacy checkpointing. */
+export type RunCatalogGraphOptions = CatalogGraphOptions & LegacyCatalogPersistence;
+
+/** Options for starting a protected catalog graph. Approvals are filed in the transition. */
+export type ProtectedRunCatalogGraphOptions = CatalogGraphOptions & ProtectedCatalogPersistence;
+
+type ApprovalReader = Pick<ApprovalEngine, "getById">;
+
+type ResumeCatalogOptions = Pick<
+  CatalogGraphOptions,
+  | "onEvent"
+  | "fanOutLimits"
+  | "providerKeys"
+  | "fsPolicy"
+  | "skills"
+  | "tools"
+  | "nodes"
+  | "subgraphs"
+  | "signal"
+> & {
+  /** Prior grants to verify against the approval reader and return to Rust. */
+  approvedTools?: ApprovedToolWire[];
+} & (
+    | (LegacyCatalogPersistence & { approvalEngine?: ApprovalEngine })
+    | (ProtectedCatalogPersistence & { approvalEngine: ApprovalReader })
+  );
 
 /** Raised when the native engine is unavailable — catalog graphs require it. */
 export class RustEngineUnavailableError extends Error {
@@ -492,11 +534,13 @@ const assembleParts = (
  */
 export const runCatalogGraph = async (
   definition: GraphDefinition,
-  options: RunCatalogGraphOptions = {}
+  options: RunCatalogGraphOptions | ProtectedRunCatalogGraphOptions = {}
 ): Promise<CatalogRunOutcome> => {
+  const persistence = capturePersistence(options.persistence, options.checkpointer, options.runId);
   if (!rustEngineAvailable()) {
     throw new RustEngineUnavailableError();
   }
+  if (persistence !== undefined) requireProtectedPersistence();
   const runner = tryCreateRustRunner<ChannelValues>(
     assembleParts(
       definition,
@@ -526,12 +570,13 @@ export const runCatalogGraph = async (
   if (checkpointer !== undefined) {
     runner.keepCheckpointsIn((checkpoint) => checkpointer.save(checkpoint));
   }
-  const runId = options.runId ?? generateRunId();
+  const runId = persistence?.spec.fence.rootRunId ?? options.runId ?? generateRunId();
   const state = (await runner.run(
     runId,
     options.initialData ?? {},
     {},
-    options.streamTokens ?? false
+    options.streamTokens ?? false,
+    persistence
   )) as unknown as GraphState;
   const outcomeOf = (governed: GraphState): CatalogRunOutcome => ({
     state: governed,
@@ -541,6 +586,9 @@ export const runCatalogGraph = async (
     entryState: runner.recordedEntryState(),
     pendingApprovals: runner.pendingApprovals()
   });
+  if (persistence !== undefined) {
+    return protectedCatalogOutcome(state, runner.protectedApprovalRefusal(), outcomeOf);
+  }
   return outcomeOf(
     await fileApprovalRequests(
       definition,
@@ -552,6 +600,18 @@ export const runCatalogGraph = async (
     )
   );
 };
+
+function protectedCatalogOutcome(
+  state: GraphState,
+  refusal: string | undefined,
+  outcomeOf: (state: GraphState) => CatalogRunOutcome
+): CatalogRunOutcome {
+  const outcome = outcomeOf(state);
+  if (refusal !== undefined) {
+    throw new ApprovalRefusedError(String(state.runId), refusal, state, outcome);
+  }
+  return outcome;
+}
 
 /**
  * Resume a previously-suspended catalog run (e.g. past a human gate) from its
@@ -570,46 +630,44 @@ export const runCatalogGraph = async (
 export const resumeCatalogGraph = async (
   definition: GraphDefinition,
   state: GraphState,
-  options: Pick<
-    RunCatalogGraphOptions,
-    | "onEvent"
-    | "fanOutLimits"
-    | "approvalEngine"
-    | "providerKeys"
-    | "fsPolicy"
-    | "skills"
-    | "tools"
-    | "nodes"
-    | "subgraphs"
-    // ADR 0044: a resumed run is just as cancellable as a fresh one — the run loop it re-enters
-    // is the same one, so it polls the same seam at the same node boundaries.
-    | "signal"
-    // ADR 0049 D1: and its checkpoints reach the same store.
-    | "checkpointer"
-  > & {
-    /**
-     * Human-granted tools to unlock on resume, each carrying its `{ name, requestedBy,
-     * resolvedBy }` provenance. Passed straight through to the Rust bridge, which
-     * re-validates the no-self-approval invariant per tool on `Entry::Resume` and writes
-     * only the validated names into `__approvedTools`. With an `approvalEngine`, each
-     * grant must also match a request the engine records as approved by `resolvedBy`.
-     * Omitted/empty: an ordinary resume that unlocks no tools.
-     */
-    approvedTools?: ApprovedToolWire[];
-  } = {}
+  options: ResumeCatalogOptions = {}
 ): Promise<CatalogRunOutcome> => {
+  const persistence = capturePersistence(options.persistence, options.checkpointer, state.runId);
   if (!rustEngineAvailable()) {
     throw new RustEngineUnavailableError();
   }
-  if (options.approvalEngine !== undefined) {
-    await ensureApprovalsGranted(
-      definition,
-      state,
-      options.approvalEngine,
-      options.approvedTools ?? [],
-      options.subgraphs
-    );
+  if (persistence !== undefined) requireProtectedPersistence();
+  let approvalReader: ApprovalReader | undefined = options.approvalEngine;
+  let approvedTools = options.approvedTools ?? [];
+  if (persistence !== undefined) {
+    const getById = approvalReader?.getById;
+    if (typeof getById !== "function") {
+      throw new TransitionProtocolError(
+        "Protected resume requires an approvalEngine.getById reader."
+      );
+    }
+    const readApproval = getById.bind(approvalReader);
+    approvalReader = {
+      async getById(id) {
+        const request = await readApproval(id);
+        return request?.id === id ? request : undefined;
+      }
+    };
+    state = structuredClone(state);
+    definition = structuredClone(definition);
+    approvedTools = structuredClone(approvedTools);
+    options = { ...options, subgraphs: structuredClone(options.subgraphs) };
   }
+  const approvalRecords =
+    approvalReader === undefined
+      ? undefined
+      : await ensureApprovalsGranted(
+          definition,
+          state,
+          approvalReader,
+          approvedTools,
+          options.subgraphs
+        );
   const runner = tryCreateRustRunner<ChannelValues>(
     assembleParts(
       definition,
@@ -645,7 +703,9 @@ export const resumeCatalogGraph = async (
   }
   const resumed = (await runner.resume(
     state,
-    options.approvedTools ?? []
+    approvedTools,
+    persistence,
+    approvalRecords
   )) as unknown as GraphState;
   // A resume can itself hit a NEW approval gate; file requests for that suspension too. The ids
   // stashed for the previous suspension ride along in the state: the engine drops them when the
@@ -656,12 +716,15 @@ export const resumeCatalogGraph = async (
     usedRustEngine: true,
     replayJournal: runner.recordedJournal()
   });
+  if (persistence !== undefined) {
+    return protectedCatalogOutcome(resumed, runner.protectedApprovalRefusal(), outcomeOf);
+  }
   return outcomeOf(
     await fileApprovalRequests(
       definition,
       resumed,
       state,
-      options.approvalEngine,
+      options.persistence === undefined ? options.approvalEngine : undefined,
       options.subgraphs,
       outcomeOf
     )
@@ -816,15 +879,15 @@ const fileApprovalRequests = async (
 const ensureApprovalsGranted = async (
   definition: GraphDefinition,
   state: GraphState,
-  engine: ApprovalEngine,
+  engine: ApprovalReader,
   approvedTools: ApprovedToolWire[],
   subgraphs: GraphDefinition[] | undefined
-): Promise<void> => {
+): Promise<Record<string, unknown>> => {
   const { refusal } = engineApprovalPlan({ graph: definition, subgraphs: subgraphs ?? [], state });
   if (refusal !== undefined) {
     throw new ApprovalRefusedError(String(state.runId), refusal, state);
   }
-  const approvals: Record<string, unknown> = {};
+  const approvals: Record<string, unknown> = Object.create(null);
   for (const id of engineApprovalsToCheck(state)) {
     const request = await engine.getById(id as ApprovalId);
     approvals[id] =
@@ -834,7 +897,7 @@ const ensureApprovalsGranted = async (
             runId: request.runId,
             nodeId: request.nodeId,
             status: request.status,
-            subject: request.subject,
+            subject: structuredClone(request.subject),
             requestedBy: request.requestedBy,
             resolvedBy: request.resolvedBy
           };
@@ -849,6 +912,7 @@ const ensureApprovalsGranted = async (
   if (problems.length > 0) {
     throw new ApprovalNotGrantedError(String(state.runId), problems);
   }
+  return approvals;
 };
 
 /** Type guard a node carries either catalog carrier. Useful to decide the run path. */
