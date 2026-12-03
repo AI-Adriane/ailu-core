@@ -212,6 +212,24 @@ export {
   GATE_SUBJECT_PREFIX
 } from "./run-catalog-graph.js";
 
+export {
+  ProtectedPersistenceUnavailableError,
+  RunAuthorityLostError,
+  TransitionAlreadyCommittedError,
+  TransitionProtocolError,
+  TransitionStorageError
+} from "./native-persistence.js";
+export type {
+  AuthorityLossReason,
+  FencedCheckpointer,
+  NativePersistence,
+  NativeTransition,
+  RunFence,
+  TransitionCursor,
+  TransitionReceipt,
+  TransitionResult
+} from "./native-persistence.js";
+
 // Replay-as-evidence (ADR 0038): the faithfulness check — a deterministic replay must reproduce
 // the SAME governed decisions the run was attested for. Separate from `verifyChain` (tamper-evidence).
 export { verifyReplayDecisions } from "./verify-replay.js";
@@ -224,6 +242,7 @@ export { attestedDecisions } from "./attested-decisions.js";
 export type {
   CatalogRunOutcome,
   RunCatalogGraphOptions,
+  ProtectedRunCatalogGraphOptions,
   ComponentCarrier,
   AgentCarrier,
   MapAgentCarrier,

@@ -111,6 +111,26 @@ export type EngineConditionCallback = (
 ) => boolean | string | Promise<boolean | string>;
 export type EngineEventCallback = (payloadJson: string) => void;
 
+/** Start with the protected transition protocol and return its structured JSON result. */
+export function engineRunProtected(
+  specJson: string,
+  onNode: (payloadJson: string) => Promise<string>,
+  onCondition: (payloadJson: string) => Promise<string>,
+  onEvent: (payloadJson: string) => void,
+  onTransition: (proposalJson: string) => Promise<string>,
+  isCancelled?: () => Promise<string>
+): Promise<string>;
+
+/** Resume with the protected transition protocol and return its structured JSON result. */
+export function engineResumeProtected(
+  specJson: string,
+  onNode: (payloadJson: string) => Promise<string>,
+  onCondition: (payloadJson: string) => Promise<string>,
+  onEvent: (payloadJson: string) => void,
+  onTransition: (proposalJson: string) => Promise<string>,
+  isCancelled?: () => Promise<string>
+): Promise<string>;
+
 /**
  * Start a fresh run of a graph on the Rust engine. `specJson` is the `EngineSpec`
  * (graph, runId, initialData, agents, jsNodeIds, jsToolNames). Resolves to a JSON

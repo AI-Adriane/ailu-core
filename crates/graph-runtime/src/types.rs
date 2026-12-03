@@ -127,13 +127,13 @@ pub enum RunEvent {
     },
     /// ADR 0050: one `mapAgents` sub-agent (spawn) starts on its item.
     ///
-    /// **Observational only — never durable**, like [`RunEvent::TokenDelta`]: the four `Spawn*`
-    /// events are sent straight to the host's `on_event` and never put on the `EventBus`, so
-    /// they never enter a checkpoint, the engine's events vector or a replay journal, and never
-    /// read the runtime clock. `spawn_id` is the item's index in `over_channel` — the same id a
-    /// spawn's `TokenDelta`s carry. Per spawn, `SpawnStarted` comes before its one terminal
-    /// event; across spawns (they run concurrently) there is no order. The fan-out node's own
-    /// `NodeStarted`/`NodeCompleted` are emitted exactly as before.
+    /// **Observational only — never durable**, like [`RunEvent::TokenDelta`]. Protected runs
+    /// deliver the four `Spawn*` events to the host's `on_event` in lifecycle order after the
+    /// associated boundary is acknowledged. Other runs deliver them directly to `on_event`.
+    /// Spawn events bypass the `EventBus`, checkpoints, durable transition events and replay
+    /// journals, and never read the runtime clock. `spawn_id` is the item's index in
+    /// `over_channel`, the same id a spawn's `TokenDelta`s carry. Per spawn, `SpawnStarted`
+    /// comes before its one terminal event. Concurrent spawns may interleave.
     SpawnStarted {
         run_id: RunId,
         node_id: NodeId,
@@ -174,6 +174,27 @@ pub enum RunEvent {
         reason: String,
         timestamp: String,
     },
+}
+
+impl RunEvent {
+    pub(crate) fn run_id(&self) -> &RunId {
+        match self {
+            Self::NodeStarted { run_id, .. }
+            | Self::NodeCompleted { run_id, .. }
+            | Self::NodeFailed { run_id, .. }
+            | Self::NodeErrorRouted { run_id, .. }
+            | Self::RunSuspended { run_id, .. }
+            | Self::RunResumed { run_id, .. }
+            | Self::RunCompleted { run_id, .. }
+            | Self::RunFailed { run_id, .. }
+            | Self::RunCancelled { run_id, .. }
+            | Self::TokenDelta { run_id, .. }
+            | Self::SpawnStarted { run_id, .. }
+            | Self::SpawnCompleted { run_id, .. }
+            | Self::SpawnFailed { run_id, .. }
+            | Self::SpawnSuspended { run_id, .. } => run_id,
+        }
+    }
 }
 
 #[cfg(test)]

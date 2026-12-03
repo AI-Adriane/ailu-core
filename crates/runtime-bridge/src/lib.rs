@@ -26,7 +26,8 @@ use ailu_graph_core::{EdgeType, GraphState, NodeId, NodeType, RunId};
 use ailu_graph_runtime::{
     Checkpoint, CheckpointId, CheckpointSink, Checkpointer, Clock, GraphRuntime,
     InMemoryConditionRegistry, InMemoryNodeRegistry, NodeOutput, NodeRegistry, RecordedClock,
-    RecordingClock, RunEvent, SystemClock,
+    RecordingClock, RunEvent, RuntimeError, SystemClock, TransitionError, TransitionEvents,
+    TransitionMode,
 };
 use ailu_llm_gateway::{missing_credentials_message, offline_mock_enabled, provider_key_from_env};
 use ailu_llm_gateway::{
@@ -47,6 +48,7 @@ pub mod catalog;
 pub mod catalog_approvals;
 pub mod model_endpoint;
 pub mod node_journal;
+mod protected_persistence;
 pub mod run_insight;
 pub mod spec;
 pub mod tool_journal;
@@ -56,6 +58,7 @@ use crate::api_key_env::{resolve_api_key_env_from_process, ApiKeyEnvError};
 use crate::node_journal::{
     effect_key, hash_node_input, NodeReplayLog, NodeReplayOutcome, NodeResultWire,
 };
+use crate::protected_persistence::{protocol, PersistenceSpec, ProtectedSink};
 use crate::spec::{AgentSpec, ApprovedTool, EngineSpec, FsPolicyRule, RunOutcome};
 use crate::tool_journal::{hash_tool_input, ToolReplayLog, ToolReplayOutcome, ToolResultWire};
 
@@ -103,6 +106,11 @@ pub trait HostCallbacks: Send + Sync {
     /// that keeps no checkpoints compiles and behaves exactly as before.
     async fn on_checkpoint(&self, _checkpoint_json: String) -> BridgeResult<()> {
         Ok(())
+    }
+
+    /// ADR 0061: atomically persist one checkpoint, its events and its gates.
+    async fn on_transition(&self, _proposal_json: String) -> BridgeResult<String> {
+        Err("the host has no protected transition callback".to_owned())
     }
 
     /// Cooperative cancellation (ADR 0044): polled by the run loop at every node boundary.
@@ -489,21 +497,134 @@ impl ReplayMode {
     }
 }
 
-/// Entry point used by language bindings. Deserializes the spec, builds the
-/// runtime, drives the requested entry, then serializes the [`RunOutcome`].
+#[derive(serde::Deserialize)]
+struct InvocationSpec {
+    #[serde(flatten)]
+    engine: EngineSpec,
+    #[serde(default, deserialize_with = "present_persistence")]
+    persistence: Option<PersistenceSpec>,
+}
+
+fn present_persistence<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<PersistenceSpec>, D::Error> {
+    serde::Deserialize::deserialize(deserializer).map(Some)
+}
+
+/// A bridge failure retains the typed runtime result through the binding.
+#[derive(Debug)]
+pub enum RunError {
+    Runtime(RuntimeError),
+    InvalidSpec(String),
+}
+
+impl std::fmt::Display for RunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Runtime(error) => write!(f, "runtime error: {error}"),
+            Self::InvalidSpec(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for RunError {}
+
+impl From<String> for RunError {
+    fn from(message: String) -> Self {
+        Self::InvalidSpec(message)
+    }
+}
+
+impl RunError {
+    /// Structured result for dedicated protected binding entry points.
+    pub fn to_wire(&self) -> Value {
+        let message = self.to_string();
+        match self {
+            Self::Runtime(RuntimeError::Transition(error)) => match error {
+                TransitionError::AuthorityLost(reason) => {
+                    json!({ "kind": "authorityLost", "reason": reason, "message": message })
+                }
+                TransitionError::AlreadyCommitted(receipt) => {
+                    json!({ "kind": "alreadyCommitted", "receipt": receipt, "message": message })
+                }
+                TransitionError::Storage(_) => json!({ "kind": "storage", "message": message }),
+                TransitionError::Protocol(_) => json!({ "kind": "protocol", "message": message }),
+            },
+            _ => json!({ "kind": "engine", "message": message }),
+        }
+    }
+}
+
+fn parse_spec(spec_json: &str) -> Result<InvocationSpec, RunError> {
+    serde_json::from_str(spec_json)
+        .map_err(|error| RunError::InvalidSpec(format!("invalid engine spec JSON: {error}")))
+}
+
+/// Existing binding entry points cannot advertise a protected callback.
 pub async fn run(
     spec_json: String,
     callbacks: SharedCallbacks,
     entry: Entry,
 ) -> BridgeResult<String> {
-    let spec: EngineSpec = serde_json::from_str(&spec_json)
-        .map_err(|error| format!("invalid engine spec JSON: {error}"))?;
+    let spec = parse_spec(&spec_json).map_err(|error| error.to_string())?;
+    if spec.persistence.is_some() {
+        return Err("protected persistence requires a protected entry point".to_owned());
+    }
+    let outcome = run_invocation(spec, callbacks, entry)
+        .await
+        .map_err(|error| error.to_string())?;
+    serde_json::to_string(&outcome).map_err(|error| error.to_string())
+}
+
+/// Execute only with an explicit protected persistence spec.
+pub async fn run_protected(
+    spec_json: String,
+    callbacks: SharedCallbacks,
+    entry: Entry,
+) -> Result<Value, RunError> {
+    let spec = parse_spec(&spec_json)?;
+    if spec.persistence.is_none() {
+        return Err(RunError::Runtime(
+            protocol("missing persistence spec").into(),
+        ));
+    }
+    let outcome = run_invocation(spec, callbacks, entry).await?;
+    serde_json::to_value(outcome).map_err(|error| error.to_string().into())
+}
+
+/// The run outcome with an approval refusal when the protected planner cannot open the wait.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InvocationOutcome {
+    #[serde(flatten)]
+    outcome: RunOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    approval_refusal: Option<String>,
+}
+
+async fn run_invocation(
+    invocation: InvocationSpec,
+    callbacks: SharedCallbacks,
+    entry: Entry,
+) -> Result<InvocationOutcome, RunError> {
+    let InvocationSpec {
+        engine: mut spec,
+        persistence,
+    } = invocation;
+    let protected = if let Some(persistence) = persistence {
+        let mode = persistence.checkpoints;
+        let sink = ProtectedSink::new(&mut spec, &entry, persistence, callbacks.clone())
+            .map_err(|error| RunError::Runtime(error.into()))?;
+        Some((Arc::new(sink), mode))
+    } else {
+        None
+    };
 
     // ADR 0038: resolve the replay mode (live / record / replay) once, before the runtime is
     // built — it drives the runtime's clock and every agent gateway, and (record mode) the
     // recorded journal is read back into the outcome after the run.
     let mode = ReplayMode::resolve(&spec, &entry)?;
-    let runtime = build_runtime(&spec, callbacks, &mode)?;
+    let runtime = build_invocation_runtime(&spec, callbacks, &mode, protected.as_ref())?;
 
     // ADR 0040: in record mode, surface the run's entry state (built clock-free, before driving, so
     // it consumes no recorded tick) for a `Start` — the control plane persists it as the checkpoint
@@ -521,7 +642,7 @@ pub async fn run(
     // failed rather than calling the host; the replay as a whole is refused, whatever the graph
     // did with the failure (a retry, an error edge).
     if let Some(divergence) = mode.node_divergence() {
-        return Err(divergence);
+        return Err(divergence.into());
     }
 
     let pending_approvals = collect_pending_approvals(&spec, &final_state);
@@ -537,7 +658,10 @@ pub async fn run(
         replay_journal: mode.recorded_journal_json(),
         entry_state,
     };
-    serde_json::to_string(&outcome).map_err(|error| error.to_string())
+    Ok(InvocationOutcome {
+        outcome,
+        approval_refusal: protected.and_then(|(sink, _)| sink.approval_refusal()),
+    })
 }
 
 /// Drive the requested entry against an already-assembled runtime.
@@ -545,7 +669,7 @@ async fn drive(
     runtime: &GraphRuntime,
     spec: &EngineSpec,
     entry: Entry,
-) -> BridgeResult<GraphState> {
+) -> Result<GraphState, RunError> {
     match entry {
         Entry::Start => {
             let run_id = RunId::from(spec.run_id.clone().unwrap_or_else(|| "run".to_owned()));
@@ -553,7 +677,7 @@ async fn drive(
             runtime
                 .start(run_id, spec.initial_data.clone())
                 .await
-                .map_err(runtime_err)
+                .map_err(RunError::Runtime)
         }
         Entry::Resume | Entry::Approve => {
             let mut state = spec.state.clone().ok_or_else(|| {
@@ -588,7 +712,7 @@ async fn drive(
             // / re-runs the agent node from the latest checkpoint.
             seed_checkpoint(runtime, state);
             seed_inbox(runtime, &run_id, &spec.inbox);
-            runtime.resume(&run_id).await.map_err(runtime_err)
+            runtime.resume(&run_id).await.map_err(RunError::Runtime)
         }
         Entry::Signal { name, payload } => {
             // Deliver an external signal to a suspended run: seed the suspended state,
@@ -603,7 +727,7 @@ async fn drive(
             runtime
                 .resume_with_signal(&run_id, &name, payload)
                 .await
-                .map_err(runtime_err)
+                .map_err(RunError::Runtime)
         }
         Entry::Replay { checkpoint_id } => {
             // ADR 0038 (replay-as-evidence): re-derive the run from `checkpoint_id`. The runtime
@@ -619,13 +743,9 @@ async fn drive(
             runtime
                 .replay_from(&run_id, &CheckpointId(checkpoint_id))
                 .await
-                .map_err(runtime_err)
+                .map_err(RunError::Runtime)
         }
     }
-}
-
-fn runtime_err(error: ailu_graph_runtime::RuntimeError) -> String {
-    format!("runtime error: {error}")
 }
 
 /// Pre-queue the spec's dynamic-message inbox into the runtime before driving: each
@@ -1003,11 +1123,19 @@ fn build_fs_policy(rules: &[FsPolicyRule]) -> StaticPathPolicy {
     )
 }
 
-fn build_runtime(
+fn build_invocation_runtime(
     spec: &EngineSpec,
     callbacks: SharedCallbacks,
     mode: &ReplayMode,
+    protected: Option<&(Arc<ProtectedSink>, TransitionMode)>,
 ) -> BridgeResult<GraphRuntime> {
+    let protected = protected.map(|(sink, checkpoints)| {
+        let host = callbacks.clone();
+        let events = Arc::new(TransitionEvents::new(Box::new(move |event| {
+            forward_event(host.as_ref(), event);
+        })));
+        (sink, *checkpoints, events)
+    });
     let host_node_ids: HashSet<&str> = spec.host_node_ids.iter().map(String::as_str).collect();
     // Snapshot once: ordinary, nested and map agents must share the same capability,
     // while an unscoped build must never inherit another graph's process memory.
@@ -1084,6 +1212,7 @@ fn build_runtime(
                 &fs_run_id,
                 &memory_store,
                 mode,
+                protected.as_ref().map(|(_, _, events)| events),
             )?;
             nodes.register(NodeId::from(id), handler);
         } else if node.node_type == NodeType::HumanGate {
@@ -1121,6 +1250,9 @@ fn build_runtime(
     let mut runtime = GraphRuntime::new(spec.graph.clone(), nodes, conditions)
         .with_subgraphs(spec.subgraphs.clone())
         .with_fan_out_limits(spec.fan_out_limits.unwrap_or_default());
+    if let Some((sink, checkpoints, events)) = protected {
+        runtime = runtime.with_transition_sink(sink.root(), checkpoints, sink.clone(), events);
+    }
     // ADR 0038: record mode installs a RecordingClock (captures the timestamp sequence);
     // replay mode a RecordedClock (re-feeds it). Live keeps the default SystemClock.
     if let Some(clock) = mode.runtime_clock() {
@@ -1144,12 +1276,16 @@ fn build_runtime(
     // engine's point of view.
     let callbacks = callbacks.clone();
     runtime.on_event(Box::new(move |event: &RunEvent| {
-        if let Ok(payload) = serde_json::to_string(event) {
-            callbacks.on_event(payload);
-        }
+        forward_event(callbacks.as_ref(), event);
     }));
 
     Ok(runtime)
+}
+
+fn forward_event(callbacks: &dyn HostCallbacks, event: &RunEvent) {
+    if let Ok(payload) = serde_json::to_string(event) {
+        callbacks.on_event(payload);
+    }
 }
 
 /// ADR 0049 D1: the runtime's checkpoint sink, backed by the host's `on_checkpoint`.
@@ -1501,6 +1637,7 @@ fn build_map_agent_handler(
     fs_run_id: &RunId,
     memory_store: &Arc<dyn MemoryStore>,
     mode: &ReplayMode,
+    transition_events: Option<&Arc<TransitionEvents>>,
 ) -> BridgeResult<ailu_graph_runtime::NodeHandler> {
     let agent = build_react_agent(
         node_id,
@@ -1513,9 +1650,10 @@ fn build_map_agent_handler(
         memory_store,
         mode,
     )?;
-    // ADR 0050: per-spawn lifecycle events go straight to the host's `on_event`, like token
-    // deltas — never onto the runtime EventBus, so checkpoints, journals and replay are unchanged.
-    let events = callbacks.clone();
+    // ADR 0050: per-spawn lifecycle events bypass the runtime EventBus. Protected runs
+    // stage them alongside the durable lifecycle so the host sees the original order.
+    let callbacks = callbacks.clone();
+    let transition_events = transition_events.cloned();
     Ok(map_node_handler(
         agent,
         node_id.to_owned(),
@@ -1523,8 +1661,10 @@ fn build_map_agent_handler(
         map_spec.join_at.clone(),
         map_spec.suspend_for_approval,
         Some(Arc::new(move |event: RunEvent| {
-            if let Ok(payload) = serde_json::to_string(&event) {
-                events.on_event(payload);
+            if let Some(events) = &transition_events {
+                events.stage_observation(event);
+            } else {
+                forward_event(callbacks.as_ref(), &event);
             }
         })),
     ))
@@ -2390,6 +2530,15 @@ fn build_reranker_node(
             NodeOutput::update(BTreeMap::from([(into.clone(), Value::Array(reordered))]))
         })
     }))
+}
+
+#[cfg(test)]
+fn build_runtime(
+    spec: &EngineSpec,
+    callbacks: SharedCallbacks,
+    mode: &ReplayMode,
+) -> BridgeResult<GraphRuntime> {
+    build_invocation_runtime(spec, callbacks, mode, None)
 }
 
 #[cfg(test)]

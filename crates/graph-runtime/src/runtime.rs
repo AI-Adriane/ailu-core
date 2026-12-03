@@ -248,7 +248,11 @@ use crate::interfaces::{
     CheckpointSink, Checkpointer, Clock, EventBus, EventObserver, InMemoryCheckpointer,
     InMemoryConditionRegistry, InMemoryEventBus, InMemoryNodeRegistry, NodeRegistry, SystemClock,
 };
+use crate::transition::{EventDelivery, PendingEvent};
 use crate::types::{Checkpoint, CheckpointId, RunEvent};
+use crate::{
+    TransitionBoundary, TransitionError, TransitionEvents, TransitionMode, TransitionSink,
+};
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum RuntimeError {
@@ -274,6 +278,8 @@ pub enum RuntimeError {
     /// there rather than go on past a state the host does not hold.
     #[error("the host could not keep checkpoint '{0}': {1}")]
     CheckpointSaveFailed(String, String),
+    #[error(transparent)]
+    Transition(#[from] TransitionError),
 }
 
 /// The items a fan-out node (`kind` is `mapAgents` or `mapSubgraph`) runs over (ADR 0050).
@@ -700,6 +706,13 @@ struct GraphCtx<'a> {
 /// precisely what keeps checkpoint-per-node meaningful.
 pub type CancelCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
+struct ProtectedTransitions {
+    root: RunId,
+    mode: TransitionMode,
+    sink: Arc<dyn TransitionSink>,
+    events: Arc<TransitionEvents>,
+}
+
 pub struct GraphRuntime {
     graph: GraphDefinition,
     node_by_id: HashMap<String, NodeDefinition>,
@@ -725,6 +738,7 @@ pub struct GraphRuntime {
     /// The host's checkpoint store (ADR 0049 D1). `None` — the default — keeps checkpoints in
     /// memory only, exactly as before.
     checkpoint_sink: Option<Arc<dyn CheckpointSink>>,
+    transitions: Option<ProtectedTransitions>,
     /// Validated host options, never taken from a graph or its channels.
     fan_out_limits: FanOutLimits,
 }
@@ -750,6 +764,7 @@ impl GraphRuntime {
             steps: Mutex::new(HashMap::new()),
             cancel: None,
             checkpoint_sink: None,
+            transitions: None,
             fan_out_limits: FanOutLimits::default(),
         }
     }
@@ -855,6 +870,23 @@ impl GraphRuntime {
         self.events.on_event(callback);
     }
 
+    /// Select awaited protected boundaries for one root and its descendants.
+    pub fn with_transition_sink(
+        mut self,
+        root: RunId,
+        mode: TransitionMode,
+        sink: Arc<dyn TransitionSink>,
+        events: Arc<TransitionEvents>,
+    ) -> Self {
+        self.transitions = Some(ProtectedTransitions {
+            root,
+            mode,
+            sink,
+            events,
+        });
+        self
+    }
+
     /// The checkpoint store, for inspection / tests.
     pub fn checkpointer(&self) -> &InMemoryCheckpointer {
         &self.checkpointer
@@ -874,6 +906,7 @@ impl GraphRuntime {
         run_id: RunId,
         initial_data: BTreeMap<String, Value>,
     ) -> Result<GraphState, RuntimeError> {
+        self.check_transition_root(&run_id)?;
         self.start_with_ctx(run_id, without_engine_owned(initial_data), self.top_ctx())
             .await
     }
@@ -898,7 +931,7 @@ impl GraphRuntime {
             created_at: now.clone(),
             updated_at: now,
         };
-        let state = self.persist_checkpoint(state).await?;
+        let state = self.persist_boundary(state, true, |_| None).await?;
         self.run_loop(state, ctx).await
     }
 
@@ -929,6 +962,7 @@ impl GraphRuntime {
 
     /// Resume a previously suspended run from its latest checkpoint.
     pub async fn resume(&self, run_id: &RunId) -> Result<GraphState, RuntimeError> {
+        self.check_transition_root(run_id)?;
         self.resume_with_ctx(run_id, self.top_ctx()).await
     }
 
@@ -981,13 +1015,13 @@ impl GraphRuntime {
         }
         state.updated_at = self.now_string();
 
-        self.events.emit(RunEvent::RunResumed {
+        self.emit(RunEvent::RunResumed {
             run_id: state.run_id.clone(),
             node_id: state.current_node_id.clone(),
             timestamp: self.now_string(),
         });
 
-        let state = self.persist_checkpoint(state).await?;
+        let state = self.persist_boundary(state, true, |_| None).await?;
         self.run_loop(state, ctx).await
     }
 
@@ -998,6 +1032,13 @@ impl GraphRuntime {
         run_id: &RunId,
         patch: BTreeMap<String, Value>,
     ) -> Result<GraphState, RuntimeError> {
+        if self.transitions.is_some() {
+            return Err(TransitionError::Protocol(
+                "protected persistence supports start and resume".to_owned(),
+            )
+            .into());
+        }
+
         let checkpoint = self
             .checkpointer
             .load(run_id)
@@ -1030,6 +1071,13 @@ impl GraphRuntime {
         name: &str,
         payload: Value,
     ) -> Result<GraphState, RuntimeError> {
+        if self.transitions.is_some() {
+            return Err(TransitionError::Protocol(
+                "protected persistence supports start and resume".to_owned(),
+            )
+            .into());
+        }
+
         let checkpoint = self
             .checkpointer
             .load(run_id)
@@ -1073,6 +1121,13 @@ impl GraphRuntime {
         run_id: &RunId,
         checkpoint_id: &CheckpointId,
     ) -> Result<GraphState, RuntimeError> {
+        if self.transitions.is_some() {
+            return Err(TransitionError::Protocol(
+                "protected persistence supports start and resume".to_owned(),
+            )
+            .into());
+        }
+
         let checkpoint = self
             .checkpointer
             .load_by_id(checkpoint_id)
@@ -1138,19 +1193,22 @@ impl GraphRuntime {
                 state.updated_at = self.now_string();
                 // Checkpoint FIRST, then emit — a consumer that reacts to the event must never
                 // observe it before the state it describes is durable.
-                let state = self.persist_checkpoint(state).await?;
-                self.events.emit(RunEvent::RunCancelled {
-                    run_id: state.run_id.clone(),
-                    node_id: state.current_node_id.clone(),
-                    timestamp: self.now_string(),
-                });
+                let state = self
+                    .persist_boundary(state, false, |state| {
+                        Some(RunEvent::RunCancelled {
+                            run_id: state.run_id.clone(),
+                            node_id: state.current_node_id.clone(),
+                            timestamp: self.now_string(),
+                        })
+                    })
+                    .await?;
                 return Ok(state);
             }
             let node_id = state.current_node_id.clone();
             state = self.execute_node(node_id, state, ctx).await?;
         }
-        if state.status == GraphStatus::Completed {
-            self.events.emit(RunEvent::RunCompleted {
+        if self.transitions.is_none() && state.status == GraphStatus::Completed {
+            self.emit(RunEvent::RunCompleted {
                 run_id: state.run_id.clone(),
                 timestamp: self.now_string(),
             });
@@ -1172,7 +1230,7 @@ impl GraphRuntime {
 
         self.consume_step(&state.run_id, ctx.graph)?;
 
-        self.events.emit(RunEvent::NodeStarted {
+        self.emit(RunEvent::NodeStarted {
             run_id: state.run_id.clone(),
             node_id: node_id.clone(),
             timestamp: self.now_string(),
@@ -1234,7 +1292,7 @@ impl GraphRuntime {
                 break output;
             };
             let category = output.failure_category.unwrap_or(FailureCategory::Unknown);
-            self.events.emit(RunEvent::NodeFailed {
+            self.emit(RunEvent::NodeFailed {
                 run_id: state.run_id.clone(),
                 node_id: node_id.clone(),
                 error: error.clone(),
@@ -1263,16 +1321,19 @@ impl GraphRuntime {
                     state.current_node_id = error_edge.to.clone();
                     state.version += 1;
                     state.updated_at = self.now_string();
-                    let persisted = self.persist_checkpoint(state).await?;
-                    self.events.emit(RunEvent::NodeErrorRouted {
-                        run_id: persisted.run_id.clone(),
-                        node_id: node_id.clone(),
-                        error_edge_id: error_edge.id.clone(),
-                        to_node_id: error_edge.to.clone(),
-                        category,
-                        error,
-                        timestamp: self.now_string(),
-                    });
+                    let persisted = self
+                        .persist_boundary(state, false, |persisted| {
+                            Some(RunEvent::NodeErrorRouted {
+                                run_id: persisted.run_id.clone(),
+                                node_id: node_id.clone(),
+                                error_edge_id: error_edge.id.clone(),
+                                to_node_id: error_edge.to.clone(),
+                                category,
+                                error,
+                                timestamp: self.now_string(),
+                            })
+                        })
+                        .await?;
                     return Ok(persisted);
                 }
 
@@ -1281,12 +1342,15 @@ impl GraphRuntime {
                 state.status = GraphStatus::Failed;
                 state.version += 1;
                 state.updated_at = self.now_string();
-                let persisted = self.persist_checkpoint(state).await?;
-                self.events.emit(RunEvent::RunFailed {
-                    run_id: persisted.run_id.clone(),
-                    error,
-                    timestamp: self.now_string(),
-                });
+                let persisted = self
+                    .persist_boundary(state, false, |persisted| {
+                        Some(RunEvent::RunFailed {
+                            run_id: persisted.run_id.clone(),
+                            error,
+                            timestamp: self.now_string(),
+                        })
+                    })
+                    .await?;
                 return Ok(persisted);
             }
             // No sleep between attempts (see backoff note above).
@@ -1329,7 +1393,7 @@ impl GraphRuntime {
                 output.wait_for_signal.as_deref(),
             );
             state.channels = channels;
-            self.events.emit(RunEvent::NodeCompleted {
+            self.emit(RunEvent::NodeCompleted {
                 run_id: state.run_id.clone(),
                 node_id: node_id.clone(),
                 output: mask_no_log(output.update, &ctx.graph.channels),
@@ -1343,7 +1407,7 @@ impl GraphRuntime {
         let mut channels = state.channels.clone();
         self.apply_update(&mut channels, output.update.clone(), ctx.graph);
 
-        self.events.emit(RunEvent::NodeCompleted {
+        self.emit(RunEvent::NodeCompleted {
             run_id: state.run_id.clone(),
             node_id: node_id.clone(),
             output: mask_no_log(output.update, &ctx.graph.channels),
@@ -1368,7 +1432,7 @@ impl GraphRuntime {
             let snapshot = handler_view(&state);
             // Announce all branches up front (they run concurrently from here).
             for parallel_id in &fan.parallel_to {
-                self.events.emit(RunEvent::NodeStarted {
+                self.emit(RunEvent::NodeStarted {
                     run_id: state.run_id.clone(),
                     node_id: parallel_id.clone(),
                     timestamp: self.now_string(),
@@ -1408,7 +1472,7 @@ impl GraphRuntime {
                     .unwrap_or(1);
                 let mut attempt: u32 = 1;
                 while let Some(error) = outputs[index].failure.clone() {
-                    self.events.emit(RunEvent::NodeFailed {
+                    self.emit(RunEvent::NodeFailed {
                         run_id: state.run_id.clone(),
                         node_id: parallel_id.clone(),
                         error: error.clone(),
@@ -1456,7 +1520,7 @@ impl GraphRuntime {
             for (parallel_id, branch) in branch_ids.into_iter().zip(outputs) {
                 let update = without_engine_owned(branch.update);
                 self.apply_update(&mut state.channels, update.clone(), ctx.graph);
-                self.events.emit(RunEvent::NodeCompleted {
+                self.emit(RunEvent::NodeCompleted {
                     run_id: state.run_id.clone(),
                     node_id: parallel_id,
                     output: mask_no_log(update, &ctx.graph.channels),
@@ -1498,13 +1562,16 @@ impl GraphRuntime {
     ) -> Result<GraphState, RuntimeError> {
         state.status = GraphStatus::Suspended;
         state.updated_at = self.now_string();
-        let persisted = self.persist_checkpoint(state).await?;
-        self.events.emit(RunEvent::RunSuspended {
-            run_id: persisted.run_id.clone(),
-            node_id: node_id.clone(),
-            reason: reason.to_owned(),
-            timestamp: self.now_string(),
-        });
+        let persisted = self
+            .persist_boundary(state, false, |persisted| {
+                Some(RunEvent::RunSuspended {
+                    run_id: persisted.run_id.clone(),
+                    node_id: node_id.clone(),
+                    reason: reason.to_owned(),
+                    timestamp: self.now_string(),
+                })
+            })
+            .await?;
         Ok(persisted)
     }
 
@@ -1549,16 +1616,12 @@ impl GraphRuntime {
         // carries the child's suspended snapshot in `__subgraphStates` (written on the
         // suspend path below); reseed it here so the in-process AND cross-call paths both
         // resume the child rather than restarting it.
-        if self.checkpointer.load(&child_run_id).is_none() {
-            if let Some(child_state) = get_subgraph_state(&state, &child_run_id) {
-                self.seed_subgraph_checkpoint(&child_run_id, child_state);
-            }
-        }
+        let resume_child = self.restore_child(&state, &child_run_id, child_ctx.graph)?;
 
         // Re-attach to a suspended child if one exists; otherwise start it fresh.
         // The recursive child run is boxed to break the async-recursion cycle
         // (execute_node → execute_subgraph → start/resume → run_loop → execute_node).
-        let child_state = if self.checkpointer.load(&child_run_id).is_some() {
+        let child_state = if resume_child {
             Box::pin(self.resume_with_ctx(&child_run_id, child_ctx)).await?
         } else {
             Box::pin(self.start_with_ctx(child_run_id.clone(), child_initial, child_ctx)).await?
@@ -1581,12 +1644,15 @@ impl GraphRuntime {
             state.status = GraphStatus::Cancelled;
             state.version += 1;
             state.updated_at = self.now_string();
-            let state = self.persist_checkpoint(state).await?;
-            self.events.emit(RunEvent::RunCancelled {
-                run_id: state.run_id.clone(),
-                node_id: node_id.clone(),
-                timestamp: self.now_string(),
-            });
+            let state = self
+                .persist_boundary(state, false, |state| {
+                    Some(RunEvent::RunCancelled {
+                        run_id: state.run_id.clone(),
+                        node_id: node_id.clone(),
+                        timestamp: self.now_string(),
+                    })
+                })
+                .await?;
             return Ok(state);
         }
 
@@ -1607,7 +1673,7 @@ impl GraphRuntime {
             node.output_mapping.as_ref(),
         );
 
-        self.events.emit(RunEvent::NodeCompleted {
+        self.emit(RunEvent::NodeCompleted {
             run_id: state.run_id.clone(),
             node_id: node_id.clone(),
             output: mask_no_log(child_state.channels.clone(), &entry.graph.channels),
@@ -1696,7 +1762,7 @@ impl GraphRuntime {
         ) {
             Ok(items) => items,
             Err(error) => {
-                self.events.emit(RunEvent::NodeFailed {
+                self.emit(RunEvent::NodeFailed {
                     run_id: state.run_id.clone(),
                     node_id: node_id.clone(),
                     error: error.clone(),
@@ -1724,7 +1790,7 @@ impl GraphRuntime {
         let kept = match kept_map_results(&state, &node_id, &items) {
             Ok(kept) => kept,
             Err(error) => {
-                self.events.emit(RunEvent::NodeFailed {
+                self.emit(RunEvent::NodeFailed {
                     run_id: state.run_id.clone(),
                     node_id: node_id.clone(),
                     error: error.clone(),
@@ -1738,18 +1804,6 @@ impl GraphRuntime {
         let to_run: Vec<usize> = (0..items.len())
             .filter(|index| !kept.contains_key(index))
             .collect();
-
-        // Cross-call reseed (napi rebuilds the checkpointer every call): a child that suspended on
-        // a prior call is absent from `self.checkpointer` here — reseed from the parent's carried
-        // `__subgraphStates` snapshot, exactly as `execute_subgraph` does per-child.
-        for &index in &to_run {
-            let child_run_id = &child_run_ids[index];
-            if self.checkpointer.load(child_run_id).is_none() {
-                if let Some(child_state) = get_subgraph_state(&state, child_run_id) {
-                    self.seed_subgraph_checkpoint(child_run_id, child_state);
-                }
-            }
-        }
 
         // Each admitted child's future uses the SAME snapshot (map-reduce, not a chain):
         // no child observes another's write mid-flight. Admission bounds this allocation;
@@ -1768,25 +1822,41 @@ impl GraphRuntime {
                         child_initial.insert(key.clone(), value.clone());
                     }
                 }
-                let already_checkpointed = self.checkpointer.load(child_run_id).is_some();
+                let already_checkpointed =
+                    self.restore_child(&state, child_run_id, child_ctx.graph);
                 child_budgets.run(pending_index, async move {
-                    if already_checkpointed {
-                        Box::pin(self.resume_with_ctx(child_run_id, child_ctx)).await
-                    } else {
-                        Box::pin(self.start_with_ctx(
-                            child_run_id.clone(),
-                            child_initial,
-                            child_ctx,
-                        ))
-                        .await
-                    }
+                    let result = match already_checkpointed {
+                        Ok(true) => Box::pin(self.resume_with_ctx(child_run_id, child_ctx)).await,
+                        Ok(false) => {
+                            Box::pin(self.start_with_ctx(
+                                child_run_id.clone(),
+                                child_initial,
+                                child_ctx,
+                            ))
+                            .await
+                        }
+                        Err(error) => Err(error),
+                    };
+                    (index, result)
                 })
             })
             .collect();
-        let results: Vec<_> = futures_util::stream::iter(futures)
-            .buffered(fan_out_concurrency())
-            .collect()
-            .await;
+        let children = futures_util::stream::iter(futures);
+        let results = if self.transitions.is_some() {
+            // A rejected boundary must escape even when a lower-index sibling is still waiting.
+            let mut children = children.buffer_unordered(fan_out_concurrency());
+            let mut results = Vec::with_capacity(to_run.len());
+            while let Some((index, result)) = children.next().await {
+                match result {
+                    Err(RuntimeError::Transition(error)) => return Err(error.into()),
+                    _ => results.push((index, result)),
+                }
+            }
+            results.sort_by_key(|(index, _)| *index);
+            results
+        } else {
+            children.buffered(fan_out_concurrency()).collect().await
+        };
 
         // One slot per item, in index order: the kept elements, then what this entry produced.
         let mut join_slots: Vec<Option<Value>> = (0..items.len())
@@ -1797,7 +1867,7 @@ impl GraphRuntime {
         let mut any_suspended = false;
         // ADR 0044 — at least one fanned-out child stopped at a node boundary.
         let mut any_cancelled = false;
-        for (&index, result) in to_run.iter().zip(results) {
+        for (index, result) in results {
             let child_run_id = &child_run_ids[index];
             let element = match result {
                 Ok(child_state) if child_state.status == GraphStatus::Suspended => {
@@ -1855,12 +1925,15 @@ impl GraphRuntime {
         // parent on a gate that no longer has any reason to be decided.
         if any_cancelled {
             state.status = GraphStatus::Cancelled;
-            let state = self.persist_checkpoint(state).await?;
-            self.events.emit(RunEvent::RunCancelled {
-                run_id: state.run_id.clone(),
-                node_id: node_id.clone(),
-                timestamp: self.now_string(),
-            });
+            let state = self
+                .persist_boundary(state, false, |state| {
+                    Some(RunEvent::RunCancelled {
+                        run_id: state.run_id.clone(),
+                        node_id: node_id.clone(),
+                        timestamp: self.now_string(),
+                    })
+                })
+                .await?;
             return Ok(state);
         }
 
@@ -1876,7 +1949,7 @@ impl GraphRuntime {
         state
             .channels
             .insert(map_spec.join_at.clone(), Value::Array(join_values.clone()));
-        self.events.emit(RunEvent::NodeCompleted {
+        self.emit(RunEvent::NodeCompleted {
             run_id: state.run_id.clone(),
             node_id: node_id.clone(),
             output: mask_no_log(
@@ -1904,6 +1977,43 @@ impl GraphRuntime {
             }
         }
         self.persist_checkpoint(state).await
+    }
+
+    fn restore_child(
+        &self,
+        parent: &GraphState,
+        child: &RunId,
+        graph: &GraphDefinition,
+    ) -> Result<bool, RuntimeError> {
+        if self.transitions.is_none() && self.checkpointer.load(child).is_some() {
+            return Ok(true);
+        }
+        let snapshot = get_subgraph_state(parent, child);
+        if let Some(transitions) = &self.transitions {
+            let has_snapshot = parent
+                .channels
+                .get(SUBGRAPH_STATES_KEY)
+                .and_then(|states| states.get(child.as_str()))
+                .is_some();
+            if child.0.is_empty()
+                || child == &transitions.root
+                || child == &parent.run_id
+                || (has_snapshot
+                    && snapshot.as_ref().is_none_or(|snapshot| {
+                        &snapshot.run_id != child || snapshot.graph_id != graph.id
+                    }))
+            {
+                return Err(TransitionError::Protocol(
+                    "child checkpoint does not match its protected target".to_owned(),
+                )
+                .into());
+            }
+        }
+        if let Some(snapshot) = snapshot {
+            self.seed_subgraph_checkpoint(child, snapshot);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Seed a child run's suspended snapshot into this runtime's checkpointer (used when
@@ -1976,50 +2086,168 @@ impl GraphRuntime {
         state.status = GraphStatus::Failed;
         state.version += 1;
         state.updated_at = self.now_string();
-        let persisted = self.persist_checkpoint(state).await?;
-        self.events.emit(RunEvent::RunFailed {
-            run_id: persisted.run_id.clone(),
-            error,
-            timestamp: self.now_string(),
-        });
+        let persisted = self
+            .persist_boundary(state, false, |persisted| {
+                Some(RunEvent::RunFailed {
+                    run_id: persisted.run_id.clone(),
+                    error,
+                    timestamp: self.now_string(),
+                })
+            })
+            .await?;
         Ok(persisted)
     }
 
-    /// Write a checkpoint (after every node completion and state mutation) and, when a host
-    /// sink is installed, await the host keeping it (ADR 0049 D1). The run does not go on past
-    /// a checkpoint the host could not keep, and an event that follows a checkpoint is emitted
-    /// only once the host holds it.
+    fn check_transition_root(&self, run_id: &RunId) -> Result<(), RuntimeError> {
+        if self
+            .transitions
+            .as_ref()
+            .is_some_and(|transitions| &transitions.root != run_id)
+        {
+            return Err(TransitionError::Protocol(
+                "run ID does not match the protected root".to_owned(),
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    fn emit(&self, event: RunEvent) {
+        if let Some(transitions) = &self.transitions {
+            transitions.events.push(event, EventDelivery::Durable);
+        } else {
+            self.events.emit(event);
+        }
+    }
+
     async fn persist_checkpoint(&self, state: GraphState) -> Result<GraphState, RuntimeError> {
-        let (state, checkpoint) = self.write_checkpoint(state);
-        if let Some(sink) = &self.checkpoint_sink {
-            let id = checkpoint.id.0.clone();
-            sink.keep(checkpoint)
-                .await
-                .map_err(|reason| RuntimeError::CheckpointSaveFailed(id, reason))?;
+        self.persist_boundary(state, false, |_| None).await
+    }
+
+    async fn persist_boundary(
+        &self,
+        state: GraphState,
+        entry: bool,
+        after_checkpoint: impl FnOnce(&GraphState) -> Option<RunEvent> + Send,
+    ) -> Result<GraphState, RuntimeError> {
+        let checkpoint = self.stamp_checkpoint(state);
+        let id = checkpoint.id.0.clone();
+        let Some(transitions) = &self.transitions else {
+            let state = checkpoint.graph_state.clone();
+            self.checkpointer.save(checkpoint.clone());
+            if let Some(sink) = &self.checkpoint_sink {
+                sink.keep(checkpoint)
+                    .await
+                    .map_err(|reason| RuntimeError::CheckpointSaveFailed(id, reason))?;
+            }
+            if let Some(event) = after_checkpoint(&state) {
+                self.events.emit(event);
+            }
+            return Ok(state);
+        };
+
+        let state = &checkpoint.graph_state;
+        let root = state.run_id == transitions.root;
+        let per_node = transitions.mode == TransitionMode::PerNode;
+        let status = state.status;
+        let closing = after_checkpoint(state).or_else(|| {
+            (status == GraphStatus::Completed).then(|| RunEvent::RunCompleted {
+                run_id: state.run_id.clone(),
+                timestamp: self.now_string(),
+            })
+        });
+        let (events, observations) = {
+            let mut pending = transitions
+                .events
+                .pending
+                .lock()
+                .expect("pending events mutex poisoned");
+            if let Some(event) = closing {
+                let delivery =
+                    if per_node && !root && matches!(event, RunEvent::RunSuspended { .. }) {
+                        EventDelivery::Deferred
+                    } else {
+                        EventDelivery::Durable
+                    };
+                pending.push(PendingEvent { event, delivery });
+            }
+            if !per_node && !(root && (entry || status != GraphStatus::Running)) {
+                let state = checkpoint.graph_state.clone();
+                self.checkpointer.save(checkpoint);
+                return Ok(state);
+            }
+            let include_deferred =
+                root && matches!(status, GraphStatus::Suspended | GraphStatus::Cancelled);
+            let mut events = Vec::new();
+            let mut observations = Vec::new();
+            for item in pending.extract_if(.., |item| {
+                !per_node
+                    || (item.event.run_id() == &state.run_id
+                        && item.delivery != EventDelivery::Deferred)
+                    || (include_deferred && item.delivery == EventDelivery::Deferred)
+            }) {
+                if item.delivery == EventDelivery::ObserverOnly {
+                    observations.push((events.len(), item.event));
+                } else {
+                    events.push(item.event);
+                }
+            }
+            (events, observations)
+        };
+        let target = state.run_id.clone();
+        let committed = transitions
+            .sink
+            .commit(TransitionBoundary { checkpoint, events })
+            .await?;
+        let state = committed.checkpoint.graph_state.clone();
+        if !root && status == GraphStatus::Suspended && state.status == GraphStatus::Cancelled {
+            transitions
+                .events
+                .pending
+                .lock()
+                .expect("pending events mutex poisoned")
+                .retain(|item| {
+                    !(item.delivery == EventDelivery::Deferred && item.event.run_id() == &target)
+                });
+        }
+        self.checkpointer.save(committed.checkpoint);
+        // A receipt can replace the closing event. Deliver the acknowledged lifecycle
+        // events in their original positions around the observer-only events.
+        let mut durable = committed.events.into_iter();
+        let mut position = 0;
+        for (next_position, observation) in observations {
+            for event in durable.by_ref().take(next_position - position) {
+                self.events.emit(event);
+            }
+            position = next_position;
+            (transitions.events.observer)(&observation);
+        }
+        for event in durable {
+            self.events.emit(event);
         }
         Ok(state)
     }
 
-    /// The in-memory write alone: assign the next checkpoint id, store the checkpoint, return the
-    /// stamped state and the checkpoint. Consumes one clock tick, as it always has, so a replay's
-    /// recorded clock stays in step.
-    fn write_checkpoint(&self, mut state: GraphState) -> (GraphState, Checkpoint) {
-        // A run that ends keeps no item results (ADR 0045 rev. 1 R4): only a run that can still
-        // be resumed needs them. A cancelled run keeps them: it resumes from its last checkpoint
-        // like any other (ADR 0044), and that resume must not run its finished items again.
+    fn write_checkpoint(&self, state: GraphState) -> (GraphState, Checkpoint) {
+        let checkpoint = self.stamp_checkpoint(state);
+        self.checkpointer.save(checkpoint.clone());
+        (checkpoint.graph_state.clone(), checkpoint)
+    }
+
+    /// Stamp each boundary before building any event that historically followed the checkpoint.
+    fn stamp_checkpoint(&self, mut state: GraphState) -> Checkpoint {
+        // Only a run that can still be resumed needs the kept map results (ADR 0045 rev. 1 R4).
         if matches!(state.status, GraphStatus::Completed | GraphStatus::Failed) {
             state.channels.remove(MAP_RESULTS_KEY);
         }
         let id = self.next_checkpoint_id(&state.run_id);
         state.checkpoint_id = Some(id.0.clone());
-        let checkpoint = Checkpoint {
+        Checkpoint {
             id,
             run_id: state.run_id.clone(),
-            graph_state: state.clone(),
+            graph_state: state,
             created_at: self.now_string(),
-        };
-        self.checkpointer.save(checkpoint.clone());
-        (state, checkpoint)
+        }
     }
 
     fn next_checkpoint_id(&self, run_id: &RunId) -> CheckpointId {

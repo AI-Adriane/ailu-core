@@ -69,6 +69,7 @@ struct NapiCallbacks {
     /// The host's checkpoint store (ADR 0049 D1). OPTIONAL like `is_cancelled`: a caller that
     /// keeps no checkpoints passes nothing, and the spec never asks for them.
     on_checkpoint: Option<Arc<StringCallback>>,
+    on_transition: Option<Arc<StringCallback>>,
 }
 
 impl NapiCallbacks {
@@ -85,6 +86,7 @@ impl NapiCallbacks {
             on_event: Arc::new(on_event),
             is_cancelled: is_cancelled.map(Arc::new),
             on_checkpoint: on_checkpoint.map(Arc::new),
+            on_transition: None,
         }
     }
 }
@@ -121,6 +123,13 @@ impl HostCallbacks for NapiCallbacks {
             Some(tsfn) => call_js_text(tsfn, checkpoint_json).await.map(|_| ()),
             None => Ok(()),
         }
+    }
+    async fn on_transition(&self, proposal_json: String) -> BridgeResult<String> {
+        let callback = self
+            .on_transition
+            .as_ref()
+            .ok_or_else(|| "the host has no protected transition callback".to_owned())?;
+        call_js_text(callback, proposal_json).await
     }
 }
 
@@ -367,6 +376,50 @@ pub async fn engine_resume(
     ailu_runtime_bridge::run(spec_json, callbacks, Entry::Resume)
         .await
         .map_err(to_napi)
+}
+
+/// Start a catalog run with the awaited protected transaction callback (ADR 0061).
+#[napi(
+    ts_args_type = "specJson: string, onNode: (payloadJson: string) => Promise<string>, onCondition: (payloadJson: string) => Promise<string>, onEvent: (payloadJson: string) => void, onTransition: (proposalJson: string) => Promise<string>, isCancelled?: () => Promise<string>",
+    ts_return_type = "Promise<string>"
+)]
+pub async fn engine_run_protected(
+    spec_json: String,
+    on_node: StringCallback,
+    on_condition: StringCallback,
+    on_event: StringCallback,
+    on_transition: StringCallback,
+    is_cancelled: Option<StringCallback>,
+) -> String {
+    let mut callbacks = NapiCallbacks::new(on_node, on_condition, on_event, is_cancelled, None);
+    callbacks.on_transition = Some(Arc::new(on_transition));
+    protected_outcome(spec_json, callbacks, Entry::Start).await
+}
+
+/// Resume a catalog run with the awaited protected transaction callback (ADR 0061).
+#[napi(
+    ts_args_type = "specJson: string, onNode: (payloadJson: string) => Promise<string>, onCondition: (payloadJson: string) => Promise<string>, onEvent: (payloadJson: string) => void, onTransition: (proposalJson: string) => Promise<string>, isCancelled?: () => Promise<string>",
+    ts_return_type = "Promise<string>"
+)]
+pub async fn engine_resume_protected(
+    spec_json: String,
+    on_node: StringCallback,
+    on_condition: StringCallback,
+    on_event: StringCallback,
+    on_transition: StringCallback,
+    is_cancelled: Option<StringCallback>,
+) -> String {
+    let mut callbacks = NapiCallbacks::new(on_node, on_condition, on_event, is_cancelled, None);
+    callbacks.on_transition = Some(Arc::new(on_transition));
+    protected_outcome(spec_json, callbacks, Entry::Resume).await
+}
+
+async fn protected_outcome(spec_json: String, callbacks: NapiCallbacks, entry: Entry) -> String {
+    match ailu_runtime_bridge::run_protected(spec_json, Arc::new(callbacks), entry).await {
+        Ok(outcome) => serde_json::json!({ "ok": true, "outcome": outcome }),
+        Err(error) => serde_json::json!({ "ok": false, "error": error.to_wire() }),
+    }
+    .to_string()
 }
 
 /// Grant the approved tools carried in `spec_json.approvedTools`, write them into
