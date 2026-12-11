@@ -166,9 +166,16 @@ const buildRetrievalCapsule = (
   const asRecord = (item: unknown): Record<string, unknown> =>
     typeof item === "object" && item !== null && !Array.isArray(item) ? (item as Record<string, unknown>) : {};
   const order = chunksArr.map((item) => asRecord(item).id ?? null);
+  // Optional per-passage fingerprint, fixed at render time: `revision` passed through, and
+  // `contentHash` = sha256 of the content as served. Absent inputs leave the keys out.
   const chunks = chunksArr.map((item) => {
     const record = asRecord(item);
-    return { id: record.id ?? null, provenance: record.provenance ?? [] };
+    return {
+      id: record.id ?? null,
+      provenance: record.provenance ?? [],
+      ...("revision" in record ? { revision: record.revision } : {}),
+      ...("content" in record ? { contentHash: sha256Hex(valueToText(record.content)) } : {})
+    };
   });
 
   const discarded = (cfg.discardedFrom ?? []).flatMap((name) =>

@@ -4,6 +4,9 @@ import { components } from "./components.js";
 import type { HttpFetchRequestInit, HttpFetchResponseLike } from "./components.js";
 import { createGraph, rustEngineAvailable } from "./index.js";
 
+/** sha256("cat facts") — the same literal is asserted by the Rust capsule test. */
+const CAT_FACTS_SHA256 = "6a078e0b2da2107b03dd07203a4632eab91603f52b8834f95e3480a15063ec15";
+
 /**
  * Component-node tests. The TS-fallback handler tests run everywhere; the
  * "through Rust" test runs only when the native addon is present (built via
@@ -47,6 +50,7 @@ describe("@ailu-ai/graph-sdk — components (TS fallback handlers)", () => {
           id: "d1",
           content: "cat facts",
           score: 0.9,
+          revision: "r7",
           provenance: [{ stage: "rerank", algorithm: "cross-encoder", algorithmVersion: null, score: 0.9 }]
         }
       ],
@@ -85,6 +89,32 @@ describe("@ailu-ai/graph-sdk — components (TS fallback handlers)", () => {
     expect(capsule.renderedHash).toHaveLength(64);
     expect(capsule.queryHash).toHaveLength(64);
     expect(capsule.renderedHash).not.toBe(capsule.queryHash);
+    // Per-passage fingerprint: revision passed through, sha256 of the served content.
+    expect(capsule.chunks[0]).toMatchObject({ revision: "r7", contentHash: CAT_FACTS_SHA256 });
+  });
+
+  it("promptBuilder's TS handler fingerprints passages like Rust and reads old passages", async () => {
+    const { handler } = components.promptBuilder({
+      template: "{{q}}",
+      into: "prompt",
+      capsule: { into: "capsule", chunksFrom: "chunks", queryFrom: "q" }
+    });
+    const run = async (chunks: unknown[]) =>
+      (await handler(undefined as never, { channels: { q: "x", chunks } } as never, undefined as never)) as {
+        capsule: { chunks: unknown[] };
+      };
+
+    const current = await run([{ id: "d1", content: "cat facts", revision: "r7", provenance: [] }]);
+    expect(current.capsule.chunks[0]).toEqual({
+      id: "d1",
+      provenance: [],
+      revision: "r7",
+      contentHash: CAT_FACTS_SHA256
+    });
+
+    // A pre-fingerprint passage (no revision, no content) keeps the earlier chunk shape.
+    const old = await run([{ id: "d1", provenance: [] }]);
+    expect(old.capsule.chunks[0]).toEqual({ id: "d1", provenance: [] });
   });
 
   it("jsonValidator reports missing keys and type mismatch", async () => {
