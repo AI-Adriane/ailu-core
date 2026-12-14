@@ -3,6 +3,18 @@
 All notable changes to the Ailu engine are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+Minor release. Additive: a capsule built from passages without `revision` or `content` keeps
+its earlier shape, and readers of earlier capsules need no change.
+
+- The `promptBuilder` [ADR 0044](docs/adr/0044-retrieval-proof-capsule.md) retrieval capsule
+  now fingerprints each served passage. Every `chunks[]` entry gains two optional fields, set
+  at render time: `revision`, copied from the passage when it carries one, and `contentHash`,
+  the sha256 hex of the passage content as served. Before, the capsule had only the global
+  `renderedHash`. The Rust engine computes both, so the TypeScript and Python SDKs get them
+  together; the TypeScript reference handler matches.
+
 ## 2.10.0 — 2026-12-03
 
 Minor release. Opt-in protected persistence for native catalog runs (ADR 0061). Additive:

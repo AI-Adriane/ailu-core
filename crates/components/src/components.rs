@@ -371,10 +371,20 @@ fn build_retrieval_capsule(
     let chunks: Vec<Value> = chunks_arr
         .iter()
         .map(|item| {
-            json!({
+            let mut chunk = json!({
                 "id": item.get("id").cloned().unwrap_or(Value::Null),
                 "provenance": item.get("provenance").cloned().unwrap_or(Value::Array(Vec::new()))
-            })
+            });
+            // Optional per-passage fingerprint, fixed at render time: the passage's own
+            // `revision` (passed through) and sha256 of its content as served. Absent inputs
+            // leave the keys out, so a capsule keeps its earlier shape.
+            if let Some(revision) = item.get("revision") {
+                chunk["revision"] = revision.clone();
+            }
+            if let Some(content) = item.get("content") {
+                chunk["contentHash"] = Value::String(sha256_hex(&value_to_text(content)));
+            }
+            chunk
         })
         .collect();
 
@@ -3251,7 +3261,7 @@ mod tests {
                 (
                     "reranked",
                     json!([
-                        { "id": "d1", "content": "cat facts", "score": 0.9,
+                        { "id": "d1", "content": "cat facts", "score": 0.9, "revision": "r7",
                           "provenance": [{ "stage": "rerank", "algorithm": "cross-encoder", "algorithmVersion": null, "score": 0.9 }] }
                     ]),
                 ),
@@ -3284,6 +3294,13 @@ mod tests {
                 .len(),
             1
         );
+        // Per-passage fingerprint (decision 1419): the revision travels with the passage and
+        // the content hash is sha256 of the passage text as served.
+        assert_eq!(chunks[0].get("revision").unwrap(), "r7");
+        assert_eq!(
+            chunks[0].get("contentHash").unwrap(),
+            "6a078e0b2da2107b03dd07203a4632eab91603f52b8834f95e3480a15063ec15"
+        );
         let discarded = capsule.get("discarded").and_then(Value::as_array).unwrap();
         assert_eq!(discarded.len(), 1);
         assert_eq!(discarded[0].get("id").unwrap(), "d2");
@@ -3294,6 +3311,31 @@ mod tests {
         assert_eq!(rendered_hash.len(), 64);
         assert_eq!(query_hash.len(), 64);
         assert_ne!(rendered_hash, query_hash);
+    }
+
+    #[test]
+    fn prompt_builder_capsule_reads_a_passage_without_revision_or_content() {
+        // A passage carrying neither `revision` nor `content` (the pre-1419 shape) still
+        // yields a capsule chunk, without the optional fingerprint keys.
+        let handler = ComponentRegistry::new()
+            .build_handler(
+                "promptBuilder",
+                &json!({
+                    "template": "{{q}}",
+                    "into": "prompt",
+                    "capsule": { "into": "capsule", "chunksFrom": "chunks", "queryFrom": "q" }
+                }),
+            )
+            .unwrap();
+        let out = run(
+            &handler,
+            channels(&[
+                ("q", json!("x")),
+                ("chunks", json!([{ "id": "d1", "provenance": [] }])),
+            ]),
+        );
+        let chunk = &out.update.get("capsule").unwrap()["chunks"][0];
+        assert_eq!(chunk, &json!({ "id": "d1", "provenance": [] }));
     }
 
     #[test]
