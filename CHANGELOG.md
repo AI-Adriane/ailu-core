@@ -3,7 +3,7 @@
 All notable changes to the Ailu engine are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## 2.11.0 — 2026-12-14
 
 Minor release. Additive: a capsule built from passages without `revision` or `content` keeps
 its earlier shape, and readers of earlier capsules need no change.
