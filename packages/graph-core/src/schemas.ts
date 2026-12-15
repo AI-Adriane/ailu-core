@@ -23,6 +23,7 @@ export const NodeDefinitionSchema = z.object({
   id: NodeIdSchema,
   type: NodeTypeSchema,
   label: z.string().min(1),
+  producer: NodeIdSchema.optional(),
   subgraphId: GraphIdSchema.optional(),
   inputMapping: z.record(z.string(), z.string()).optional(),
   outputMapping: z.record(z.string(), z.string()).optional(),

@@ -712,7 +712,27 @@ async fn drive(
             // / re-runs the agent node from the latest checkpoint.
             seed_checkpoint(runtime, state);
             seed_inbox(runtime, &run_id, &spec.inbox);
-            runtime.resume(&run_id).await.map_err(RunError::Runtime)
+            let mut revision = None;
+            if let Some(approvals) = &spec.approval_records {
+                let problems = catalog_approvals::check_resume(
+                    &catalog_approvals::ResumeCheckInput {
+                        graph: json!(spec.graph),
+                        subgraphs: Some(spec.subgraphs.iter().map(|g| json!(g)).collect()),
+                        state: json!(spec.state),
+                        approved_tools: spec.approved_tools.clone(),
+                        approvals: approvals.clone(),
+                    },
+                    &mut revision,
+                );
+                if !problems.is_empty() {
+                    return Err(RunError::Runtime(protocol(problems.join("; ")).into()));
+                }
+            }
+            match revision {
+                Some(change) => runtime.resume_for_changes(&run_id, change).await,
+                None => runtime.resume(&run_id).await,
+            }
+            .map_err(RunError::Runtime)
         }
         Entry::Signal { name, payload } => {
             // Deliver an external signal to a suspended run: seed the suspended state,
@@ -2654,6 +2674,7 @@ mod tests {
             id: NodeId::from(id),
             node_type,
             label: id.to_owned(),
+            producer: None,
             subgraph_id: None,
             input_mapping: None,
             output_mapping: None,
@@ -3231,6 +3252,7 @@ mod tests {
             state: None,
             replay_journal: None,
             approved_tools: vec![],
+            approval_records: None,
             agents: [("assistant".to_owned(), agent_spec)].into_iter().collect(),
             component_nodes: BTreeMap::new(),
             map_agents: BTreeMap::new(),
@@ -4968,6 +4990,7 @@ mod tests {
             initial_data: BTreeMap::new(),
             state: Some(suspended),
             replay_journal: None,
+            approval_records: None,
             approved_tools: vec![ApprovedTool {
                 name: "refund".to_owned(),
                 requested_by: "assistant".to_owned(),
@@ -5039,6 +5062,7 @@ mod tests {
             initial_data: BTreeMap::new(),
             state: Some(suspended),
             replay_journal: None,
+            approval_records: None,
             approved_tools: vec![ApprovedTool {
                 name: "refund".to_owned(),
                 requested_by: "assistant".to_owned(),
@@ -5207,6 +5231,7 @@ mod tests {
             }),
             replay_journal: Some(journal_json),
             approved_tools: vec![],
+            approval_records: None,
             agents: BTreeMap::new(),
             component_nodes: BTreeMap::new(),
             map_agents: BTreeMap::new(),
@@ -5974,6 +5999,7 @@ mod tests {
             state: None,
             replay_journal: None,
             approved_tools: vec![],
+            approval_records: None,
             agents: [("researcher".to_owned(), agent_spec)]
                 .into_iter()
                 .collect(),

@@ -473,6 +473,7 @@ fn agent_node(id: &str) -> NodeDefinition {
         id: NodeId::from(id),
         node_type: NodeType::Agent,
         label: id.to_owned(),
+        producer: None,
         subgraph_id: None,
         input_mapping: None,
         output_mapping: None,

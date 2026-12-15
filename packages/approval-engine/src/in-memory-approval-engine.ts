@@ -4,6 +4,7 @@ import type { ApprovalEngine, RequestApprovalParams } from "./interfaces.js";
 import type { ApprovalId, ApprovalRequest } from "./types.js";
 import {
   ApprovalAlreadyResolvedError,
+  ApprovalInvalidChangeRequestError,
   ApprovalNotFoundError,
   ApprovalSelfApprovalError
 } from "./errors.js";
@@ -15,8 +16,17 @@ export class InMemoryApprovalEngine implements ApprovalEngine {
   private readonly approvals = new Map<ApprovalId, ApprovalRequest>();
 
   public async request(params: RequestApprovalParams): Promise<ApprovalRequest> {
+    const id =
+      params.supersedesApprovalId === undefined
+        ? createApprovalId()
+        : (`${params.supersedesApprovalId}:revision` as ApprovalId);
+    const existing = this.approvals.get(id);
+    if (existing) return existing;
     const approval: ApprovalRequest = {
-      id: createApprovalId(),
+      id,
+      changeRound: params.changeRound ?? 0,
+      supersedesApprovalId: params.supersedesApprovalId,
+      producer: params.producer,
       runId: params.runId,
       nodeId: params.nodeId,
       requestedBy: params.requestedBy,
@@ -46,7 +56,11 @@ export class InMemoryApprovalEngine implements ApprovalEngine {
     return resolved;
   }
 
-  public async reject(id: ApprovalId, resolvedBy: string, reason: string): Promise<ApprovalRequest> {
+  public async reject(
+    id: ApprovalId,
+    resolvedBy: string,
+    reason: string
+  ): Promise<ApprovalRequest> {
     const approval = this.getOrThrow(id);
     this.ensureCanResolve(approval, resolvedBy);
 
@@ -62,8 +76,43 @@ export class InMemoryApprovalEngine implements ApprovalEngine {
     return resolved;
   }
 
+  public async requestChanges(
+    id: ApprovalId,
+    resolvedBy: string,
+    comment: string
+  ): Promise<ApprovalRequest> {
+    const approval = this.getOrThrow(id);
+    this.ensureCanResolve(approval, resolvedBy);
+    const gate =
+      "description" in approval.subject && approval.subject.description.startsWith("gate:");
+    if (
+      !resolvedBy.trim() ||
+      !comment.trim() ||
+      [...comment].length > 500 ||
+      !gate ||
+      !approval.producer ||
+      (approval.changeRound ?? 0) >= 3
+    ) {
+      throw new ApprovalInvalidChangeRequestError(id);
+    }
+
+    const resolved: ApprovalRequest = {
+      ...approval,
+      status: "changes_requested",
+      resolvedBy,
+      resolvedAt: new Date(),
+      rejectionReason: undefined,
+      changeRequest: comment
+    };
+
+    this.approvals.set(id, resolved);
+    return resolved;
+  }
+
   public async getPending(runId?: RunId): Promise<ApprovalRequest[]> {
-    const pending = [...this.approvals.values()].filter((approval) => approval.status === "pending");
+    const pending = [...this.approvals.values()].filter(
+      (approval) => approval.status === "pending"
+    );
     if (runId === undefined) {
       return pending;
     }

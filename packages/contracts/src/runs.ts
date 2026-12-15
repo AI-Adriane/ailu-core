@@ -82,10 +82,15 @@ export const InterruptRunDtoSchema = z.object({
  * carries the pending ApprovalEngine request ids. Allowing a client to PATCH these
  * directly would be a self-approval back door (forge an unlock, or erase the pending
  * ids that the resume gate checks), so they are rejected by the patch DTO below. The
- * literals mirror `@ailu-ai/graph-sdk`'s `APPROVED_TOOLS_CHANNEL` / `APPROVAL_IDS_CHANNEL`;
- * contracts stays dependency-free of the SDK, so they are duplicated as constants here.
+ * runtime also owns the reviewer feedback and revision history channels.
+ * Contracts stays independent of the SDK.
  */
-export const RESERVED_PATCH_CHANNELS = ["__approvedTools", "__approvalIds"] as const;
+export const RESERVED_PATCH_CHANNELS = [
+  "__approvedTools",
+  "__approvalIds",
+  "__gateRevision",
+  "humanFeedback"
+] as const;
 
 export const PatchRunStateDtoSchema = z.object({
   patch: z

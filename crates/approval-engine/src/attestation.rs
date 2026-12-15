@@ -11,7 +11,7 @@
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use rand_core::OsRng;
+use getrandom::{rand_core::UnwrapErr, SysRng};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -36,6 +36,11 @@ pub struct AttestationView {
     /// when the grant is the call (it then equals `call_key`), else the tool's name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant: Option<String>,
+    /// ADR 0062 — for a `changes_requested` decision, the sha256 of the reviewer's comment. The
+    /// comment itself is never signed: a chain cannot be erased, a comment may have to be.
+    /// Omitted for every other status, so their records hash and verify as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_request_sha256: Option<String>,
     pub decided_at: String,
 }
 
@@ -185,6 +190,7 @@ fn build_view(
     let status = match request.status {
         ApprovalStatus::Approved => "approved",
         ApprovalStatus::Rejected => "rejected",
+        ApprovalStatus::ChangesRequested => "changes_requested",
         ApprovalStatus::Pending => return Err(ApprovalError::Pending(request.id.0.clone())),
     };
     let subject = match request.subject.get("description").and_then(Value::as_str) {
@@ -209,6 +215,8 @@ fn build_view(
         subject,
         call_key,
         grant,
+        change_request_sha256: (request.status == ApprovalStatus::ChangesRequested)
+            .then(|| sha256_hex(request.change_request.as_deref().unwrap_or_default())),
         decided_at: request
             .resolved_at
             .clone()
@@ -234,7 +242,7 @@ impl Default for Ed25519Attestor {
 impl Ed25519Attestor {
     /// Generate a fresh key pair from the OS CSPRNG.
     pub fn generate() -> Self {
-        let mut csprng = OsRng;
+        let mut csprng = UnwrapErr(SysRng);
         Self::from_signing_key(SigningKey::generate(&mut csprng))
     }
 
@@ -342,6 +350,10 @@ mod tests {
             resolved_by: Some("alice".to_owned()),
             resolved_at: Some("1000".to_owned()),
             rejection_reason: None,
+            change_request: None,
+            producer: None,
+            supersedes_approval_id: None,
+            change_round: 0,
             created_at: "900".to_owned(),
         }
     }
@@ -382,6 +394,41 @@ mod tests {
             canonical_json(&value),
             "{\"A\":5,\"z\":3,\"é\":4,\"😀\":2,\"\u{E000}\":1}"
         );
+    }
+
+    #[test]
+    fn signs_a_change_request_by_its_comment_hash_only() {
+        let attestor = Ed25519Attestor::from_seed(&[7; 32]);
+        let mut request = resolved("approval-9");
+        request.subject = json!({ "description": "gate:assistant" });
+        request.producer = Some(NodeId::from("draft"));
+        request.status = ApprovalStatus::ChangesRequested;
+        request.change_request = Some("Refund 40, not 400.".to_owned());
+        let record = attestor.attest(&request, None).unwrap();
+        assert_eq!(record.view.status, "changes_requested");
+        assert_eq!(
+            record.view.change_request_sha256.as_deref(),
+            Some("e81871c6626bb79d03caaebe0323e313c2a75f686521044890a277110184d9cc")
+        );
+        let wire = serde_json::to_string(&record).unwrap();
+        assert!(
+            !wire.contains("Refund 40"),
+            "the comment is never signed in clear"
+        );
+        assert!(verify_attestation(&record));
+        let mut tampered = record.clone();
+        tampered.view.change_request_sha256 = Some(sha256_hex("Refund 400."));
+        assert!(!verify_attestation(&tampered));
+    }
+
+    #[test]
+    fn an_approved_record_carries_no_change_request_hash() {
+        let attestor = Ed25519Attestor::from_seed(&[7; 32]);
+        let record = attestor.attest(&resolved("approval-1"), None).unwrap();
+        assert_eq!(record.view.change_request_sha256, None);
+        assert!(!serde_json::to_string(&record)
+            .unwrap()
+            .contains("changeRequestSha256"));
     }
 
     #[test]

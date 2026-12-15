@@ -213,7 +213,7 @@ const GATED_DRAFT = {
         component: { kind: "promptBuilder", params: { into: "body", template: "{{body}}" } }
       }
     },
-    { id: "approve", type: "human-gate", label: "Approve the draft" }
+    { id: "approve", type: "human-gate", label: "Approve the draft", producer: "assemble" }
   ],
   edges: [{ id: "e_assemble_approve", from: "assemble", to: "approve", type: "default" }],
   entryNodeId: "assemble"
@@ -244,6 +244,7 @@ const buildGateCapsule = async (
   decision:
     | "approved"
     | "rejected"
+    | "changes_requested"
     | "wrong-gate"
     | "quorum"
     | "quorum-twice"
@@ -268,9 +269,11 @@ const buildGateCapsule = async (
   const [filed] = await engine.getPending(runId);
   if (filed === undefined) throw new Error("the gate filed no request");
   const resolved =
-    decision === "rejected"
-      ? await engine.reject(filed.id, "member", "not this one")
-      : await engine.approve(filed.id, "member");
+    decision === "changes_requested"
+      ? await engine.requestChanges(filed.id, "member", "shorter")
+      : decision === "rejected"
+        ? await engine.reject(filed.id, "member", "not this one")
+        : await engine.approve(filed.id, "member");
   const signed =
     decision === "wrong-gate"
       ? { ...resolved, subject: { description: "gate:some-other-gate" } }
@@ -638,7 +641,7 @@ describe.skipIf(!NATIVE)("verifyCapsule", () => {
 });
 
 describe.skipIf(!NATIVE)("verifyCapsule on a run that stops at a human gate", () => {
-  for (const decision of ["approved", "rejected"] as const) {
+  for (const decision of ["approved", "rejected", "changes_requested"] as const) {
     it(`verifies a genuine capsule whose gate was ${decision}: the replay re-derives the gate`, async () => {
       const result = await verifyCapsule(await buildGateCapsule(decision), PINNED);
       expect(result.signatureValid).toBe(true);

@@ -6,6 +6,33 @@ export type NodeId = Brand<string, "NodeId">;
 export type EdgeId = Brand<string, "EdgeId">;
 export type GraphId = Brand<string, "GraphId">;
 export type RunId = Brand<string, "RunId">;
+export type ApprovalId = Brand<string, "ApprovalId">;
+
+/** A request for changes resolves this decision and requires a fresh approval (ADR 0062). */
+export const APPROVAL_STATUSES = ["pending", "approved", "rejected", "changes_requested"] as const;
+export type ApprovalStatus = (typeof APPROVAL_STATUSES)[number];
+
+export type ApprovalRequest = {
+  id: ApprovalId;
+  runId: RunId;
+  nodeId: NodeId;
+  requestedBy: string;
+  subject: { id: Brand<string, "ArtifactId">; version: number } | { description: string };
+  status: ApprovalStatus;
+  producer?: NodeId;
+  supersedesApprovalId?: ApprovalId;
+  /** Initial approvals from older stores may omit the round, which means zero. */
+  changeRound?: number;
+  resolvedBy?: string;
+  resolvedAt?: Date;
+  rejectionReason?: string;
+  /** What the reviewer asked to change; set only when `status` is `changes_requested`. */
+  changeRequest?: string;
+  createdAt: Date;
+  /** Tenant scope (ADR 0036 #4) — set by the control plane; the engine is tenant-agnostic. */
+  tenantId?: string;
+};
+
 export type ChannelReducer = "replace" | "append" | "merge";
 
 export type ChannelDefinition<T> = {
@@ -74,6 +101,8 @@ export type NodeDefinition = {
   id: NodeId;
   type: NodeType;
   label: string;
+  /** Side-effect-free node that drafts the proposal for this human gate. */
+  producer?: NodeId;
   subgraphId?: GraphId;
   inputMapping?: Record<string, string>;
   outputMapping?: Record<string, string>;

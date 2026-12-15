@@ -3,6 +3,43 @@
 All notable changes to the Ailu engine are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## 2.12.0 — Unreleased
+
+### Added
+
+- A reviewer can return a proposal for changes. A catalog human gate declares its side-effect-free
+  `producer`. The engine checkpoints `humanFeedback`, runs the producer again and suspends at the
+  same gate with a new approval ID. The `approval_changes_requested` event identifies the gate,
+  producer, decision and round. The signed record carries only the comment's SHA-256 digest.
+  See [ADR 0062](docs/adr/0062-reviewer-change-requests.md).
+
+### Changed
+
+- The runtime reserves `humanFeedback` and `__gateRevision`. Graphs that use those names for
+  application data must rename their channels before upgrading.
+- TypeScript adapters from 2.11 can keep approving and rejecting requests. The new
+  `ApprovalEngine.requestChanges` method is optional. Call
+  `requestChanges(engine, id, resolvedBy, comment)` from `@ailu-ai/graph-sdk` to get an
+  `ApprovalChangesUnsupportedError` when the adapter lacks that method. The gate stays pending.
+- `ApprovalRequest.changeRound` and the revision fields on `ApprovalDto` are optional in
+  TypeScript. An absent or null initial round means zero. A revision must identify its parent
+  and round. Consumers with exhaustive matches should handle the `changes_requested` status
+  and the `approval_changes_requested` event.
+
+### Rust source compatibility
+
+The default `ApprovalEngine::request_changes` returns `ApprovalError::ChangesUnsupported`.
+Existing adapters can opt in by implementing the method. Embedders building from source must
+update exhaustive matches and struct literals.
+
+- `NodeDefinition` gains `producer`.
+- `RequestApprovalParams`, `ApprovalRequest` and the bridge's `ApprovalToFile` gain `producer`,
+  `supersedes_approval_id` and `change_round`. `ApprovalRequest` also gains `change_request`.
+- `AttestationView` gains `change_request_sha256` and `EngineSpec` gains `approval_records`.
+- Handle `ApprovalStatus::ChangesRequested`, `RunEvent::ApprovalChangesRequested`,
+  `RuntimeError::InvalidRevision`, `ApprovalError::InvalidChangeRequest` and
+  `ApprovalError::ChangesUnsupported`.
+
 ## 2.11.0 — 2026-12-14
 
 Minor release. Additive: a capsule built from passages without `revision` or `content` keeps

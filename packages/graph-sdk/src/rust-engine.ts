@@ -254,6 +254,9 @@ export const engineCatalogSpec = (input: CatalogSpecInput): CatalogSpecOutcome =
 
 /** A request a governed catalog run files with its approval engine (ADR 0045 D3.1). */
 export type ApprovalToFile = {
+  producer?: string;
+  changeRound?: number;
+  supersedesApprovalId?: string;
   runId: string;
   nodeId: string;
   requestedBy: string;
@@ -590,6 +593,7 @@ type EngineSpecWire = {
    */
   replayJournal?: string;
   approvedTools?: ApprovedToolWire[];
+  approvalRecords?: Record<string, unknown>;
   agents: Record<string, AgentSpecWire>;
   /**
    * Per-node native component configuration, keyed by node id. The Phase C carrier:
@@ -1088,7 +1092,8 @@ export class RustGraphRunner<TState extends ChannelValues> {
       ...this.baseSpec(),
       ...this.checkpointSpec,
       state,
-      approvedTools
+      approvedTools,
+      ...(persistence === undefined ? { approvalRecords } : {})
     };
     if (persistence !== undefined)
       return this.invokeProtected("resume", spec, persistence, approvalRecords);

@@ -41,6 +41,7 @@ pub fn transform_graph(ast: &GraphAst) -> GraphDefinition {
             id: node.id.as_str().into(),
             node_type: node.node_type,
             label: node.label.clone(),
+            producer: None,
             subgraph_id: node
                 .subgraph
                 .as_ref()

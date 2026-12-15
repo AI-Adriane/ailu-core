@@ -17,6 +17,7 @@ has `type`, `runId` and `timestamp`.
 | `node_failed` | `nodeId`, `error`, `attempt`, `category` | A node threw. With a `retryPolicy`, once per attempt. |
 | `node_error_routed` | `nodeId`, `toNodeId`, `errorEdgeId`, `error`, `category` | Retries are spent and the run follows an error edge. |
 | `run_suspended` | `nodeId`, `reason` | The run stopped: `human-gate`, `interrupt` (tool approval), `timer` or `signal`. |
+| `approval_changes_requested` | `approvalId`, `nodeId`, `producer`, `changeRound` | A reviewer returned the proposal to its producer. The round starts at zero. The event omits the comment. |
 | `run_resumed` | `nodeId` | A suspended run continues. |
 | `run_completed` | `finalState` | The run finished. |
 | `run_failed` | `error` | The run failed. |

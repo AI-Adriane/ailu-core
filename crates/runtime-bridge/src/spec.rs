@@ -319,6 +319,8 @@ pub struct EngineSpec {
     /// ordinary resume past a non-approval gate) deserializing to an empty list.
     #[serde(default)]
     pub approved_tools: Vec<ApprovedTool>,
+    #[serde(default)]
+    pub approval_records: Option<serde_json::Map<String, Value>>,
     /// Per-node agent configuration, keyed by node id.
     #[serde(default)]
     pub agents: BTreeMap<String, AgentSpec>,

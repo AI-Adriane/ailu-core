@@ -10,4 +10,8 @@ pub enum ApprovalError {
     SelfApproval(String),
     #[error("cannot attest a pending approval '{0}'")]
     Pending(String),
+    #[error("invalid change request for approval '{0}'")]
+    InvalidChangeRequest(String),
+    #[error("approval engine does not support request_changes")]
+    ChangesUnsupported,
 }

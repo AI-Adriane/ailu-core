@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 
-import { ListRunsQueryDtoSchema, PatchRunStateDtoSchema, RESERVED_PATCH_CHANNELS, RunDtoSchema } from "./runs.js";
+import {
+  ListRunsQueryDtoSchema,
+  PatchRunStateDtoSchema,
+  RESERVED_PATCH_CHANNELS,
+  RunDtoSchema
+} from "./runs.js";
 
 /**
  * The patch-run-state contract gates the `PATCH /runs/:id/state` boundary. A client
@@ -11,6 +16,10 @@ import { ListRunsQueryDtoSchema, PatchRunStateDtoSchema, RESERVED_PATCH_CHANNELS
  * state mutation.
  */
 describe("@ailu-ai/contracts — PatchRunStateDtoSchema reserved-channel gate", () => {
+  it.each(["humanFeedback", "__gateRevision"])("rejects a patch to %s", (key) => {
+    expect(PatchRunStateDtoSchema.safeParse({ patch: { [key]: "forged" } }).success).toBe(false);
+  });
+
   it("accepts a patch of ordinary channels", () => {
     const result = PatchRunStateDtoSchema.safeParse({
       patch: { draft: "hello", count: 3 },
@@ -46,8 +55,13 @@ describe("@ailu-ai/contracts — PatchRunStateDtoSchema reserved-channel gate", 
     expect(result.success).toBe(false);
   });
 
-  it("names both reserved channels", () => {
-    expect([...RESERVED_PATCH_CHANNELS]).toEqual(["__approvedTools", "__approvalIds"]);
+  it("names all reserved governance channels", () => {
+    expect([...RESERVED_PATCH_CHANNELS]).toEqual([
+      "__approvedTools",
+      "__approvalIds",
+      "__gateRevision",
+      "humanFeedback"
+    ]);
   });
 });
 

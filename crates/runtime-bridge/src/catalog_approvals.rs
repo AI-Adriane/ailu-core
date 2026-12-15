@@ -114,6 +114,12 @@ pub struct ApprovalToFile {
     /// The requester — the same as `node_id`: a person other than it resolves the request.
     pub requested_by: String,
     pub subject: ApprovalSubject,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub producer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supersedes_approval_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub change_round: Option<u8>,
     /// Whether the request the agent listed matches the call it files (ADR 0051 D1, R4).
     #[serde(skip)]
     coherent: bool,
@@ -174,7 +180,7 @@ struct StoredApproval<'a> {
     run_id: Option<&'a str>,
     node_id: Option<&'a str>,
     full_subject: &'a Value,
-    /// `"pending" | "approved" | "rejected"`.
+    /// `"pending" | "approved" | "rejected" | "changes_requested"`.
     status: &'a str,
     /// The subject's `description`; empty for another subject (an artifact reference).
     subject: &'a str,
@@ -182,6 +188,8 @@ struct StoredApproval<'a> {
     resolved_by: Option<&'a str>,
     /// The grant key filed with the request (ADR 0046 D4), when the call was gated by its content.
     approval_key: Option<&'a str>,
+    /// The reviewer's comment, for a request sent back for changes (ADR 0062).
+    change_request: Option<&'a str>,
 }
 
 impl<'a> StoredApproval<'a> {
@@ -204,6 +212,7 @@ impl<'a> StoredApproval<'a> {
                 .get("subject")
                 .and_then(|subject| subject.get("approvalKey"))
                 .and_then(Value::as_str),
+            change_request: text("changeRequest"),
         })
     }
 
@@ -317,6 +326,9 @@ fn agent_requests(
                 node_id: format!("{id_prefix}{id}"),
                 requested_by: format!("{id_prefix}{id}"),
                 subject,
+                producer: None,
+                supersedes_approval_id: None,
+                change_round: None,
                 coherent,
             });
         }
@@ -326,6 +338,8 @@ fn agent_requests(
 
 /// One request for the human gate a run (or a child) is suspended at, if it is suspended at one.
 fn gate_request(
+    graph: &Value,
+    channels: &Map<String, Value>,
     nodes: &[Value],
     current_node_id: Option<&Value>,
     run_id: &str,
@@ -337,7 +351,24 @@ fn gate_request(
             && node.get("type").and_then(Value::as_str) == Some("human-gate")
     })?;
     let id = node_id(gate)?;
+    let producer = gate
+        .get("producer")
+        .filter(|_| id_prefix.is_empty())
+        .and_then(|_| {
+            serde_json::from_value::<ailu_graph_core::GraphDefinition>(graph.clone()).ok()
+        })
+        .and_then(|g| g.revision_producer(&id.into()).map(|n| n.0.clone()));
+    let revision = channels
+        .get(ailu_graph_runtime::GATE_REVISION)
+        .filter(|r| r["nodeId"] == id);
+    let supersedes_approval_id = revision
+        .and_then(|r| r["supersedesApprovalId"].as_str())
+        .map(str::to_owned);
+    let change_round = revision.and_then(|r| serde_json::from_value(r["changeRound"].clone()).ok());
     Some(ApprovalToFile {
+        producer,
+        supersedes_approval_id,
+        change_round,
         run_id: run_id.to_owned(),
         node_id: format!("{id_prefix}{id}"),
         requested_by: format!("{id_prefix}{id}"),
@@ -457,6 +488,8 @@ fn collect_requests(
     if is_suspended(state) {
         requests.extend(agent_requests(nodes, channels, run_id, &prefix));
         requests.extend(gate_request(
+            graph,
+            channels,
             nodes,
             state.get("currentNodeId"),
             run_id,
@@ -746,6 +779,13 @@ pub fn approvals_to_check(state: &Value) -> Vec<String> {
 /// suspended state that stashed no id.
 #[must_use]
 pub fn resume_problems(input: &ResumeCheckInput) -> Vec<String> {
+    check_resume(input, &mut None)
+}
+
+pub(crate) fn check_resume(
+    input: &ResumeCheckInput,
+    revision: &mut Option<ailu_graph_runtime::GateRevision>,
+) -> Vec<String> {
     if !needs_approval_check(&input.state) {
         return input
             .approved_tools
@@ -805,13 +845,27 @@ pub fn resume_problems(input: &ResumeCheckInput) -> Vec<String> {
             .iter()
             .enumerate()
             .find(|(index, request)| !covered[*index] && record.matches(request));
-        let Some((index, _)) = matched else {
+        let Some((index, request)) = matched else {
             problems.push(format!(
                 "request {id} does not match the run's current approval requests"
             ));
             continue;
         };
         covered[index] = true;
+        let stored = &input.approvals[id];
+        let round = request.change_round.unwrap_or(0);
+        // The store chooses the ID. Check lineage against the checkpoint, never an ID suffix.
+        let parent = request.supersedes_approval_id.as_deref();
+        if parent == Some(id.as_str())
+            || stored.get("supersedesApprovalId").and_then(Value::as_str) != parent
+            || stored
+                .get("changeRound")
+                .filter(|value| !value.is_null())
+                .map_or(parent.is_some(), |value| *value != round)
+        {
+            problems.push(format!("request {id} has inconsistent revision history"));
+            continue;
+        }
         match record.status {
             "pending" => problems.push(format!("request {id} ({subject}) is still pending")),
             // ADR 0053 D4: a refused tool gate ends the run, as a refused human gate does — no
@@ -837,6 +891,29 @@ pub fn resume_problems(input: &ResumeCheckInput) -> Vec<String> {
                 ));
             }
             "approved" if subject.starts_with(TOOL_SUBJECT_PREFIX) => approved_tools.push(record),
+            "changes_requested" if subject.starts_with(GATE_SUBJECT_PREFIX) => {
+                let comment = record.change_request.unwrap_or_default();
+                if ids.len() != 1
+                    || request.producer.is_none()
+                    || stored.get("producer").and_then(Value::as_str) != request.producer.as_deref()
+                    || round >= 3
+                    || !is_suspended(&input.state)
+                    || record.resolved_by.is_none_or(|by| by.trim().is_empty())
+                    || record.resolved_by == record.requested_by
+                    || comment.trim().is_empty()
+                    || comment.chars().count() > 500
+                {
+                    problems.push(format!(
+                        "request {id} ({subject}) cannot return to its producer"
+                    ));
+                } else {
+                    *revision = Some(ailu_graph_runtime::GateRevision {
+                        approval_id: id.clone(),
+                        change_round: round,
+                        comment: comment.to_owned(),
+                    });
+                }
+            }
             "approved" => {}
             _ => problems.push(format!("request {id} ({subject}) has invalid status")),
         }
@@ -1025,6 +1102,68 @@ mod tests {
     }
 
     #[test]
+    fn null_round_means_zero_only_for_the_initial_approval() {
+        let mut state = suspended("review", json!({"__approvalIds": ["g2"]}));
+        let mut approvals = json!({"g2": {
+            "status": "approved", "subject": {"description": "gate:review"},
+            "runId": "run-1", "nodeId": "review", "requestedBy": "review",
+            "resolvedBy": "reviewer", "changeRound": null
+        }});
+        assert!(check(state.clone(), approvals.clone(), json!([])).is_empty());
+        state["channels"]["__gateRevision"] = json!({
+            "nodeId": "review", "supersedesApprovalId": "g1", "changeRound": 1
+        });
+        approvals["g2"]["supersedesApprovalId"] = json!("g1");
+        assert_eq!(
+            check(state, approvals, json!([])),
+            vec!["request g2 has inconsistent revision history"]
+        );
+    }
+
+    #[test]
+    fn revision_ids_are_opaque_but_the_store_must_confirm_parent_and_round() {
+        let resume = |id: &str, parent: &str, round: Option<u8>| {
+            let state = suspended(
+                "review",
+                json!({
+                    "__approvalIds": [id],
+                    "__gateRevision": {"nodeId": "review", "supersedesApprovalId": "g1", "changeRound": 1}
+                }),
+            );
+            let mut record = json!({
+                "status": "approved", "subject": {"description": "gate:review"},
+                "runId": "run-1", "nodeId": "review", "requestedBy": "review",
+                "resolvedBy": "reviewer", "supersedesApprovalId": parent
+            });
+            if let Some(round) = round {
+                record["changeRound"] = json!(round);
+            }
+            check(state, json!({ (id): record }), json!([]))
+        };
+        let uuid = "00000000-0000-4000-8000-000000000002";
+        assert!(resume(uuid, "g1", Some(1)).is_empty());
+        assert!(!resume(uuid, "other", Some(1)).is_empty());
+        assert!(!resume(uuid, "g1", Some(2)).is_empty());
+        assert!(!resume("g1", "g1", Some(1)).is_empty());
+        assert_eq!(
+            resume("g1:revision", "g1", None),
+            vec!["request g1:revision has inconsistent revision history"]
+        );
+    }
+
+    #[test]
+    fn a_human_gate_without_a_producer_cannot_be_sent_back_for_changes() {
+        let state = suspended("review", json!({ "__approvalIds": ["g-1"] }));
+        let approvals = json!({ "g-1": { "status": "changes_requested", "subject": { "description": "gate:review" },
+                                         "runId": "run-1", "nodeId": "review", "requestedBy": "review",
+                                         "resolvedBy": "alice", "changeRequest": "Add the totals." } });
+        assert_eq!(
+            check(state, approvals, json!([])),
+            vec!["request g-1 (gate:review) cannot return to its producer".to_owned()]
+        );
+    }
+
+    #[test]
     fn a_granted_tool_needs_the_request_approved_by_the_same_approver() {
         let state = suspended(
             "assistant",
@@ -1169,6 +1308,35 @@ mod tests {
             previous_state: None,
         });
         assert_eq!((plan.requests.len(), plan.refusal), (1, None));
+    }
+
+    #[test]
+    fn approving_one_key_does_not_allow_changes_on_another_call_of_the_same_tool() {
+        let first = refund_key("A", 600);
+        let second = refund_key("B", 700);
+        let state = suspended(
+            "assistant",
+            json!({
+                "__approvalIds": ["a", "b"], "agentResult": {"approvalRequests": [
+                    {"subject": "tool:refund", "approvalKey": first},
+                    {"subject": "tool:refund", "approvalKey": second}
+                ]}
+            }),
+        );
+        let record = |key: &str, status: &str| {
+            json!({
+                "status": status, "subject": {"description": "tool:refund", "approvalKey": key},
+                "runId": "run-1", "nodeId": "assistant", "requestedBy": "assistant", "resolvedBy": "alice"
+            })
+        };
+        let approvals =
+            json!({"a": record(&first, "approved"), "b": record(&second, "changes_requested")});
+        let grants =
+            json!([{"name":"refund","key":first,"requestedBy":"assistant","resolvedBy":"alice"}]);
+        assert_eq!(
+            check(state, approvals, grants),
+            vec!["request b (tool:refund) has invalid status"]
+        );
     }
 
     #[test]

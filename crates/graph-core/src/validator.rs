@@ -119,6 +119,7 @@ mod tests {
             id: NodeId::from(id),
             node_type,
             label: id.to_owned(),
+            producer: None,
             subgraph_id: None,
             input_mapping: None,
             output_mapping: None,

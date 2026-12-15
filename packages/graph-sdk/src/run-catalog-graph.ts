@@ -857,6 +857,9 @@ const fileApprovalRequests = async (
       runId: request.runId as RunId,
       nodeId: request.nodeId as NodeId,
       requestedBy: request.requestedBy,
+      producer: request.producer as NodeId | undefined,
+      changeRound: request.changeRound ?? 0,
+      supersedesApprovalId: request.supersedesApprovalId as ApprovalId | undefined,
       subject: request.subject
     });
     ids.push(String(created.id));
@@ -897,9 +900,13 @@ const ensureApprovalsGranted = async (
             runId: request.runId,
             nodeId: request.nodeId,
             status: request.status,
+            producer: request.producer,
+            changeRound: request.changeRound,
+            supersedesApprovalId: request.supersedesApprovalId,
             subject: structuredClone(request.subject),
             requestedBy: request.requestedBy,
-            resolvedBy: request.resolvedBy
+            resolvedBy: request.resolvedBy,
+            ...(request.changeRequest !== undefined ? { changeRequest: request.changeRequest } : {})
           };
   }
   const problems = engineResumeProblems({

@@ -20,7 +20,7 @@ import { engineVerifyReplayDecisions } from "./rust-engine.js";
 
 /** One governance decision, reduced to what a replay can faithfully reproduce. */
 export type ReplayDecision = {
-  /** `"approved" | "rejected"`. */
+  /** `"approved" | "rejected" | "changes_requested"`. */
   status: string;
   /** The decision subject, derived identically to the attestation (`description || canonicalJson`). */
   subject: string;

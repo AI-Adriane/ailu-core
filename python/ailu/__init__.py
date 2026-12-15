@@ -894,6 +894,7 @@ class GraphRunner:
         state: Mapping[str, Any],
         *,
         approved_tools: Optional[List[Mapping[str, Any]]] = None,
+        approval_records: Optional[Dict[str, Any]] = None,
         is_cancelled: Optional[Callable[[], bool]] = None,
         checkpointer: Optional[Checkpointer] = None,
     ) -> Dict[str, Any]:
@@ -908,6 +909,8 @@ class GraphRunner:
         spec = {**self._base, "state": dict(state)}
         if approved_tools:
             spec["approvedTools"] = [dict(tool) for tool in approved_tools]
+        if approval_records is not None:
+            spec["approvalRecords"] = approval_records
         return self._call(_native.engine_resume, spec, is_cancelled, checkpointer)
 
     def approve_and_resume(
@@ -1142,9 +1145,15 @@ class ApprovalEngine(Protocol):
     """Where a catalog run's approval requests are stored: the two methods the runner calls."""
 
     def request(
-        self, *, run_id: str, node_id: str, requested_by: str, subject: Mapping[str, Any]
+        self, *, run_id: str, node_id: str, requested_by: str, subject: Mapping[str, Any],
+        producer: Optional[str] = None, supersedes_approval_id: Optional[str] = None,
+        change_round: int = 0,
     ) -> Mapping[str, Any]:
-        """Store a pending request; return it, with its ``"id"``."""
+        """Return the stored request with an opaque ID distinct from its parent.
+
+        Persist the parent and round for revisions. Retries must return the same
+        successor even after resolution (ADR 0062).
+        """
         ...
 
     def get_by_id(self, request_id: str) -> Optional[Mapping[str, Any]]:
@@ -1161,10 +1170,10 @@ class InMemoryApprovalEngine:
     * ``request(*, run_id, node_id, requested_by, subject)`` stores a pending request and
       returns it as a dict with its ``"id"``;
     * ``get_by_id(request_id)`` returns the stored request — ``"run_id"``, ``"node_id"``, ``"status"`` (``"pending"``,
-      ``"approved"`` or ``"rejected"``), ``"subject"``, ``"requested_by"``, ``"resolved_by"`` —
+      ``"approved"``, ``"rejected"`` or ``"changes_requested"``), ``"subject"``, ``"requested_by"``, ``"resolved_by"`` —
       or ``None``.
 
-    ``approve``, ``reject`` and ``get_pending`` are for the people who decide. Each request is
+    ``approve``, ``reject``, ``request_changes`` and ``get_pending`` are for the people who decide. Each request is
     resolved once, and never by its requester.
     """
 
@@ -1172,10 +1181,19 @@ class InMemoryApprovalEngine:
         self._requests: Dict[str, Dict[str, Any]] = {}
 
     def request(
-        self, *, run_id: str, node_id: str, requested_by: str, subject: Mapping[str, Any]
+        self, *, run_id: str, node_id: str, requested_by: str, subject: Mapping[str, Any],
+        producer: Optional[str] = None, supersedes_approval_id: Optional[str] = None,
+        change_round: int = 0,
     ) -> Dict[str, Any]:
+        request_id = (f"{supersedes_approval_id}:revision" if supersedes_approval_id
+                      else f"approval-{uuid.uuid4()}")
+        if request_id in self._requests:
+            return dict(self._requests[request_id])
         stored = {
-            "id": f"approval-{uuid.uuid4()}",
+            "id": request_id,
+            "producer": producer,
+            "supersedes_approval_id": supersedes_approval_id,
+            "change_round": change_round,
             "run_id": run_id,
             "node_id": node_id,
             "requested_by": requested_by,
@@ -1183,6 +1201,7 @@ class InMemoryApprovalEngine:
             "status": "pending",
             "resolved_by": None,
             "rejection_reason": None,
+            "change_request": None,
         }
         self._requests[stored["id"]] = stored
         return dict(stored)
@@ -1192,6 +1211,17 @@ class InMemoryApprovalEngine:
 
     def reject(self, request_id: str, resolved_by: str, reason: str) -> Dict[str, Any]:
         return self._resolve(request_id, resolved_by, "rejected", reason)
+
+    def request_changes(self, request_id: str, resolved_by: str, comment: str) -> Dict[str, Any]:
+        """Return a human gate proposal to its producer with ``comment`` (ADR 0062)."""
+        request = self._requests[request_id]
+        gate = request["subject"].get("description", "").startswith("gate:")
+        if (not gate or not request["producer"] or request["change_round"] >= 3
+                or not resolved_by.strip() or not comment.strip() or len(comment) > 500):
+            raise ValueError(f"invalid change request for {request_id!r}")
+        resolved = self._resolve(request_id, resolved_by, "changes_requested", None)
+        self._requests[request_id]["change_request"] = comment
+        return {**resolved, "change_request": comment}
 
     def get_pending(self, run_id: Optional[str] = None) -> List[Dict[str, Any]]:
         return [
@@ -1262,6 +1292,10 @@ def _file_approvals(
                     node_id=request["nodeId"],
                     requested_by=request["requestedBy"],
                     subject=request["subject"],
+                    **({"producer": request["producer"]} if "producer" in request else {}),
+                    **({"supersedes_approval_id": request["supersedesApprovalId"],
+                        "change_round": request["changeRound"]}
+                       if "supersedesApprovalId" in request else {}),
                 )["id"]
             )
             for request in plan["requests"]
@@ -1275,7 +1309,7 @@ def _ensure_approvals_granted(
     state: Mapping[str, Any],
     engine: ApprovalEngine,
     approved_tools: List[Mapping[str, Any]],
-) -> None:
+) -> Dict[str, Any]:
     """Refuse a resume the engine has not authorized; the approval engine is only read."""
     refusal = json.loads(
         _native.engine_catalog_approval_plan(
@@ -1295,9 +1329,17 @@ def _ensure_approvals_granted(
                 "runId": stored.get("run_id"),
                 "nodeId": stored.get("node_id"),
                 "status": stored.get("status"),
+                "supersedesApprovalId": stored.get("supersedes_approval_id"),
+                "producer": stored.get("producer"),
+                "changeRound": stored.get("change_round", 0),
                 "subject": stored.get("subject"),
                 "requestedBy": stored.get("requested_by"),
                 "resolvedBy": stored.get("resolved_by"),
+                **(
+                    {"changeRequest": stored["change_request"]}
+                    if stored.get("change_request") is not None
+                    else {}
+                ),
             }
         )
     problems = json.loads(
@@ -1315,6 +1357,7 @@ def _ensure_approvals_granted(
     )
     if problems:
         raise ApprovalNotGrantedError(str(state.get("runId")), problems)
+    return approvals
 
 
 # ---------------------------------------------------------------------------
@@ -1536,8 +1579,9 @@ def resume_catalog_graph(
     its ``reason``.
     """
     children = _children(subgraphs)
+    approval_records = None
     if approval_engine is not None:
-        _ensure_approvals_granted(
+        approval_records = _ensure_approvals_granted(
             definition, children, state, approval_engine, approved_tools or []
         )
     runner = _catalog_runner(
@@ -1554,6 +1598,7 @@ def resume_catalog_graph(
     outcome = runner.resume(
         state,
         approved_tools=approved_tools,
+        approval_records=approval_records,
         is_cancelled=is_cancelled,
         checkpointer=checkpointer,
     )

@@ -21,7 +21,7 @@ import type { ApprovalRequest } from "./types.js";
 export type AttestationView = {
   approvalId: string;
   runId: string;
-  status: "approved" | "rejected";
+  status: "approved" | "rejected" | "changes_requested";
   resolvedBy: string;
   subject: string;
   /**
@@ -35,6 +35,12 @@ export type AttestationView = {
    * the grant is the call (it then equals `callKey`), else the tool's name.
    */
   grant?: string;
+  /**
+   * ADR 0062 — for a `changes_requested` decision, the sha256 (hex) of the reviewer's comment.
+   * The comment itself is never signed: a chain cannot be erased, a comment may have to be.
+   * Absent for every other status, so their records hash and verify as before.
+   */
+  changeRequestSha256?: string;
   decidedAt: string;
 };
 
@@ -103,6 +109,9 @@ const toView = (request: ApprovalRequest, signCallKey: boolean): AttestationView
     subject,
     ...(callKey !== undefined ? { callKey } : {}),
     ...(grant !== undefined ? { grant } : {}),
+    ...(request.status === "changes_requested"
+      ? { changeRequestSha256: sha256Hex(request.changeRequest ?? "") }
+      : {}),
     decidedAt: (request.resolvedAt ?? request.createdAt).toISOString()
   };
 };
@@ -161,6 +170,9 @@ export const verifyAttestation = (record: AttestationRecord): boolean => {
     subject: record.subject,
     ...(record.callKey !== undefined ? { callKey: record.callKey } : {}),
     ...(record.grant !== undefined ? { grant: record.grant } : {}),
+    ...(record.changeRequestSha256 !== undefined
+      ? { changeRequestSha256: record.changeRequestSha256 }
+      : {}),
     decidedAt: record.decidedAt
   };
   if (hashAttestationView(view) !== record.payloadHash) {

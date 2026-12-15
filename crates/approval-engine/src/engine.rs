@@ -23,9 +23,14 @@ pub struct RequestApprovalParams {
     pub node_id: NodeId,
     pub requested_by: String,
     pub subject: Value,
+    pub producer: Option<NodeId>,
+    pub supersedes_approval_id: Option<ApprovalId>,
+    pub change_round: u8,
 }
 
 pub trait ApprovalEngine {
+    /// Assign an opaque ID distinct from the parent. For a revision, persist the parent and
+    /// round and return the same successor on retries, even after resolution (ADR 0062).
     fn request(&self, params: RequestApprovalParams) -> ApprovalRequest;
     fn approve(&self, id: &ApprovalId, resolved_by: &str)
         -> Result<ApprovalRequest, ApprovalError>;
@@ -35,6 +40,17 @@ pub trait ApprovalEngine {
         resolved_by: &str,
         reason: &str,
     ) -> Result<ApprovalRequest, ApprovalError>;
+    /// Return a human gate proposal to its producer with `comment` (ADR 0062): resolved as
+    /// `changes_requested`, by another principal than the requester, with a non-blank comment.
+    /// Adapters without revision support leave the approval pending.
+    fn request_changes(
+        &self,
+        _id: &ApprovalId,
+        _resolved_by: &str,
+        _comment: &str,
+    ) -> Result<ApprovalRequest, ApprovalError> {
+        Err(ApprovalError::ChangesUnsupported)
+    }
     fn get_pending(&self, run_id: Option<&RunId>) -> Vec<ApprovalRequest>;
     fn get_by_id(&self, id: &ApprovalId) -> Option<ApprovalRequest>;
 }
@@ -70,8 +86,18 @@ impl ApprovalEngine for InMemoryApprovalEngine {
     fn request(&self, params: RequestApprovalParams) -> ApprovalRequest {
         let n = self.seq.get();
         self.seq.set(n + 1);
+        let id = params.supersedes_approval_id.as_ref().map_or_else(
+            || ApprovalId(format!("approval-{n}")),
+            |previous| ApprovalId(format!("{}:revision", previous.0)),
+        );
+        if let Some(existing) = self.get_by_id(&id) {
+            return existing;
+        }
         let request = ApprovalRequest {
-            id: ApprovalId(format!("approval-{n}")),
+            id,
+            producer: params.producer,
+            supersedes_approval_id: params.supersedes_approval_id,
+            change_round: params.change_round,
             run_id: params.run_id,
             node_id: params.node_id,
             requested_by: params.requested_by,
@@ -80,6 +106,7 @@ impl ApprovalEngine for InMemoryApprovalEngine {
             resolved_by: None,
             resolved_at: None,
             rejection_reason: None,
+            change_request: None,
             created_at: now_string(),
         };
         self.approvals
@@ -133,6 +160,42 @@ impl ApprovalEngine for InMemoryApprovalEngine {
         Ok(resolved)
     }
 
+    fn request_changes(
+        &self,
+        id: &ApprovalId,
+        resolved_by: &str,
+        comment: &str,
+    ) -> Result<ApprovalRequest, ApprovalError> {
+        let mut approvals = self.approvals.borrow_mut();
+        let request = approvals
+            .get(id.0.as_str())
+            .ok_or_else(|| ApprovalError::NotFound(id.0.clone()))?
+            .clone();
+        Self::ensure_can_resolve(&request, resolved_by)?;
+        let gate = request.subject["description"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("gate:"));
+        if resolved_by.trim().is_empty()
+            || comment.trim().is_empty()
+            || comment.chars().count() > 500
+            || !gate
+            || request.producer.is_none()
+            || request.change_round >= 3
+        {
+            return Err(ApprovalError::InvalidChangeRequest(id.0.clone()));
+        }
+        let resolved = ApprovalRequest {
+            status: ApprovalStatus::ChangesRequested,
+            resolved_by: Some(resolved_by.to_owned()),
+            resolved_at: Some(now_string()),
+            rejection_reason: None,
+            change_request: Some(comment.to_owned()),
+            ..request
+        };
+        approvals.insert(id.0.clone(), resolved.clone());
+        Ok(resolved)
+    }
+
     fn get_pending(&self, run_id: Option<&RunId>) -> Vec<ApprovalRequest> {
         self.approvals
             .borrow()
@@ -161,7 +224,84 @@ mod tests {
             node_id: NodeId::from("assistant"),
             requested_by: "assistant".to_owned(),
             subject: json!({ "description": "tool:refund" }),
+            producer: None,
+            supersedes_approval_id: None,
+            change_round: 0,
         }
+    }
+
+    #[test]
+    fn legacy_engine_declines_changes_and_keeps_the_gate_pending() {
+        struct Legacy(InMemoryApprovalEngine);
+        impl ApprovalEngine for Legacy {
+            fn request(&self, params: RequestApprovalParams) -> ApprovalRequest {
+                self.0.request(params)
+            }
+            fn approve(&self, id: &ApprovalId, by: &str) -> Result<ApprovalRequest, ApprovalError> {
+                self.0.approve(id, by)
+            }
+            fn reject(
+                &self,
+                id: &ApprovalId,
+                by: &str,
+                reason: &str,
+            ) -> Result<ApprovalRequest, ApprovalError> {
+                self.0.reject(id, by, reason)
+            }
+            fn get_pending(&self, run: Option<&RunId>) -> Vec<ApprovalRequest> {
+                self.0.get_pending(run)
+            }
+            fn get_by_id(&self, id: &ApprovalId) -> Option<ApprovalRequest> {
+                self.0.get_by_id(id)
+            }
+        }
+
+        let engine = Legacy(InMemoryApprovalEngine::new());
+        let gate = engine.request(gate_params());
+        assert_eq!(
+            engine.request_changes(&gate.id, "reviewer", "revise"),
+            Err(ApprovalError::ChangesUnsupported)
+        );
+        assert_eq!(engine.get_pending(None), vec![gate]);
+    }
+
+    #[test]
+    fn null_round_deserializes_as_zero() {
+        let request = InMemoryApprovalEngine::new().request(params());
+        let mut wire = json!(request);
+        wire["changeRound"] = Value::Null;
+        assert_eq!(
+            serde_json::from_value::<ApprovalRequest>(wire).unwrap(),
+            request
+        );
+    }
+
+    #[test]
+    fn a_tool_stays_pending_when_a_reviewer_requests_changes() {
+        let engine = InMemoryApprovalEngine::new();
+        let tool = engine.request(RequestApprovalParams {
+            producer: Some(NodeId::from("draft")),
+            ..params()
+        });
+        assert!(matches!(
+            engine.request_changes(&tool.id, "reviewer", "revise"),
+            Err(ApprovalError::InvalidChangeRequest(_))
+        ));
+        assert_eq!(engine.get_pending(None), vec![tool]);
+    }
+
+    #[test]
+    fn a_gate_without_a_producer_stays_pending() {
+        let engine = InMemoryApprovalEngine::new();
+        let gate = engine.request(RequestApprovalParams {
+            subject: json!({"description": "gate:assistant"}),
+            ..params()
+        });
+        assert!(matches!(
+            engine.request_changes(&gate.id, "reviewer", "revise"),
+            Err(ApprovalError::InvalidChangeRequest(_))
+        ));
+        assert_eq!(engine.get_pending(None), vec![gate]);
     }
 
     #[test]
@@ -207,5 +347,67 @@ mod tests {
             engine.reject(&request.id, "bob", "too late"),
             Err(ApprovalError::AlreadyResolved(_))
         ));
+    }
+
+    fn gate_params() -> RequestApprovalParams {
+        RequestApprovalParams {
+            subject: json!({"description": "gate:assistant"}),
+            producer: Some(NodeId::from("draft")),
+            ..params()
+        }
+    }
+
+    #[test]
+    fn requests_changes_with_a_comment_and_resolves_the_request() {
+        let engine = InMemoryApprovalEngine::new();
+        let request = engine.request(gate_params());
+        let resolved = engine
+            .request_changes(&request.id, "alice", "Refund 40, not 400.")
+            .unwrap();
+        assert_eq!(resolved.status, ApprovalStatus::ChangesRequested);
+        assert_eq!(resolved.resolved_by.as_deref(), Some("alice"));
+        assert_eq!(
+            resolved.change_request.as_deref(),
+            Some("Refund 40, not 400.")
+        );
+        assert_eq!(resolved.rejection_reason, None);
+        assert!(engine.get_pending(None).is_empty());
+        assert!(matches!(
+            engine.approve(&request.id, "bob"),
+            Err(ApprovalError::AlreadyResolved(_))
+        ));
+    }
+
+    #[test]
+    fn a_change_request_needs_a_comment_and_another_principal() {
+        let engine = InMemoryApprovalEngine::new();
+        let request = engine.request(gate_params());
+        assert_eq!(
+            engine.request_changes(&request.id, "alice", "   "),
+            Err(ApprovalError::InvalidChangeRequest(request.id.0.clone()))
+        );
+        assert_eq!(
+            engine.request_changes(&request.id, "alice", &"x".repeat(501)),
+            Err(ApprovalError::InvalidChangeRequest(request.id.0.clone()))
+        );
+        assert_eq!(
+            engine.request_changes(&request.id, "assistant", "Smaller amount."),
+            Err(ApprovalError::SelfApproval(request.id.0.clone()))
+        );
+        assert_eq!(engine.get_pending(None).len(), 1);
+    }
+
+    #[test]
+    fn the_status_reads_and_writes_as_changes_requested() {
+        let engine = InMemoryApprovalEngine::new();
+        let request = engine.request(gate_params());
+        let resolved = engine
+            .request_changes(&request.id, "alice", "Smaller amount.")
+            .unwrap();
+        let wire = serde_json::to_value(&resolved).unwrap();
+        assert_eq!(wire["status"], "changes_requested");
+        assert_eq!(wire["changeRequest"], "Smaller amount.");
+        let back: ApprovalRequest = serde_json::from_value(wire).unwrap();
+        assert_eq!(back, resolved);
     }
 }

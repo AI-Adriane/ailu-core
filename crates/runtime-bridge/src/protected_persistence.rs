@@ -18,9 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Number, Value};
 
 use crate::{
-    catalog_approvals::{
-        filing_plan, resume_problems, ApprovalToFile, FilingInput, ResumeCheckInput,
-    },
+    catalog_approvals::{filing_plan, ApprovalToFile, FilingInput},
     spec::EngineSpec,
     Entry, SharedCallbacks,
 };
@@ -128,19 +126,12 @@ impl ProtectedSink {
         } else {
             None
         };
-        if let Some(state) = &previous_state {
-            let approvals = approval_records
-                .ok_or_else(|| protocol("protected resume requires approval records"))?;
-            let problems = resume_problems(&ResumeCheckInput {
-                graph: graph.clone(),
-                subgraphs: subgraphs.clone(),
-                state: state.clone(),
-                approved_tools: spec.approved_tools.clone(),
-                approvals,
-            });
-            if !problems.is_empty() {
-                return Err(protocol(problems.join("; ")));
-            }
+        if previous_state.is_some() {
+            // The common resume path checks these records against the checkpoint and graph.
+            spec.approval_records = Some(
+                approval_records
+                    .ok_or_else(|| protocol("protected resume requires approval records"))?,
+            );
         }
 
         // Proposal identities are unique across invocations, including after process loss.
@@ -360,7 +351,10 @@ impl Invocation {
             .into_iter()
             .enumerate()
             .map(|(index, request)| Gate {
-                id: format!("{transition_id}:gate:{index}"),
+                id: request.supersedes_approval_id.as_ref().map_or_else(
+                    || format!("{transition_id}:gate:{index}"),
+                    |id| format!("{id}:revision"),
+                ),
                 request,
             })
             .collect();

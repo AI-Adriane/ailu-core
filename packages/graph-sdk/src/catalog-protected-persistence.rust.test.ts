@@ -419,6 +419,38 @@ describe("native protected persistence (ADR 0061)", () => {
     }
   );
 
+  it("commits the feedback and a stable successor under the resume fence", async () => {
+    const graph = flow("first", "review", "send");
+    graph.nodes[1]!.producer = graph.nodes[0]!.id;
+    const store = host();
+    const checkpoint = await startSuspended(store, graph);
+    const [gate] = store.records.flatMap((record) => record.gates);
+    const result = await resumeCatalogGraph(graph, checkpoint.graphState, {
+      ...store.options(),
+      approvalEngine: {
+        async getById(id) {
+          const original = await store.reader.getById(id);
+          return (
+            original && {
+              ...original,
+              status: "changes_requested",
+              resolvedBy: "reviewer",
+              changeRequest: "shorter"
+            }
+          );
+        }
+      }
+    });
+    expect(result.status).toBe("suspended");
+    const revision = store.records.find((r) =>
+      r.events.some((e) => e.type === "approval_changes_requested")
+    );
+    expect(revision?.proposal.checkpoint.graphState.channels.humanFeedback).toBe("shorter");
+    expect(store.records.at(-1)?.gates).toMatchObject([
+      { id: gate!.id + ":revision", request: { changeRound: 1, supersedesApprovalId: gate!.id } }
+    ]);
+  });
+
   it.each(["before", "after"] as const)(
     "resume_suspension_heartbeat: publishes the next wait with renewal %s commit",
     async (order) => {
