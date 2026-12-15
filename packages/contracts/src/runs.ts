@@ -88,7 +88,6 @@ export const InterruptRunDtoSchema = z.object({
 export const RESERVED_PATCH_CHANNELS = [
   "__approvedTools",
   "__approvalIds",
-  "__changeRequests",
   "__gateRevision",
   "humanFeedback"
 ] as const;

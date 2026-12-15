@@ -25,7 +25,7 @@ export interface ApprovalEngine {
   approve(id: ApprovalId, resolvedBy: string): Promise<ApprovalRequest>;
   reject(id: ApprovalId, resolvedBy: string, reason: string): Promise<ApprovalRequest>;
   /**
-   * ADR 0062 — return the proposal to its producer or agent, resolved as
+   * ADR 0062 — return a human gate proposal to its producer, resolved as
    * `changes_requested`, by another principal than the requester, with a non-blank comment.
    */
   requestChanges(id: ApprovalId, resolvedBy: string, comment: string): Promise<ApprovalRequest>;

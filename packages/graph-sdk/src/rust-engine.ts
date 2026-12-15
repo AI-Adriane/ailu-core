@@ -334,7 +334,6 @@ export const engineResumeProblems = (input: {
   subgraphs: GraphDefinition[];
   state: GraphState;
   approvedTools: ApprovedToolWire[];
-  changeRequests?: ChangeRequestWire[];
   approvals: Record<string, unknown>;
 }): string[] =>
   JSON.parse(approvalDecisions().engineCatalogResumeProblems(JSON.stringify(input))) as string[];
@@ -564,19 +563,6 @@ export type ApprovedToolWire = {
   key?: string;
 };
 
-/**
- * A gated tool a reviewer sent back to its agent with a comment (ADR 0062), with the same
- * provenance as a grant. On resume the engine validates it (a resolver who is not the requester,
- * a comment of 1 to 2 000 characters, not granted in the same resume) and the agent's next gated
- * call of that tool gets the comment back, once, instead of a new gate.
- */
-export type ChangeRequestWire = {
-  name: string;
-  requestedBy: string;
-  resolvedBy: string;
-  comment: string;
-};
-
 /** The `EngineSpec` shape the Rust bridge deserializes (camelCase). */
 type EngineSpecWire = {
   graph: GraphDefinition;
@@ -607,8 +593,6 @@ type EngineSpecWire = {
    */
   replayJournal?: string;
   approvedTools?: ApprovedToolWire[];
-  /** ADR 0062 — tools sent back for changes, on the resume path only. */
-  changeRequests?: ChangeRequestWire[];
   approvalRecords?: Record<string, unknown>;
   agents: Record<string, AgentSpecWire>;
   /**
@@ -1102,15 +1086,13 @@ export class RustGraphRunner<TState extends ChannelValues> {
     state: GraphState,
     approvedTools: ApprovedToolWire[] = [],
     persistence?: PersistenceBinding,
-    approvalRecords?: Record<string, unknown>,
-    changeRequests: ChangeRequestWire[] = []
+    approvalRecords?: Record<string, unknown>
   ): Promise<TypedGraphState<TState>> {
     const spec: EngineSpecWire = {
       ...this.baseSpec(),
       ...this.checkpointSpec,
       state,
       approvedTools,
-      changeRequests,
       ...(persistence === undefined ? { approvalRecords } : {})
     };
     if (persistence !== undefined)

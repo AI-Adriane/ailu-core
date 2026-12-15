@@ -9,9 +9,6 @@ import {
   ApprovalSelfApprovalError
 } from "./errors.js";
 
-/** The longest comment a change request may carry (ADR 0062); the resume enforces it too. */
-export const MAX_CHANGE_REQUEST_CHARS = 2000;
-
 const createApprovalId = (): ApprovalId =>
   `approval-${Date.now()}-${Math.random().toString(36).slice(2, 8)}` as ApprovalId;
 
@@ -91,8 +88,10 @@ export class InMemoryApprovalEngine implements ApprovalEngine {
     if (
       !resolvedBy.trim() ||
       !comment.trim() ||
-      [...comment].length > (gate ? 500 : MAX_CHANGE_REQUEST_CHARS) ||
-      (gate && (!approval.producer || approval.changeRound >= 3))
+      [...comment].length > 500 ||
+      !gate ||
+      !approval.producer ||
+      approval.changeRound >= 3
     ) {
       throw new ApprovalInvalidChangeRequestError(id);
     }

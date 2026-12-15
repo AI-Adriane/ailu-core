@@ -11,17 +11,18 @@ All notable changes to the Ailu engine are documented here. The project follows
   `producer`. The engine checkpoints `humanFeedback`, runs the producer again and suspends at the
   same gate with a new approval ID. The `approval_changes_requested` event identifies the gate,
   producer, decision and round. The signed record carries only the comment's SHA-256 digest.
-- Governed catalog resumes accept `changeRequests` (Python `change_requests`) for gated tools.
-  The agent receives the comment once and must get approval for a new proposal.
   See [ADR 0062](docs/adr/0062-reviewer-change-requests.md).
 
 ### Changed
 
+- The runtime reserves `humanFeedback` and `__gateRevision`. Graphs that use those names for
+  application data must rename their channels before upgrading.
 - Rust and TypeScript approval engines must implement `request_changes` and `requestChanges`
   respectively. Approval requests include `changeRound` (zero initially) and optional
   `producer`, `supersedesApprovalId` and `changeRequest`. Rust node literals need `producer`.
 - Consumers of `@ailu-ai/contracts` must handle the new approval status `changes_requested` and
-  event. The run stays active until the reviewer decides the revised proposal.
+  event. Revision fields on `ApprovalDto` are optional. The run stays active until the reviewer
+  decides the revised proposal.
 
 ## 2.11.0 — 2026-12-14
 

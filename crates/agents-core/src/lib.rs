@@ -41,7 +41,7 @@ pub use middleware::{
 };
 pub use node::{
     agent_node_handler, map_node_handler, AGENT_APPROVAL_INTERRUPT, APPROVED_TOOLS_CHANNEL,
-    CHANGE_REQUESTS_CHANNEL, DEFAULT_AGENT_OUTPUT_CHANNEL,
+    DEFAULT_AGENT_OUTPUT_CHANNEL,
 };
 pub use plan_execute::{PlanExecuteAgent, PlanExecuteResult, PlanStep, PLANNER_MODEL};
 pub use react::{

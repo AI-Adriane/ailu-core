@@ -16,12 +16,9 @@ import {
  * state mutation.
  */
 describe("@ailu-ai/contracts — PatchRunStateDtoSchema reserved-channel gate", () => {
-  it.each(["humanFeedback", "__gateRevision", "__changeRequests"])(
-    "rejects a patch to %s",
-    (key) => {
-      expect(PatchRunStateDtoSchema.safeParse({ patch: { [key]: "forged" } }).success).toBe(false);
-    }
-  );
+  it.each(["humanFeedback", "__gateRevision"])("rejects a patch to %s", (key) => {
+    expect(PatchRunStateDtoSchema.safeParse({ patch: { [key]: "forged" } }).success).toBe(false);
+  });
 
   it("accepts a patch of ordinary channels", () => {
     const result = PatchRunStateDtoSchema.safeParse({
@@ -62,7 +59,6 @@ describe("@ailu-ai/contracts — PatchRunStateDtoSchema reserved-channel gate", 
     expect([...RESERVED_PATCH_CHANNELS]).toEqual([
       "__approvedTools",
       "__approvalIds",
-      "__changeRequests",
       "__gateRevision",
       "humanFeedback"
     ]);

@@ -26,21 +26,6 @@ use crate::memory_tools::{MemoryWrite, REMEMBER_MEMORY_TOOL};
 use crate::middleware::{Flow, MiddlewareStack, RunCtx, ToolCallCtx, ToolControl};
 use crate::todos::{TodoItem, WRITE_TODOS_TOOL};
 use crate::tools::{approval_key, crossings, ApprovalScope, InMemoryToolRegistry};
-use ailu_graph_runtime::CHANGE_REQUESTS_CHANNEL;
-
-/// Marks, in an execution's spent set, a change request whose comment the agent already got.
-const SPENT_CHANGE_REQUEST: &str = "changes:";
-
-/// The comment a reviewer sent back for `tool` (ADR 0062), from the engine-owned channel.
-fn change_request_for<'a>(channels: &'a BTreeMap<String, Value>, tool: &str) -> Option<&'a str> {
-    channels
-        .get(CHANGE_REQUESTS_CHANNEL)?
-        .as_array()?
-        .iter()
-        .find(|entry| entry.get("name").and_then(Value::as_str) == Some(tool))?
-        .get("comment")?
-        .as_str()
-}
 
 /// Default model, matching the TS `DEFAULT_MODEL`.
 pub const DEFAULT_MODEL: &str = "claude-opus-4-8";
@@ -232,25 +217,6 @@ impl ReActAgent {
     }
 
     /// Show the agent only these channels in its seed `State` (context isolation).
-    /// The state the seed message shows the model: every channel but the input blocks', the
-    /// visible ones when a list is set, and never `__changeRequests` — a reviewer's comment
-    /// reaches the model only as the observation of the tool it is about (ADR 0062).
-    fn seed_state(&self, channels: &BTreeMap<String, Value>) -> Value {
-        Value::Object(
-            channels
-                .iter()
-                .filter(|(key, _)| Some(key.as_str()) != self.input_blocks_channel.as_deref())
-                .filter(|(key, _)| key.as_str() != CHANGE_REQUESTS_CHANNEL)
-                .filter(|(key, _)| {
-                    self.visible_channels
-                        .as_ref()
-                        .is_none_or(|visible| visible.iter().any(|name| name == *key))
-                })
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect(),
-        )
-    }
-
     pub fn with_visible_channels(mut self, channels: Vec<String>) -> Self {
         self.visible_channels = Some(channels);
         self
@@ -366,7 +332,19 @@ impl ReActAgent {
         // `Value`'s Display is compact JSON — same output as `serde_json::to_string`. The
         // full state is injected; a `ContextBudgetMiddleware` (ADR 0025 phase 3d, installed
         // when the SDK requests it) trims this seed message in `before_run` if a cap is set.
-        let state_str = self.seed_state(channels).to_string();
+        let state_value = Value::Object(
+            channels
+                .iter()
+                .filter(|(key, _)| Some(key.as_str()) != self.input_blocks_channel.as_deref())
+                .filter(|(key, _)| {
+                    self.visible_channels
+                        .as_ref()
+                        .is_none_or(|visible| visible.iter().any(|name| name == *key))
+                })
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        );
+        let state_str = state_value.to_string();
         let seed_text = format!("Input: {input}\nState: {state_str}");
         let mut conversation = match input_blocks {
             Some(blocks) if !blocks.is_empty() => {
@@ -617,26 +595,6 @@ impl ReActAgent {
             return Ok(ToolOutcome::NotFound);
         };
 
-        // ADR 0062: a gated tool the reviewer sent back for changes. Its next call in this
-        // execution gets the comment as its observation instead of a gate, once: nothing runs,
-        // and the agent's next proposal is gated as usual. The comment goes to the model only;
-        // the trace names the tool, never the text.
-        if definition.requires_approval {
-            if let Some(comment) = change_request_for(ctx.channels, &definition.name) {
-                let marker = format!("{SPENT_CHANGE_REQUEST}{}", definition.name);
-                if spent_grants.insert(marker) {
-                    trace.push(format!("observation:changes_requested:{name}"));
-                    Self::push_observation(
-                        conversation,
-                        tool_call_id,
-                        name,
-                        format!("tool_error:changes_requested:{comment}"),
-                    );
-                    return Ok(ToolOutcome::Executed);
-                }
-            }
-        }
-
         // ADR 0025 phase 3c: the approval gate (now intrinsic to the stack) + any installed
         // before_tool middleware (fs policy, …) decide here. The gate is enforced even with
         // an empty stack — see `MiddlewareStack::before_tool`.
@@ -811,28 +769,6 @@ fn parse_action(rest: &str) -> (String, Value) {
 
 #[cfg(test)]
 mod tests {
-
-    #[test]
-    fn the_seed_never_shows_a_change_request() {
-        let agent = ReActAgent::new(
-            "assistant",
-            "agent",
-            Arc::new(ailu_llm_gateway::DefaultLlmGateway::new()),
-        );
-        let channels: BTreeMap<String, Value> = [
-            ("question".to_owned(), serde_json::json!("refund order 7")),
-            (
-                CHANGE_REQUESTS_CHANNEL.to_owned(),
-                serde_json::json!([{ "name": "refund", "comment": "Refund 40." }]),
-            ),
-        ]
-        .into_iter()
-        .collect();
-        let seed = agent.seed_state(&channels).to_string();
-        assert!(seed.contains("refund order 7"));
-        assert!(!seed.contains("Refund 40."));
-    }
-
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 

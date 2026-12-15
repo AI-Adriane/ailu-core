@@ -14,8 +14,7 @@ pub enum ApprovalStatus {
     Pending,
     Approved,
     Rejected,
-    /// The reviewer sent the action back to the agent with a comment (ADR 0062): the request is
-    /// resolved, nothing ran, and the agent may propose again.
+    /// The reviewer returned the proposal to the human gate's producer (ADR 0062).
     #[serde(rename = "changes_requested")]
     ChangesRequested,
 }

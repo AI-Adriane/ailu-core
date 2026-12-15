@@ -18,9 +18,6 @@ pub(crate) fn now_string() -> String {
         .to_string()
 }
 
-/// The longest comment a change request may carry (ADR 0062); the resume enforces it too.
-pub const MAX_CHANGE_REQUEST_CHARS: usize = 2_000;
-
 pub struct RequestApprovalParams {
     pub run_id: RunId,
     pub node_id: NodeId,
@@ -41,7 +38,7 @@ pub trait ApprovalEngine {
         resolved_by: &str,
         reason: &str,
     ) -> Result<ApprovalRequest, ApprovalError>;
-    /// Send the request back to its agent with `comment` (ADR 0062): resolved as
+    /// Return a human gate proposal to its producer with `comment` (ADR 0062): resolved as
     /// `changes_requested`, by another principal than the requester, with a non-blank comment.
     fn request_changes(
         &self,
@@ -175,11 +172,10 @@ impl ApprovalEngine for InMemoryApprovalEngine {
             .is_some_and(|s| s.starts_with("gate:"));
         if resolved_by.trim().is_empty()
             || comment.trim().is_empty()
-            || comment.chars().count() > MAX_CHANGE_REQUEST_CHARS
-            || (gate
-                && (request.producer.is_none()
-                    || request.change_round >= 3
-                    || comment.chars().count() > 500))
+            || comment.chars().count() > 500
+            || !gate
+            || request.producer.is_none()
+            || request.change_round >= 3
         {
             return Err(ApprovalError::InvalidChangeRequest(id.0.clone()));
         }
@@ -227,6 +223,20 @@ mod tests {
             supersedes_approval_id: None,
             change_round: 0,
         }
+    }
+
+    #[test]
+    fn a_tool_stays_pending_when_a_reviewer_requests_changes() {
+        let engine = InMemoryApprovalEngine::new();
+        let tool = engine.request(RequestApprovalParams {
+            producer: Some(NodeId::from("draft")),
+            ..params()
+        });
+        assert!(matches!(
+            engine.request_changes(&tool.id, "reviewer", "revise"),
+            Err(ApprovalError::InvalidChangeRequest(_))
+        ));
+        assert_eq!(engine.get_pending(None), vec![tool]);
     }
 
     #[test]
@@ -288,10 +298,18 @@ mod tests {
         ));
     }
 
+    fn gate_params() -> RequestApprovalParams {
+        RequestApprovalParams {
+            subject: json!({"description": "gate:assistant"}),
+            producer: Some(NodeId::from("draft")),
+            ..params()
+        }
+    }
+
     #[test]
     fn requests_changes_with_a_comment_and_resolves_the_request() {
         let engine = InMemoryApprovalEngine::new();
-        let request = engine.request(params());
+        let request = engine.request(gate_params());
         let resolved = engine
             .request_changes(&request.id, "alice", "Refund 40, not 400.")
             .unwrap();
@@ -312,17 +330,13 @@ mod tests {
     #[test]
     fn a_change_request_needs_a_comment_and_another_principal() {
         let engine = InMemoryApprovalEngine::new();
-        let request = engine.request(params());
+        let request = engine.request(gate_params());
         assert_eq!(
             engine.request_changes(&request.id, "alice", "   "),
             Err(ApprovalError::InvalidChangeRequest(request.id.0.clone()))
         );
         assert_eq!(
-            engine.request_changes(
-                &request.id,
-                "alice",
-                &"x".repeat(MAX_CHANGE_REQUEST_CHARS + 1)
-            ),
+            engine.request_changes(&request.id, "alice", &"x".repeat(501)),
             Err(ApprovalError::InvalidChangeRequest(request.id.0.clone()))
         );
         assert_eq!(
@@ -335,7 +349,7 @@ mod tests {
     #[test]
     fn the_status_reads_and_writes_as_changes_requested() {
         let engine = InMemoryApprovalEngine::new();
-        let request = engine.request(params());
+        let request = engine.request(gate_params());
         let resolved = engine
             .request_changes(&request.id, "alice", "Smaller amount.")
             .unwrap();

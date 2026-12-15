@@ -1118,50 +1118,18 @@ def test_a_rejected_tool_refuses_the_resume():
     assert refunds == []
 
 
-def test_a_tool_sent_back_for_changes_resumes_with_the_comment_and_runs_nothing():
-    # ADR 0062: the resume must carry the reviewer's comment; nothing runs on it.
-    _force_mock_env()
+def test_a_tool_stays_pending_when_a_reviewer_requests_changes():
     engine = ailu.InMemoryApprovalEngine()
-    refunds = []
-    assistant = {
-        **_ASSISTANT,
-        "metadata": {
-            "agent": {
-                "toolNames": ["refund"],
-                "approvalToolNames": ["refund"],
-                "suspendForApproval": True,
-                "outputChannel": "answer",
-            }
-        },
-    }
-    graph = _catalog_graph([assistant])
-    tools = {"refund": lambda tool_input: refunds.append(tool_input) or {"ok": True}}
-    paused = ailu.run_catalog_graph(graph, tools=tools, approval_engine=engine)
-    [pending] = engine.get_pending(paused["state"]["runId"])
-    engine.request_changes(pending["id"], "alice", "Refund 40, not 400.")
-    assert _refused(
-        lambda: ailu.resume_catalog_graph(
-            graph, paused["state"], tools=tools, approval_engine=engine
-        )
-    ) == [
-        f"request {pending['id']} (tool:refund) was sent back for changes, but the resume does not carry them"
-    ]
-    change = {
-        "name": "refund",
-        "requestedBy": "assistant",
-        "resolvedBy": "alice",
-        "comment": "Refund 40, not 400.",
-    }
-    resumed = ailu.resume_catalog_graph(
-        graph, paused["state"], tools=tools, approval_engine=engine, change_requests=[change]
+    tool = engine.request(
+        run_id="run", node_id="assistant", requested_by="assistant",
+        subject={"description": "tool:refund"}, producer="draft",
     )
-    assert resumed["status"] in ("suspended", "completed")
-    assert refunds == []
-    if resumed["status"] == "suspended":
-        # The agent proposed again: a new request, stashed in place of the answered one.
-        [again] = engine.get_pending(paused["state"]["runId"])
-        assert again["id"] != pending["id"]
-        assert resumed["state"]["channels"]["__approvalIds"] == [again["id"]]
+    try:
+        engine.request_changes(tool["id"], "reviewer", "revise")
+    except ValueError:
+        assert engine.get_pending() == [tool]
+    else:
+        raise AssertionError("a tool cannot be sent back for changes")
 
 
 def test_a_conditioned_tool_is_gated_per_call_and_its_grant_is_that_call():

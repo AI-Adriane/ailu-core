@@ -127,7 +127,12 @@ describe("approval attestation", () => {
   it("signs a change request by the hash of its comment only (ADR 0062)", () => {
     const attestor = new Ed25519Attestor();
     const record = attestor.attest(
-      resolved({ status: "changes_requested", changeRequest: "Refund 40, not 400." })
+      resolved({
+        subject: { description: "gate:assistant" },
+        producer: "draft" as NodeId,
+        status: "changes_requested",
+        changeRequest: "Refund 40, not 400."
+      })
     );
 
     expect(record.status).toBe("changes_requested");

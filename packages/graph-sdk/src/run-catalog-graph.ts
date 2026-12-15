@@ -56,7 +56,6 @@ import {
   rustEngineAvailable,
   tryCreateRustRunner,
   type ApprovedToolWire,
-  type ChangeRequestWire,
   type AsyncNodeFn,
   type RustRunnerParts
 } from "./rust-engine.js";
@@ -367,7 +366,6 @@ type ResumeCatalogOptions = Pick<
 > & {
   /** Prior grants to verify against the approval reader and return to Rust. */
   approvedTools?: ApprovedToolWire[];
-  changeRequests?: ChangeRequestWire[];
 } & (
     | (LegacyCatalogPersistence & { approvalEngine?: ApprovalEngine })
     | (ProtectedCatalogPersistence & { approvalEngine: ApprovalReader })
@@ -641,7 +639,6 @@ export const resumeCatalogGraph = async (
   if (persistence !== undefined) requireProtectedPersistence();
   let approvalReader: ApprovalReader | undefined = options.approvalEngine;
   let approvedTools = options.approvedTools ?? [];
-  const changeRequests = structuredClone(options.changeRequests ?? []);
   if (persistence !== undefined) {
     const getById = approvalReader?.getById;
     if (typeof getById !== "function") {
@@ -669,8 +666,7 @@ export const resumeCatalogGraph = async (
           state,
           approvalReader,
           approvedTools,
-          options.subgraphs,
-          changeRequests
+          options.subgraphs
         );
   const runner = tryCreateRustRunner<ChannelValues>(
     assembleParts(
@@ -709,8 +705,7 @@ export const resumeCatalogGraph = async (
     state,
     approvedTools,
     persistence,
-    approvalRecords,
-    changeRequests
+    approvalRecords
   )) as unknown as GraphState;
   // A resume can itself hit a NEW approval gate; file requests for that suspension too. The ids
   // stashed for the previous suspension ride along in the state: the engine drops them when the
@@ -889,8 +884,7 @@ const ensureApprovalsGranted = async (
   state: GraphState,
   engine: ApprovalReader,
   approvedTools: ApprovedToolWire[],
-  subgraphs: GraphDefinition[] | undefined,
-  changeRequests: ChangeRequestWire[]
+  subgraphs: GraphDefinition[] | undefined
 ): Promise<Record<string, unknown>> => {
   const { refusal } = engineApprovalPlan({ graph: definition, subgraphs: subgraphs ?? [], state });
   if (refusal !== undefined) {
@@ -920,7 +914,6 @@ const ensureApprovalsGranted = async (
     subgraphs: subgraphs ?? [],
     state,
     approvedTools,
-    changeRequests,
     approvals
   });
   if (problems.length > 0) {

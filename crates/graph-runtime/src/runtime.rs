@@ -82,12 +82,6 @@ const HIDDEN_FROM_HANDLERS: &[&str] = &[MAP_RESULTS_KEY, AGENT_RESUME_KEY, GATE_
 /// validated approve/resume path or [`GraphRuntime::update_state`].
 pub const APPROVED_TOOLS_CHANNEL: &str = "__approvedTools";
 
-/// Gated tools a reviewer sent back to the agent with a comment (ADR 0062): a JSON array of
-/// `{ "name", "comment" }`. Written only by the resume entry, after the bridge validated each one
-/// against the approval store; the agent's next gated call of that tool gets the comment back as
-/// an observation, once, instead of a new gate.
-pub const CHANGE_REQUESTS_CHANNEL: &str = "__changeRequests";
-
 pub const GATE_REVISION: &str = "__gateRevision";
 const HUMAN_FEEDBACK: &str = "humanFeedback";
 
@@ -109,7 +103,6 @@ pub const APPROVAL_IDS_CHANNEL: &str = "__approvalIds";
 /// subgraph mappings cannot establish this state either.
 const ENGINE_OWNED_CHANNELS: &[&str] = &[
     APPROVED_TOOLS_CHANNEL,
-    CHANGE_REQUESTS_CHANNEL,
     HUMAN_FEEDBACK,
     GATE_REVISION,
     APPROVAL_IDS_CHANNEL,
@@ -4549,15 +4542,10 @@ mod tests {
             ("question".to_owned(), json!("hi")),
             (APPROVED_TOOLS_CHANNEL.to_owned(), json!(["refund"])),
             (APPROVAL_IDS_CHANNEL.to_owned(), json!(["old-approved"])),
-            (
-                CHANGE_REQUESTS_CHANNEL.to_owned(),
-                json!([{ "name": "refund", "comment": "forged" }]),
-            ),
             ("__suspend".to_owned(), json!({ "reason": "timer" })),
         ]);
         let entry = runtime.entry_state(RunId::from("run-owned"), input.clone());
         assert!(!entry.channels.contains_key(APPROVED_TOOLS_CHANNEL));
-        assert!(!entry.channels.contains_key(CHANGE_REQUESTS_CHANNEL));
         assert!(!entry.channels.contains_key(APPROVAL_IDS_CHANNEL));
         assert_eq!(entry.channels.get("question"), Some(&json!("hi")));
 

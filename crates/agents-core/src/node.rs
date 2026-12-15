@@ -21,7 +21,7 @@ use crate::react::ReActAgent;
 
 /// Channel holding the names of tools whose human approval has been granted. The
 /// control plane writes it before resuming a run that suspended for approval.
-pub use ailu_graph_runtime::{APPROVED_TOOLS_CHANNEL, CHANGE_REQUESTS_CHANNEL};
+pub use ailu_graph_runtime::APPROVED_TOOLS_CHANNEL;
 
 /// Reason carried by the interrupt an agent node raises when it needs approval.
 pub const AGENT_APPROVAL_INTERRUPT: &str = "agent-approval-required";
@@ -470,90 +470,6 @@ mod tests {
         let done = runtime.resume(&run_id).await.unwrap();
         assert_eq!(done.status, GraphStatus::Completed);
         assert_eq!(calls.load(Ordering::SeqCst), 1); // ran once approval was granted
-    }
-
-    /// ADR 0062: a tool sent back for changes gives the agent the reviewer's comment as the
-    /// observation of its next call of that tool, once; nothing runs, and the agent's new
-    /// proposal opens a new gate.
-    #[tokio::test]
-    async fn a_change_request_reaches_the_agent_once_and_its_new_proposal_is_gated() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&calls);
-        let mut tools = InMemoryToolRegistry::new();
-        tools.register(
-            ToolDefinition {
-                name: "refund".to_owned(),
-                description: "Issues a refund.".to_owned(),
-                requires_approval: true,
-                input_schema: Some(json!({ "type": "object" })),
-                content_scoped: false,
-                approval_conditions: Vec::new(),
-            },
-            sync_tool(move |_input| {
-                counter.fetch_add(1, Ordering::SeqCst);
-                Ok(json!({ "ok": true }))
-            }),
-        );
-        let mut gateway = DefaultLlmGateway::new();
-        gateway.register_adapter(Box::new(MockAdapter::new(
-            LlmProvider::Anthropic,
-            vec![tool_use("refund"), tool_use("refund"), tool_use("refund")],
-        )));
-        let agent = ReActAgent::new("assistant", "refund agent", Arc::new(gateway))
-            .with_tools(Arc::new(tools));
-        let mut nodes = InMemoryNodeRegistry::new();
-        nodes.register(
-            NodeId::from("assistant"),
-            agent_node_handler(
-                Arc::new(agent),
-                DEFAULT_AGENT_OUTPUT_CHANNEL.to_owned(),
-                true,
-                None,
-            ),
-        );
-        let mut graph = agent_graph();
-        graph
-            .channels
-            .insert(CHANGE_REQUESTS_CHANNEL.to_owned(), replace_channel());
-        let runtime = GraphRuntime::new(graph, nodes, InMemoryConditionRegistry::new());
-        let run_id = RunId::from("run-changes");
-
-        let suspended = runtime
-            .start(run_id.clone(), BTreeMap::new())
-            .await
-            .unwrap();
-        assert_eq!(suspended.status, GraphStatus::Suspended);
-
-        runtime
-            .update_state(
-                &run_id,
-                [(
-                    CHANGE_REQUESTS_CHANNEL.to_owned(),
-                    json!([{ "name": "refund", "comment": "Refund 40, not 400." }]),
-                )]
-                .into_iter()
-                .collect(),
-            )
-            .unwrap();
-        let again = runtime.resume(&run_id).await.unwrap();
-
-        assert_eq!(
-            again.status,
-            GraphStatus::Suspended,
-            "the new proposal is gated"
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "nothing ran");
-        let output = again
-            .channels
-            .get(DEFAULT_AGENT_OUTPUT_CHANNEL)
-            .unwrap()
-            .to_string();
-        assert!(output.contains("observation:changes_requested:refund"));
-        assert!(
-            !output.contains("Refund 40"),
-            "the comment stays out of the trace"
-        );
-        assert!(output.contains("approvalRequests"));
     }
 
     #[tokio::test]

@@ -39,7 +39,7 @@ use serde_json::{json, Map, Value};
 
 use crate::catalog::read_agent_carrier;
 
-use crate::spec::{ApprovedTool, ChangeRequest};
+use crate::spec::ApprovedTool;
 /// The canonical form of a call (ADR 0051 D1), for the bindings: see
 /// [`ailu_agents_core::call_key_of`].
 pub use ailu_agents_core::{call_input_of_json, call_key_of_json};
@@ -168,9 +168,6 @@ pub struct ResumeCheckInput {
     /// The tools the resume grants.
     #[serde(default)]
     pub approved_tools: Vec<ApprovedTool>,
-    /// The tools the resume sends back to their agent with a comment (ADR 0062).
-    #[serde(default)]
-    pub change_requests: Vec<ChangeRequest>,
     /// The store's record for each id [`approvals_to_check`] named — `{ runId, nodeId, status, subject,
     /// requestedBy, resolvedBy }`, as the store returns it — or `null` (or no entry) when the store
     /// does not know the id.
@@ -678,14 +675,6 @@ fn waits_on_a_granted_call(graph: &Value, subgraphs: &[Value], state: &Value) ->
             })
 }
 
-/// Whether the resume that produced `state` carried change requests (ADR 0062).
-fn sends_changes_back(state: &Value) -> bool {
-    channels_of(state)
-        .and_then(|channels| channels.get(ailu_graph_runtime::CHANGE_REQUESTS_CHANNEL))
-        .and_then(Value::as_array)
-        .is_some_and(|changes| !changes.is_empty())
-}
-
 /// Whether a state waits at a human gate — its own, or any descendant's.
 fn waits_at_a_gate(graph: &Value, subgraphs: &[Value], state: &Value) -> bool {
     needs_approval_check(state)
@@ -733,9 +722,6 @@ pub fn filing_plan(input: &FilingInput) -> FilingPlan {
             // call waits on a new decision (ADR 0051 review R1).
             || (is_suspended(&input.state)
                 && waits_on_a_granted_call(&input.graph, subgraphs, &input.state))
-            // ADR 0062: a resume that sent a tool back for changes made the agent propose again:
-            // even the very same call is a new proposal, decided again.
-            || (is_suspended(&input.state) && sends_changes_back(&input.state))
     });
     let refusal = if needs_approval_check(&input.state) {
         refusal_of(&input.graph, subgraphs, &input.state)
@@ -810,12 +796,6 @@ pub(crate) fn check_resume(
                     grant.name
                 )
             })
-            .chain(input.change_requests.iter().map(|change| {
-                format!(
-                    "tool '{}' is sent back for changes, but the run is not suspended: it waits on no approval",
-                    change.name
-                )
-            }))
             .collect();
     }
     let subgraphs = input.subgraphs.as_deref().unwrap_or_default();
@@ -848,12 +828,6 @@ pub(crate) fn check_resume(
                 grant.name
             )
         }));
-        problems.extend(input.change_requests.iter().map(|change| {
-            format!(
-                "tool '{}' is sent back for changes, but the run filed no approval request it could answer",
-                change.name
-            )
-        }));
         return problems;
     }
 
@@ -861,7 +835,6 @@ pub(crate) fn check_resume(
     let expected = requests_of(&input.graph, subgraphs, &input.state).unwrap_or_default();
     let mut covered = vec![false; expected.len()];
     let mut approved_tools: Vec<StoredApproval> = Vec::new();
-    let mut sent_back: Vec<StoredApproval> = Vec::new();
     for id in &ids {
         let Some(record) = input.approvals.get(id).and_then(StoredApproval::read) else {
             problems.push(format!("request {id} is unknown to the approval engine"));
@@ -919,23 +892,7 @@ pub(crate) fn check_resume(
                 ));
             }
             "approved" if subject.starts_with(TOOL_SUBJECT_PREFIX) => approved_tools.push(record),
-            // ADR 0062: a tool sent back for changes resumes its agent with the comment — the
-            // resume must carry that very comment, from that very reviewer.
-            "changes_requested" if subject.starts_with(TOOL_SUBJECT_PREFIX) => {
-                let name = &subject[TOOL_SUBJECT_PREFIX.len()..];
-                let carried = input.change_requests.iter().any(|change| {
-                    change.name == name
-                        && record.resolved_by == Some(change.resolved_by.as_str())
-                        && record.change_request == Some(change.comment.as_str())
-                });
-                if !carried {
-                    problems.push(format!(
-                        "request {id} ({subject}) was sent back for changes, but the resume does not carry them"
-                    ));
-                }
-                sent_back.push(record);
-            }
-            "changes_requested" => {
+            "changes_requested" if subject.starts_with(GATE_SUBJECT_PREFIX) => {
                 let comment = record.change_request.unwrap_or_default();
                 if ids.len() != 1
                     || request.producer.is_none()
@@ -994,21 +951,6 @@ pub(crate) fn check_resume(
                     grant.name, grant.resolved_by
                 ),
             });
-        }
-    }
-    for change in &input.change_requests {
-        let wanted = format!("{TOOL_SUBJECT_PREFIX}{}", change.name);
-        let matched = sent_back.iter().any(|record| {
-            record.subject == wanted
-                && record.requested_by == Some(change.requested_by.as_str())
-                && record.resolved_by == Some(change.resolved_by.as_str())
-                && record.change_request == Some(change.comment.as_str())
-        });
-        if !matched {
-            problems.push(format!(
-                "tool '{}' has no request sent back for these changes by '{}' in the approval engine",
-                change.name, change.resolved_by
-            ));
         }
     }
     problems
@@ -1160,124 +1102,6 @@ mod tests {
         );
     }
 
-    fn check_changes(state: Value, approvals: Value, changes: Value) -> Vec<String> {
-        resume_problems(
-            &serde_json::from_value(json!({
-                "graph": gated_agent(), "state": state, "approvals": approvals,
-                "changeRequests": changes
-            }))
-            .expect("check input parses"),
-        )
-    }
-
-    fn sent_back(status: &str, comment: Option<&str>) -> Value {
-        let mut record = json!({ "status": status, "subject": { "description": "tool:refund" },
-                                 "runId": "run-1", "nodeId": "assistant", "requestedBy": "assistant",
-                                 "resolvedBy": "alice" });
-        if let Some(comment) = comment {
-            record["changeRequest"] = json!(comment);
-        }
-        json!({ "a-1": record })
-    }
-
-    fn waiting_on_refund() -> Value {
-        suspended(
-            "assistant",
-            json!({ "__approvalIds": ["a-1"], "agentResult": { "approvalRequests": [{ "subject": "tool:refund" }] } }),
-        )
-    }
-
-    #[test]
-    fn a_tool_sent_back_for_changes_resumes_with_its_comment() {
-        // ADR 0062: the agent gets the comment back and proposes again; nothing ran.
-        let changes = json!([{ "name": "refund", "requestedBy": "assistant", "resolvedBy": "alice",
-                               "comment": "Refund 40, not 400." }]);
-        assert_eq!(
-            check_changes(
-                waiting_on_refund(),
-                sent_back("changes_requested", Some("Refund 40, not 400.")),
-                changes
-            ),
-            Vec::<String>::new()
-        );
-    }
-
-    #[test]
-    fn a_change_request_must_reach_the_resume_and_match_the_store() {
-        assert_eq!(
-            check_changes(waiting_on_refund(), sent_back("changes_requested", Some("Refund 40.")), json!([])),
-            vec!["request a-1 (tool:refund) was sent back for changes, but the resume does not carry them".to_owned()]
-        );
-        let forged = json!([{ "name": "refund", "requestedBy": "assistant", "resolvedBy": "alice",
-                              "comment": "Refund 4 000." }]);
-        assert_eq!(
-            check_changes(waiting_on_refund(), sent_back("changes_requested", Some("Refund 40.")), forged),
-            vec![
-                "request a-1 (tool:refund) was sent back for changes, but the resume does not carry them".to_owned(),
-                "tool 'refund' has no request sent back for these changes by 'alice' in the approval engine".to_owned(),
-            ]
-        );
-        let unknown = json!([{ "name": "refund", "requestedBy": "assistant", "resolvedBy": "alice",
-                               "comment": "Refund 40." }]);
-        assert_eq!(
-            check_changes(waiting_on_refund(), sent_back("approved", None), unknown),
-            vec!["tool 'refund' has no request sent back for these changes by 'alice' in the approval engine".to_owned()]
-        );
-    }
-
-    #[test]
-    fn the_same_call_proposed_again_after_changes_is_filed_again() {
-        // ADR 0062: the agent may propose the very call it was sent back on; the request it
-        // answered is resolved, so the new proposal needs a new request.
-        let previous = waiting_on_refund();
-        let mut again = waiting_on_refund();
-        again["channels"]["__changeRequests"] =
-            json!([{ "name": "refund", "comment": "Refund 40." }]);
-        let plan = filing_plan(&FilingInput {
-            graph: gated_agent(),
-            subgraphs: None,
-            state: again,
-            previous_state: Some(previous.clone()),
-        });
-        assert!(plan.clear_approval_ids);
-        assert_eq!(plan.requests.len(), 1);
-        assert_eq!(plan.requests[0].subject.description, "tool:refund");
-        let unchanged = filing_plan(&FilingInput {
-            graph: gated_agent(),
-            subgraphs: None,
-            state: previous.clone(),
-            previous_state: Some(previous),
-        });
-        assert!(!unchanged.clear_approval_ids);
-        assert!(unchanged.requests.is_empty());
-    }
-
-    #[test]
-    fn a_change_request_needs_a_suspended_run() {
-        let mut state = waiting_on_refund();
-        state["status"] = json!("completed");
-        let invented = json!([{ "name": "refund", "requestedBy": "assistant", "resolvedBy": "alice",
-                                "comment": "Refund 40." }]);
-        assert_eq!(
-            check_changes(state, json!({}), invented),
-            vec!["tool 'refund' is sent back for changes, but the run is not suspended: it waits on no approval".to_owned()]
-        );
-    }
-
-    #[test]
-    fn a_change_request_needs_a_filed_request() {
-        let state = suspended(
-            "assistant",
-            json!({ "agentResult": { "approvalRequests": [] } }),
-        );
-        let invented = json!([{ "name": "refund", "requestedBy": "assistant", "resolvedBy": "alice",
-                                "comment": "Refund 40." }]);
-        assert_eq!(
-            check_changes(state, json!({}), invented),
-            vec!["tool 'refund' is sent back for changes, but the run filed no approval request it could answer".to_owned()]
-        );
-    }
-
     #[test]
     fn a_human_gate_without_a_producer_cannot_be_sent_back_for_changes() {
         let state = suspended("review", json!({ "__approvalIds": ["g-1"] }));
@@ -1285,7 +1109,7 @@ mod tests {
                                          "runId": "run-1", "nodeId": "review", "requestedBy": "review",
                                          "resolvedBy": "alice", "changeRequest": "Add the totals." } });
         assert_eq!(
-            check_changes(state, approvals, json!([])),
+            check(state, approvals, json!([])),
             vec!["request g-1 (gate:review) cannot return to its producer".to_owned()]
         );
     }

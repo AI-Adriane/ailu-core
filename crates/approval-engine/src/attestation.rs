@@ -400,6 +400,8 @@ mod tests {
     fn signs_a_change_request_by_its_comment_hash_only() {
         let attestor = Ed25519Attestor::from_seed(&[7; 32]);
         let mut request = resolved("approval-9");
+        request.subject = json!({ "description": "gate:assistant" });
+        request.producer = Some(NodeId::from("draft"));
         request.status = ApprovalStatus::ChangesRequested;
         request.change_request = Some("Refund 40, not 400.".to_owned());
         let record = attestor.attest(&request, None).unwrap();

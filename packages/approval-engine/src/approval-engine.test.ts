@@ -61,9 +61,32 @@ describe("InMemoryApprovalEngine", () => {
     expect(resolved.rejectionReason).toBe("Missing business context");
   });
 
+  it("keeps a tool pending when a reviewer requests changes", async () => {
+    const engine = new InMemoryApprovalEngine();
+    const tool = await engine.request({
+      runId,
+      nodeId,
+      requestedBy: "assistant",
+      subject: { description: "tool:refund" },
+      producer: "draft" as NodeId
+    });
+    await expect(engine.requestChanges(tool.id, "reviewer", "revise")).rejects.toBeInstanceOf(
+      ApprovalInvalidChangeRequestError
+    );
+    expect(await engine.getPending()).toEqual([tool]);
+  });
+
+  const gate = {
+    runId,
+    nodeId,
+    requestedBy: "node:agent-review",
+    subject: { description: `gate:${nodeId}` },
+    producer: "draft" as NodeId
+  };
+
   it("requestChanges resolves the approval with the comment (ADR 0062)", async () => {
     const engine = new InMemoryApprovalEngine();
-    const approval = await engine.request({ runId, nodeId, requestedBy: "node:agent-review", subject });
+    const approval = await engine.request(gate);
 
     const resolved = await engine.requestChanges(approval.id, "user:bob", "Refund 40, not 400.");
 
@@ -78,13 +101,13 @@ describe("InMemoryApprovalEngine", () => {
 
   it("requestChanges needs a comment and another principal", async () => {
     const engine = new InMemoryApprovalEngine();
-    const approval = await engine.request({ runId, nodeId, requestedBy: "node:agent-review", subject });
+    const approval = await engine.request(gate);
 
     await expect(engine.requestChanges(approval.id, "user:bob", "  ")).rejects.toBeInstanceOf(
       ApprovalInvalidChangeRequestError
     );
     await expect(
-      engine.requestChanges(approval.id, "user:bob", "x".repeat(2001))
+      engine.requestChanges(approval.id, "user:bob", "x".repeat(501))
     ).rejects.toBeInstanceOf(ApprovalInvalidChangeRequestError);
     await expect(
       engine.requestChanges(approval.id, "node:agent-review", "Smaller amount.")
