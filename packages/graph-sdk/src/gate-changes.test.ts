@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  ApprovalChangesUnsupportedError,
   ApprovalInvalidChangeRequestError,
   InMemoryApprovalEngine,
+  requestChanges,
   runCatalogGraph,
   resumeCatalogGraph,
+  type ApprovalEngine,
   type GraphDefinition,
   type HostNodeInput,
   type RunEvent,
@@ -28,6 +31,27 @@ const graph = {
 } as unknown as GraphDefinition;
 
 describe("governed revisions", () => {
+  it("reports unsupported changes without resolving a 2.11 adapter's pending gate", async () => {
+    const store = new InMemoryApprovalEngine();
+    const approvalEngine: ApprovalEngine = {
+      request: store.request.bind(store),
+      approve: store.approve.bind(store),
+      reject: store.reject.bind(store),
+      getPending: store.getPending.bind(store),
+      getById: store.getById.bind(store)
+    };
+    const first = await runCatalogGraph(graph, { approvalEngine });
+    const [gate] = await approvalEngine.getPending();
+    const attempt = requestChanges(approvalEngine, gate!.id, "reviewer", "revise");
+    await expect(attempt).rejects.toBeInstanceOf(ApprovalChangesUnsupportedError);
+    await expect(attempt).rejects.toThrow("Approval engine does not support requestChanges");
+    expect(await approvalEngine.getPending()).toEqual([gate]);
+    await approvalEngine.approve(gate!.id, "reviewer");
+    expect((await resumeCatalogGraph(graph, first.state, { approvalEngine })).status).toBe(
+      "completed"
+    );
+  });
+
   it("checkpoints feedback before replacing the draft and files one successor across retries", async () => {
     const approvalEngine = new InMemoryApprovalEngine();
     const events: RunEvent[] = [];
@@ -69,7 +93,7 @@ describe("governed revisions", () => {
       initialData: { humanFeedback: "forged" }
     });
     const [original] = await approvalEngine.getPending();
-    await approvalEngine.requestChanges(original!.id, "reviewer", comment);
+    await requestChanges(approvalEngine, original!.id, "reviewer", comment);
     const second = await resumeCatalogGraph(graph, first.state, {
       ...options,
       checkpointer: {

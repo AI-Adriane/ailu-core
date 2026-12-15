@@ -1,6 +1,7 @@
 import type { NodeId, RunId } from "@ailu-ai/graph-core";
 import type { ArtifactRef } from "@ailu-ai/artifact-store";
 
+import { ApprovalChangesUnsupportedError } from "./errors.js";
 import type { ApprovalId, ApprovalRequest } from "./types.js";
 
 export type RequestApprovalParams = {
@@ -29,10 +30,24 @@ export interface ApprovalEngine {
   approve(id: ApprovalId, resolvedBy: string): Promise<ApprovalRequest>;
   reject(id: ApprovalId, resolvedBy: string, reason: string): Promise<ApprovalRequest>;
   /**
+   * Optional for 2.11 adapters. Use the SDK requestChanges helper for a typed refusal.
    * ADR 0062 — return a human gate proposal to its producer, resolved as
    * `changes_requested`, by another principal than the requester, with a non-blank comment.
    */
-  requestChanges(id: ApprovalId, resolvedBy: string, comment: string): Promise<ApprovalRequest>;
+  requestChanges?(id: ApprovalId, resolvedBy: string, comment: string): Promise<ApprovalRequest>;
   getPending(runId?: RunId): Promise<ApprovalRequest[]>;
   getById(id: ApprovalId): Promise<ApprovalRequest | undefined>;
+}
+
+/** Request a revision through an approval adapter that may predate ADR 0062. */
+export async function requestChanges(
+  engine: ApprovalEngine,
+  id: ApprovalId,
+  resolvedBy: string,
+  comment: string
+): Promise<ApprovalRequest> {
+  if (typeof engine.requestChanges !== "function") {
+    throw new ApprovalChangesUnsupportedError();
+  }
+  return engine.requestChanges(id, resolvedBy, comment);
 }

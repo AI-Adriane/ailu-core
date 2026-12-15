@@ -13,7 +13,14 @@ export const ApprovalDtoSchema = z.object({
   producer: z.string().min(1).optional(),
   changeRequest: z.string().min(1).optional(),
   supersedesApprovalId: z.string().min(1).optional(),
-  changeRound: z.number().int().min(0).max(3).optional(),
+  changeRound: z
+    .number()
+    .int()
+    .min(0)
+    .max(3)
+    .nullable()
+    .transform((round) => round ?? 0)
+    .optional(),
   resolvedBy: z.string().min(1).optional(),
   reason: z.string().min(1).optional(),
   /** Owning tenant (tenancy). Optional for pre-tenancy rows backfilled to `default`. */

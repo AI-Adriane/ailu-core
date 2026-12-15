@@ -42,12 +42,15 @@ pub trait ApprovalEngine {
     ) -> Result<ApprovalRequest, ApprovalError>;
     /// Return a human gate proposal to its producer with `comment` (ADR 0062): resolved as
     /// `changes_requested`, by another principal than the requester, with a non-blank comment.
+    /// Adapters without revision support leave the approval pending.
     fn request_changes(
         &self,
-        id: &ApprovalId,
-        resolved_by: &str,
-        comment: &str,
-    ) -> Result<ApprovalRequest, ApprovalError>;
+        _id: &ApprovalId,
+        _resolved_by: &str,
+        _comment: &str,
+    ) -> Result<ApprovalRequest, ApprovalError> {
+        Err(ApprovalError::ChangesUnsupported)
+    }
     fn get_pending(&self, run_id: Option<&RunId>) -> Vec<ApprovalRequest>;
     fn get_by_id(&self, id: &ApprovalId) -> Option<ApprovalRequest>;
 }
@@ -225,6 +228,52 @@ mod tests {
             supersedes_approval_id: None,
             change_round: 0,
         }
+    }
+
+    #[test]
+    fn legacy_engine_declines_changes_and_keeps_the_gate_pending() {
+        struct Legacy(InMemoryApprovalEngine);
+        impl ApprovalEngine for Legacy {
+            fn request(&self, params: RequestApprovalParams) -> ApprovalRequest {
+                self.0.request(params)
+            }
+            fn approve(&self, id: &ApprovalId, by: &str) -> Result<ApprovalRequest, ApprovalError> {
+                self.0.approve(id, by)
+            }
+            fn reject(
+                &self,
+                id: &ApprovalId,
+                by: &str,
+                reason: &str,
+            ) -> Result<ApprovalRequest, ApprovalError> {
+                self.0.reject(id, by, reason)
+            }
+            fn get_pending(&self, run: Option<&RunId>) -> Vec<ApprovalRequest> {
+                self.0.get_pending(run)
+            }
+            fn get_by_id(&self, id: &ApprovalId) -> Option<ApprovalRequest> {
+                self.0.get_by_id(id)
+            }
+        }
+
+        let engine = Legacy(InMemoryApprovalEngine::new());
+        let gate = engine.request(gate_params());
+        assert_eq!(
+            engine.request_changes(&gate.id, "reviewer", "revise"),
+            Err(ApprovalError::ChangesUnsupported)
+        );
+        assert_eq!(engine.get_pending(None), vec![gate]);
+    }
+
+    #[test]
+    fn null_round_deserializes_as_zero() {
+        let request = InMemoryApprovalEngine::new().request(params());
+        let mut wire = json!(request);
+        wire["changeRound"] = Value::Null;
+        assert_eq!(
+            serde_json::from_value::<ApprovalRequest>(wire).unwrap(),
+            request
+        );
     }
 
     #[test]

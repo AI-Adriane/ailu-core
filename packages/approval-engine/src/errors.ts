@@ -27,3 +27,10 @@ export class ApprovalInvalidChangeRequestError extends Error {
     this.name = "ApprovalInvalidChangeRequestError";
   }
 }
+
+export class ApprovalChangesUnsupportedError extends Error {
+  public constructor() {
+    super("Approval engine does not support requestChanges.");
+    this.name = "ApprovalChangesUnsupportedError";
+  }
+}

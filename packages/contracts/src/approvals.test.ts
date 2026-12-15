@@ -12,6 +12,7 @@ it("accepts a 2.11.0 ApprovalDto literal without revision fields", () => {
     status: "pending"
   };
   expect(ApprovalDtoSchema.parse(legacy)).toEqual(legacy);
+  expect(ApprovalDtoSchema.parse({ ...legacy, changeRound: null }).changeRound).toBe(0);
 });
 
 it("keeps revision lineage on approvals and only identifiers and round on events", () => {

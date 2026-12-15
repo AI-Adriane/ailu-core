@@ -48,12 +48,16 @@ The gate suspends again with `run_suspended`. Its new request carries `supersede
 and increments `changeRound`. At round three the reviewer can approve or reject. Successor IDs
 are opaque and must differ from the parent ID. Storage adapters must persist the parent and
 round and return the same successor on retry, even after resolution. Rust checks the stored
-lineage against the checkpoint. Only initial approvals may omit the round for compatibility
-with earlier stores. Durable hosts should commit the gate, checkpoint and events together
-under the run fence from ADR 0061.
+lineage against the checkpoint. For initial approvals, an omitted or null round means zero.
+Successors must include the round. Durable hosts should commit the gate, checkpoint and
+events together under the run fence from ADR 0061.
 
 ## Consequences
 
-Rust and TypeScript implementations of the approval port must implement the new method.
+Existing approval adapters can continue to approve and reject. In TypeScript, use
+`requestChanges(engine, id, resolvedBy, comment)` from `@ailu-ai/graph-sdk`. If the adapter
+omits the optional method, the helper throws `ApprovalChangesUnsupportedError`. The Rust trait
+defaults to `ApprovalError::ChangesUnsupported`. Either refusal leaves the gate pending.
+
 TypeScript and Python catalog callers use their existing approval store on resume. It provides
 the decision and feedback for the human gate. Tool approvals still require approval or rejection.

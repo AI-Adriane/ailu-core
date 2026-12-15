@@ -860,6 +860,7 @@ pub(crate) fn check_resume(
             || stored.get("supersedesApprovalId").and_then(Value::as_str) != parent
             || stored
                 .get("changeRound")
+                .filter(|value| !value.is_null())
                 .map_or(parent.is_some(), |value| *value != round)
         {
             problems.push(format!("request {id} has inconsistent revision history"));
@@ -1097,6 +1098,25 @@ mod tests {
                 "request a-1 (tool:refund) was rejected by alice".to_owned(),
                 "request a-2 (tool:refund) was rejected by a reviewer".to_owned(),
             ]
+        );
+    }
+
+    #[test]
+    fn null_round_means_zero_only_for_the_initial_approval() {
+        let mut state = suspended("review", json!({"__approvalIds": ["g2"]}));
+        let mut approvals = json!({"g2": {
+            "status": "approved", "subject": {"description": "gate:review"},
+            "runId": "run-1", "nodeId": "review", "requestedBy": "review",
+            "resolvedBy": "reviewer", "changeRound": null
+        }});
+        assert!(check(state.clone(), approvals.clone(), json!([])).is_empty());
+        state["channels"]["__gateRevision"] = json!({
+            "nodeId": "review", "supersedesApprovalId": "g1", "changeRound": 1
+        });
+        approvals["g2"]["supersedesApprovalId"] = json!("g1");
+        assert_eq!(
+            check(state, approvals, json!([])),
+            vec!["request g2 has inconsistent revision history"]
         );
     }
 

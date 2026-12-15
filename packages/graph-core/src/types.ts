@@ -21,7 +21,8 @@ export type ApprovalRequest = {
   status: ApprovalStatus;
   producer?: NodeId;
   supersedesApprovalId?: ApprovalId;
-  changeRound: number;
+  /** Initial approvals from older stores may omit the round, which means zero. */
+  changeRound?: number;
   resolvedBy?: string;
   resolvedAt?: Date;
   rejectionReason?: string;

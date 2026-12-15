@@ -12,4 +12,6 @@ pub enum ApprovalError {
     Pending(String),
     #[error("invalid change request for approval '{0}'")]
     InvalidChangeRequest(String),
+    #[error("approval engine does not support request_changes")]
+    ChangesUnsupported,
 }

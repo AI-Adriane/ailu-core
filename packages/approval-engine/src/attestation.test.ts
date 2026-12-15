@@ -11,7 +11,6 @@ import {
 import type { ApprovalId, ApprovalRequest } from "./types.js";
 
 const resolved = (over?: Partial<ApprovalRequest>): ApprovalRequest => ({
-  changeRound: 0,
   id: "approval-1" as ApprovalId,
   runId: "run-1" as RunId,
   nodeId: "assistant" as NodeId,

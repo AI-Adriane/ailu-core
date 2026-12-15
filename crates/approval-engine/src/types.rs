@@ -34,7 +34,7 @@ pub struct ApprovalRequest {
     pub producer: Option<NodeId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supersedes_approval_id: Option<ApprovalId>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_round_as_zero")]
     pub change_round: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_by: Option<String>,
@@ -46,4 +46,8 @@ pub struct ApprovalRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change_request: Option<String>,
     pub created_at: String,
+}
+
+fn null_round_as_zero<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
+    Ok(Option::<u8>::deserialize(deserializer)?.unwrap_or_default())
 }

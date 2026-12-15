@@ -91,7 +91,7 @@ export class InMemoryApprovalEngine implements ApprovalEngine {
       [...comment].length > 500 ||
       !gate ||
       !approval.producer ||
-      approval.changeRound >= 3
+      (approval.changeRound ?? 0) >= 3
     ) {
       throw new ApprovalInvalidChangeRequestError(id);
     }

@@ -111,7 +111,6 @@ function host(rootRunId = root, children: RunId[] = []) {
       if (!gate) return undefined;
       return {
         ...gate.request,
-        changeRound: gate.request.changeRound ?? 0,
         id,
         createdAt: new Date(0),
         ...(approved.has(id)

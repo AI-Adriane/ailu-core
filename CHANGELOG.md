@@ -3,7 +3,7 @@
 All notable changes to the Ailu engine are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## 2.12.0 — Unreleased
 
 ### Added
 
@@ -17,12 +17,28 @@ All notable changes to the Ailu engine are documented here. The project follows
 
 - The runtime reserves `humanFeedback` and `__gateRevision`. Graphs that use those names for
   application data must rename their channels before upgrading.
-- Rust and TypeScript approval engines must implement `request_changes` and `requestChanges`
-  respectively. Approval requests include `changeRound` (zero initially) and optional
-  `producer`, `supersedesApprovalId` and `changeRequest`. Rust node literals need `producer`.
-- Consumers of `@ailu-ai/contracts` must handle the new approval status `changes_requested` and
-  event. Revision fields on `ApprovalDto` are optional. The run stays active until the reviewer
-  decides the revised proposal.
+- TypeScript adapters from 2.11 can keep approving and rejecting requests. The new
+  `ApprovalEngine.requestChanges` method is optional. Call
+  `requestChanges(engine, id, resolvedBy, comment)` from `@ailu-ai/graph-sdk` to get an
+  `ApprovalChangesUnsupportedError` when the adapter lacks that method. The gate stays pending.
+- `ApprovalRequest.changeRound` and the revision fields on `ApprovalDto` are optional in
+  TypeScript. An absent or null initial round means zero. A revision must identify its parent
+  and round. Consumers with exhaustive matches should handle the `changes_requested` status
+  and the `approval_changes_requested` event.
+
+### Rust source compatibility
+
+The default `ApprovalEngine::request_changes` returns `ApprovalError::ChangesUnsupported`.
+Existing adapters can opt in by implementing the method. Embedders building from source must
+update exhaustive matches and struct literals.
+
+- `NodeDefinition` gains `producer`.
+- `RequestApprovalParams`, `ApprovalRequest` and the bridge's `ApprovalToFile` gain `producer`,
+  `supersedes_approval_id` and `change_round`. `ApprovalRequest` also gains `change_request`.
+- `AttestationView` gains `change_request_sha256` and `EngineSpec` gains `approval_records`.
+- Handle `ApprovalStatus::ChangesRequested`, `RunEvent::ApprovalChangesRequested`,
+  `RuntimeError::InvalidRevision`, `ApprovalError::InvalidChangeRequest` and
+  `ApprovalError::ChangesUnsupported`.
 
 ## 2.11.0 — 2026-12-14
 

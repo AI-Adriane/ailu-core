@@ -119,9 +119,6 @@ const recorder = (records: Record<string, unknown> = {}) => {
     reject: async () => {
       throw new Error("not used");
     },
-    requestChanges: async () => {
-      throw new Error("not used");
-    },
     getPending: async () => [],
     getById: async (id) => {
       reads.push(String(id));

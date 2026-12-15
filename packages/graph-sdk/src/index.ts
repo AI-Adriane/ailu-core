@@ -420,12 +420,14 @@ export type { LLMModel, LLMProviderAdapter, LLMRequest } from "@ailu-ai/llm-gate
 // deliberately (mandatory-review): the engine's already-public interface set, additive, in-bundle.
 export {
   InMemoryApprovalEngine,
+  requestChanges,
   Ed25519Attestor,
   canonicalJson,
   verifyAttestation,
   verifyChain,
   ApprovalSelfApprovalError,
   ApprovalAlreadyResolvedError,
+  ApprovalChangesUnsupportedError,
   ApprovalInvalidChangeRequestError,
   ApprovalNotFoundError
 } from "@ailu-ai/approval-engine";
