@@ -45,10 +45,12 @@ writes, including append and merge channels. Use dedicated channels for the prop
 overwriting shared history. The earlier checkpoint still holds the original proposal.
 
 The gate suspends again with `run_suspended`. Its new request carries `supersedesApprovalId`
-and increments `changeRound`. At round three the reviewer can approve or reject. Each successor
-ID appends `:revision` to the previous ID. Storage adapters must enforce uniqueness and return
-the same request after a retry, even if it has already been resolved. Durable hosts should
-commit the gate, checkpoint and events together under the run fence from ADR 0061.
+and increments `changeRound`. At round three the reviewer can approve or reject. Successor IDs
+are opaque and must differ from the parent ID. Storage adapters must persist the parent and
+round and return the same successor on retry, even after resolution. Rust checks the stored
+lineage against the checkpoint. Only initial approvals may omit the round for compatibility
+with earlier stores. Durable hosts should commit the gate, checkpoint and events together
+under the run fence from ADR 0061.
 
 ## Consequences
 

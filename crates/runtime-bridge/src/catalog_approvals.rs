@@ -854,15 +854,13 @@ pub(crate) fn check_resume(
         covered[index] = true;
         let stored = &input.approvals[id];
         let round = request.change_round.unwrap_or(0);
-        if request
-            .supersedes_approval_id
-            .as_ref()
-            .is_some_and(|parent| *id != format!("{parent}:revision"))
+        // The store chooses the ID. Check lineage against the checkpoint, never an ID suffix.
+        let parent = request.supersedes_approval_id.as_deref();
+        if parent == Some(id.as_str())
+            || stored.get("supersedesApprovalId").and_then(Value::as_str) != parent
             || stored
                 .get("changeRound")
-                .is_some_and(|value| *value != round)
-            || stored.get("supersedesApprovalId").and_then(Value::as_str)
-                != request.supersedes_approval_id.as_deref()
+                .map_or(parent.is_some(), |value| *value != round)
         {
             problems.push(format!("request {id} has inconsistent revision history"));
             continue;
@@ -1103,6 +1101,37 @@ mod tests {
     }
 
     #[test]
+    fn revision_ids_are_opaque_but_the_store_must_confirm_parent_and_round() {
+        let resume = |id: &str, parent: &str, round: Option<u8>| {
+            let state = suspended(
+                "review",
+                json!({
+                    "__approvalIds": [id],
+                    "__gateRevision": {"nodeId": "review", "supersedesApprovalId": "g1", "changeRound": 1}
+                }),
+            );
+            let mut record = json!({
+                "status": "approved", "subject": {"description": "gate:review"},
+                "runId": "run-1", "nodeId": "review", "requestedBy": "review",
+                "resolvedBy": "reviewer", "supersedesApprovalId": parent
+            });
+            if let Some(round) = round {
+                record["changeRound"] = json!(round);
+            }
+            check(state, json!({ (id): record }), json!([]))
+        };
+        let uuid = "00000000-0000-4000-8000-000000000002";
+        assert!(resume(uuid, "g1", Some(1)).is_empty());
+        assert!(!resume(uuid, "other", Some(1)).is_empty());
+        assert!(!resume(uuid, "g1", Some(2)).is_empty());
+        assert!(!resume("g1", "g1", Some(1)).is_empty());
+        assert_eq!(
+            resume("g1:revision", "g1", None),
+            vec!["request g1:revision has inconsistent revision history"]
+        );
+    }
+
+    #[test]
     fn a_human_gate_without_a_producer_cannot_be_sent_back_for_changes() {
         let state = suspended("review", json!({ "__approvalIds": ["g-1"] }));
         let approvals = json!({ "g-1": { "status": "changes_requested", "subject": { "description": "gate:review" },
@@ -1259,6 +1288,35 @@ mod tests {
             previous_state: None,
         });
         assert_eq!((plan.requests.len(), plan.refusal), (1, None));
+    }
+
+    #[test]
+    fn approving_one_key_does_not_allow_changes_on_another_call_of_the_same_tool() {
+        let first = refund_key("A", 600);
+        let second = refund_key("B", 700);
+        let state = suspended(
+            "assistant",
+            json!({
+                "__approvalIds": ["a", "b"], "agentResult": {"approvalRequests": [
+                    {"subject": "tool:refund", "approvalKey": first},
+                    {"subject": "tool:refund", "approvalKey": second}
+                ]}
+            }),
+        );
+        let record = |key: &str, status: &str| {
+            json!({
+                "status": status, "subject": {"description": "tool:refund", "approvalKey": key},
+                "runId": "run-1", "nodeId": "assistant", "requestedBy": "assistant", "resolvedBy": "alice"
+            })
+        };
+        let approvals =
+            json!({"a": record(&first, "approved"), "b": record(&second, "changes_requested")});
+        let grants =
+            json!([{"name":"refund","key":first,"requestedBy":"assistant","resolvedBy":"alice"}]);
+        assert_eq!(
+            check(state, approvals, grants),
+            vec!["request b (tool:refund) has invalid status"]
+        );
     }
 
     #[test]

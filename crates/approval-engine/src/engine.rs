@@ -29,6 +29,8 @@ pub struct RequestApprovalParams {
 }
 
 pub trait ApprovalEngine {
+    /// Assign an opaque ID distinct from the parent. For a revision, persist the parent and
+    /// round and return the same successor on retries, even after resolution (ADR 0062).
     fn request(&self, params: RequestApprovalParams) -> ApprovalRequest;
     fn approve(&self, id: &ApprovalId, resolved_by: &str)
         -> Result<ApprovalRequest, ApprovalError>;

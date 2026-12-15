@@ -1149,7 +1149,11 @@ class ApprovalEngine(Protocol):
         producer: Optional[str] = None, supersedes_approval_id: Optional[str] = None,
         change_round: int = 0,
     ) -> Mapping[str, Any]:
-        """Store a pending request; return it, with its ``"id"``."""
+        """Return the stored request with an opaque ID distinct from its parent.
+
+        Persist the parent and round for revisions. Retries must return the same
+        successor even after resolution (ADR 0062).
+        """
         ...
 
     def get_by_id(self, request_id: str) -> Optional[Mapping[str, Any]]:

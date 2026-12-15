@@ -21,6 +21,10 @@ export type RequestApprovalParams = {
 };
 
 export interface ApprovalEngine {
+  /**
+   * Assign an opaque ID distinct from the parent. For revisions, store `supersedesApprovalId`
+   * and `changeRound` and return the same successor on retries, even after resolution (ADR 0062).
+   */
   request(params: RequestApprovalParams): Promise<ApprovalRequest>;
   approve(id: ApprovalId, resolvedBy: string): Promise<ApprovalRequest>;
   reject(id: ApprovalId, resolvedBy: string, reason: string): Promise<ApprovalRequest>;
