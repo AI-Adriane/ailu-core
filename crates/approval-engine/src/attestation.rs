@@ -11,7 +11,7 @@
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use rand_core::OsRng;
+use getrandom::{rand_core::UnwrapErr, SysRng};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -242,7 +242,7 @@ impl Default for Ed25519Attestor {
 impl Ed25519Attestor {
     /// Generate a fresh key pair from the OS CSPRNG.
     pub fn generate() -> Self {
-        let mut csprng = OsRng;
+        let mut csprng = UnwrapErr(SysRng);
         Self::from_signing_key(SigningKey::generate(&mut csprng))
     }
 
