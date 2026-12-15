@@ -3,7 +3,7 @@
 All notable changes to the Ailu engine are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
-## 2.12.0 — Unreleased
+## 2.12.0 — 2026-12-15
 
 ### Added
 
