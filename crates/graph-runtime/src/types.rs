@@ -73,6 +73,14 @@ pub enum RunEvent {
         reason: String,
         timestamp: String,
     },
+    ApprovalChangesRequested {
+        run_id: RunId,
+        node_id: NodeId,
+        approval_id: String,
+        producer: NodeId,
+        change_round: u8,
+        timestamp: String,
+    },
     RunResumed {
         run_id: RunId,
         node_id: NodeId,
@@ -184,6 +192,7 @@ impl RunEvent {
             | Self::NodeFailed { run_id, .. }
             | Self::NodeErrorRouted { run_id, .. }
             | Self::RunSuspended { run_id, .. }
+            | Self::ApprovalChangesRequested { run_id, .. }
             | Self::RunResumed { run_id, .. }
             | Self::RunCompleted { run_id, .. }
             | Self::RunFailed { run_id, .. }

@@ -1,6 +1,6 @@
 import { z } from "zod/v3";
 
-const ApprovalStatusSchema = z.enum(["pending", "approved", "rejected"]);
+const ApprovalStatusSchema = z.enum(["pending", "approved", "rejected", "changes_requested"]);
 
 export const ApprovalDtoSchema = z.object({
   id: z.string().min(1),
@@ -10,6 +10,10 @@ export const ApprovalDtoSchema = z.object({
   /** Human-readable subject (e.g. `tool:refund`). */
   subject: z.string().min(1),
   status: ApprovalStatusSchema,
+  producer: z.string().min(1).optional(),
+  changeRequest: z.string().min(1).optional(),
+  supersedesApprovalId: z.string().min(1).optional(),
+  changeRound: z.number().int().min(0).max(3).default(0),
   resolvedBy: z.string().min(1).optional(),
   reason: z.string().min(1).optional(),
   /** Owning tenant (tenancy). Optional for pre-tenancy rows backfilled to `default`. */

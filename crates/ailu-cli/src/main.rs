@@ -321,6 +321,11 @@ fn format_event(event: &RunEvent) -> String {
         RunEvent::RunSuspended {
             node_id, reason, ..
         } => format!("run_suspended  {node_id} ({reason})"),
+        RunEvent::ApprovalChangesRequested {
+            node_id,
+            change_round,
+            ..
+        } => format!("approval_changes_requested {node_id} ({change_round})"),
         RunEvent::RunResumed { node_id, .. } => format!("run_resumed    {node_id}"),
         RunEvent::RunCompleted { .. } => "run_completed".to_owned(),
         RunEvent::RunFailed { error, .. } => format!("run_failed     {error}"),
@@ -654,6 +659,7 @@ mod tests {
                     id: NodeId::from("a"),
                     node_type: NodeType::Action,
                     label: s("Start"),
+                    producer: None,
                     subgraph_id: None,
                     input_mapping: None,
                     output_mapping: None,
@@ -666,6 +672,7 @@ mod tests {
                     id: NodeId::from("review"),
                     node_type: NodeType::HumanGate,
                     label: s("Review"),
+                    producer: None,
                     subgraph_id: None,
                     input_mapping: None,
                     output_mapping: None,

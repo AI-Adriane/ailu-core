@@ -706,7 +706,7 @@ async fn drive(
                 );
             }
 
-            // ADR 0061: tools sent back for changes — validated, then written into
+            // ADR 0062: tools sent back for changes — validated, then written into
             // `__changeRequests`; a resume without any clears what a previous one wrote, so a
             // comment reaches the agent for one proposal only.
             apply_change_requests(&mut state, &spec.change_requests, &spec.approved_tools)?;
@@ -717,7 +717,28 @@ async fn drive(
             // / re-runs the agent node from the latest checkpoint.
             seed_checkpoint(runtime, state);
             seed_inbox(runtime, &run_id, &spec.inbox);
-            runtime.resume(&run_id).await.map_err(RunError::Runtime)
+            let mut revision = None;
+            if let Some(approvals) = &spec.approval_records {
+                let problems = catalog_approvals::check_resume(
+                    &catalog_approvals::ResumeCheckInput {
+                        graph: json!(spec.graph),
+                        subgraphs: Some(spec.subgraphs.iter().map(|g| json!(g)).collect()),
+                        state: json!(spec.state),
+                        approved_tools: spec.approved_tools.clone(),
+                        change_requests: spec.change_requests.clone(),
+                        approvals: approvals.clone(),
+                    },
+                    &mut revision,
+                );
+                if !problems.is_empty() {
+                    return Err(RunError::Runtime(protocol(problems.join("; ")).into()));
+                }
+            }
+            match revision {
+                Some(change) => runtime.resume_for_changes(&run_id, change).await,
+                None => runtime.resume(&run_id).await,
+            }
+            .map_err(RunError::Runtime)
         }
         Entry::Signal { name, payload } => {
             // Deliver an external signal to a suspended run: seed the suspended state,
@@ -814,7 +835,7 @@ fn validate_approved_tools(tools: &[ApprovedTool]) -> BridgeResult<Vec<String>> 
     Ok(names)
 }
 
-/// Validate the change requests of a resume (ADR 0061) and write them into
+/// Validate the change requests of a resume (ADR 0062) and write them into
 /// `__changeRequests`, sorted by tool; with none, remove the channel. Same provenance rule as a
 /// grant: a non-blank resolver who is not the requester. A comment is non-blank and bounded, and a
 /// tool cannot be granted and sent back in the same resume.
@@ -2707,6 +2728,7 @@ mod tests {
             id: NodeId::from(id),
             node_type,
             label: id.to_owned(),
+            producer: None,
             subgraph_id: None,
             input_mapping: None,
             output_mapping: None,
@@ -3285,6 +3307,7 @@ mod tests {
             replay_journal: None,
             approved_tools: vec![],
             change_requests: vec![],
+            approval_records: None,
             agents: [("assistant".to_owned(), agent_spec)].into_iter().collect(),
             component_nodes: BTreeMap::new(),
             map_agents: BTreeMap::new(),
@@ -5085,6 +5108,7 @@ mod tests {
             state: Some(suspended),
             replay_journal: None,
             change_requests: vec![],
+            approval_records: None,
             approved_tools: vec![ApprovedTool {
                 name: "refund".to_owned(),
                 requested_by: "assistant".to_owned(),
@@ -5157,6 +5181,7 @@ mod tests {
             state: Some(suspended),
             replay_journal: None,
             change_requests: vec![],
+            approval_records: None,
             approved_tools: vec![ApprovedTool {
                 name: "refund".to_owned(),
                 requested_by: "assistant".to_owned(),
@@ -5326,6 +5351,7 @@ mod tests {
             replay_journal: Some(journal_json),
             approved_tools: vec![],
             change_requests: vec![],
+            approval_records: None,
             agents: BTreeMap::new(),
             component_nodes: BTreeMap::new(),
             map_agents: BTreeMap::new(),
@@ -6094,6 +6120,7 @@ mod tests {
             replay_journal: None,
             approved_tools: vec![],
             change_requests: vec![],
+            approval_records: None,
             agents: [("researcher".to_owned(), agent_spec)]
                 .into_iter()
                 .collect(),

@@ -124,6 +124,8 @@ pub struct NodeDefinition {
     pub node_type: NodeType,
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub producer: Option<NodeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subgraph_id: Option<GraphId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_mapping: Option<BTreeMap<String, String>>,
@@ -166,6 +168,33 @@ pub struct GraphDefinition {
     pub metadata: Option<serde_json::Value>,
 }
 
+impl GraphDefinition {
+    /// A revision must return straight to the same gate without replaying another action.
+    pub fn revision_producer(&self, gate: &NodeId) -> Option<&NodeId> {
+        let id = self
+            .nodes
+            .iter()
+            .find(|n| n.id == *gate && n.node_type == NodeType::HumanGate)?
+            .producer
+            .as_ref()?;
+        let node = self.nodes.iter().find(|n| &n.id == id)?;
+        if !matches!(node.node_type, NodeType::Action | NodeType::Agent)
+            || node.fan_out.is_some()
+            || self.nodes.iter().any(|n| {
+                n.fan_out
+                    .as_ref()
+                    .is_some_and(|fan| fan.parallel_to.contains(id))
+            })
+        {
+            return None;
+        }
+        let mut edges = self.edges.iter().filter(|e| &e.from == id);
+        let edge = edges.next()?;
+        (edge.to == *gate && edge.edge_type == EdgeType::Default && edges.next().is_none())
+            .then_some(id)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GraphState {
@@ -201,6 +230,7 @@ mod tests {
             id: NodeId::from("review"),
             node_type: NodeType::HumanGate,
             label: "Review".to_owned(),
+            producer: None,
             subgraph_id: None,
             input_mapping: None,
             output_mapping: None,

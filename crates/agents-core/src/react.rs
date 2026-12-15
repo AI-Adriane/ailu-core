@@ -31,7 +31,7 @@ use ailu_graph_runtime::CHANGE_REQUESTS_CHANNEL;
 /// Marks, in an execution's spent set, a change request whose comment the agent already got.
 const SPENT_CHANGE_REQUEST: &str = "changes:";
 
-/// The comment a reviewer sent back for `tool` (ADR 0061), from the engine-owned channel.
+/// The comment a reviewer sent back for `tool` (ADR 0062), from the engine-owned channel.
 fn change_request_for<'a>(channels: &'a BTreeMap<String, Value>, tool: &str) -> Option<&'a str> {
     channels
         .get(CHANGE_REQUESTS_CHANNEL)?
@@ -234,7 +234,7 @@ impl ReActAgent {
     /// Show the agent only these channels in its seed `State` (context isolation).
     /// The state the seed message shows the model: every channel but the input blocks', the
     /// visible ones when a list is set, and never `__changeRequests` — a reviewer's comment
-    /// reaches the model only as the observation of the tool it is about (ADR 0061).
+    /// reaches the model only as the observation of the tool it is about (ADR 0062).
     fn seed_state(&self, channels: &BTreeMap<String, Value>) -> Value {
         Value::Object(
             channels
@@ -617,7 +617,7 @@ impl ReActAgent {
             return Ok(ToolOutcome::NotFound);
         };
 
-        // ADR 0061: a gated tool the reviewer sent back for changes. Its next call in this
+        // ADR 0062: a gated tool the reviewer sent back for changes. Its next call in this
         // execution gets the comment as its observation instead of a gate, once: nothing runs,
         // and the agent's next proposal is gated as usual. The comment goes to the model only;
         // the trace names the tool, never the text.

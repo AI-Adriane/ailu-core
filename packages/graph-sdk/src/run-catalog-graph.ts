@@ -669,7 +669,8 @@ export const resumeCatalogGraph = async (
           state,
           approvalReader,
           approvedTools,
-          options.subgraphs, changeRequests
+          options.subgraphs,
+          changeRequests
         );
   const runner = tryCreateRustRunner<ChannelValues>(
     assembleParts(
@@ -708,7 +709,8 @@ export const resumeCatalogGraph = async (
     state,
     approvedTools,
     persistence,
-    approvalRecords
+    approvalRecords,
+    changeRequests
   )) as unknown as GraphState;
   // A resume can itself hit a NEW approval gate; file requests for that suspension too. The ids
   // stashed for the previous suspension ride along in the state: the engine drops them when the
@@ -860,6 +862,9 @@ const fileApprovalRequests = async (
       runId: request.runId as RunId,
       nodeId: request.nodeId as NodeId,
       requestedBy: request.requestedBy,
+      producer: request.producer as NodeId | undefined,
+      changeRound: request.changeRound ?? 0,
+      supersedesApprovalId: request.supersedesApprovalId as ApprovalId | undefined,
       subject: request.subject
     });
     ids.push(String(created.id));
@@ -884,7 +889,8 @@ const ensureApprovalsGranted = async (
   state: GraphState,
   engine: ApprovalReader,
   approvedTools: ApprovedToolWire[],
-  subgraphs: GraphDefinition[] | undefined, changeRequests: ChangeRequestWire[]
+  subgraphs: GraphDefinition[] | undefined,
+  changeRequests: ChangeRequestWire[]
 ): Promise<Record<string, unknown>> => {
   const { refusal } = engineApprovalPlan({ graph: definition, subgraphs: subgraphs ?? [], state });
   if (refusal !== undefined) {
@@ -900,6 +906,9 @@ const ensureApprovalsGranted = async (
             runId: request.runId,
             nodeId: request.nodeId,
             status: request.status,
+            producer: request.producer,
+            changeRound: request.changeRound,
+            supersedesApprovalId: request.supersedesApprovalId,
             subject: structuredClone(request.subject),
             requestedBy: request.requestedBy,
             resolvedBy: request.resolvedBy,

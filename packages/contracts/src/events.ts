@@ -85,6 +85,13 @@ export const RunEventDtoSchema = z.discriminatedUnion("type", [
   NodeFailedSchema,
   RunSuspendedSchema,
   RunResumedSchema,
+  BaseEventSchema.extend({
+    type: z.literal("approval_changes_requested"),
+    approvalId: z.string().min(1),
+    nodeId: z.string().min(1),
+    producer: z.string().min(1),
+    changeRound: z.number().int().min(0).max(2)
+  }),
   RunCompletedSchema,
   RunFailedSchema,
   RunCancelledSchema,

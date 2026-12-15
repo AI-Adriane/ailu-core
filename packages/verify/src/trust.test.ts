@@ -93,6 +93,7 @@ describe("CLI trust verdict", () => {
 
   const gateRecord = () =>
     new Ed25519Attestor().attest({
+      changeRound: 0,
       id: "approval-1" as ApprovalRequest["id"],
       runId: "run-1" as ApprovalRequest["runId"],
       nodeId: "assistant" as ApprovalRequest["nodeId"],

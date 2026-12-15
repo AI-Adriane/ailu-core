@@ -11,6 +11,7 @@ import {
 import type { ApprovalId, ApprovalRequest } from "./types.js";
 
 const resolved = (over?: Partial<ApprovalRequest>): ApprovalRequest => ({
+  changeRound: 0,
   id: "approval-1" as ApprovalId,
   runId: "run-1" as RunId,
   nodeId: "assistant" as NodeId,
@@ -123,7 +124,7 @@ describe("approval attestation", () => {
     expect(verifyChain([first, orphan])).toBe(false);
   });
 
-  it("signs a change request by the hash of its comment only (ADR 0061)", () => {
+  it("signs a change request by the hash of its comment only (ADR 0062)", () => {
     const attestor = new Ed25519Attestor();
     const record = attestor.attest(
       resolved({ status: "changes_requested", changeRequest: "Refund 40, not 400." })

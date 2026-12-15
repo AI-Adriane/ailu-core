@@ -947,6 +947,27 @@ def _refused(call):
     raise AssertionError("expected ApprovalNotGrantedError")
 
 
+def test_changes_revisit_the_producer_once_per_resume():
+    graph = _catalog_graph(
+        [_SEND_NODE, {**_REVIEW, "producer": "send"}],
+        [{"from": "send", "to": "review", "type": "default"}],
+    )
+    engine = ailu.InMemoryApprovalEngine()
+    options = dict(approval_engine=engine, nodes={
+        "send": lambda step: {"receipt": step.channels.get("humanFeedback", "first")}
+    })
+    paused = ailu.run_catalog_graph(graph, **options)
+    [gate] = engine.get_pending()
+    engine.request_changes(gate["id"], "reviewer", "second")
+    for _ in range(2):
+        revised = ailu.resume_catalog_graph(graph, paused["state"], **options)
+        assert revised["status"] == "suspended"
+        assert revised["state"]["channels"]["receipt"] == "second"
+    [next_gate] = engine.get_pending()
+    assert next_gate["supersedes_approval_id"] == gate["id"]
+    assert next_gate["change_round"] == 1
+
+
 def test_a_governed_gate_is_filed_and_the_resume_waits_for_its_approval():
     engine = ailu.InMemoryApprovalEngine()
     send, calls = _recording_send()
@@ -1098,7 +1119,7 @@ def test_a_rejected_tool_refuses_the_resume():
 
 
 def test_a_tool_sent_back_for_changes_resumes_with_the_comment_and_runs_nothing():
-    # ADR 0061: the resume must carry the reviewer's comment; nothing runs on it.
+    # ADR 0062: the resume must carry the reviewer's comment; nothing runs on it.
     _force_mock_env()
     engine = ailu.InMemoryApprovalEngine()
     refunds = []

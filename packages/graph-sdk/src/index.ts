@@ -426,12 +426,14 @@ export {
   verifyChain,
   ApprovalSelfApprovalError,
   ApprovalAlreadyResolvedError,
+  ApprovalInvalidChangeRequestError,
   ApprovalNotFoundError
 } from "@ailu-ai/approval-engine";
 export type {
   ApprovalEngine,
   ApprovalId,
   ApprovalRequest,
+  ApprovalStatus,
   RequestApprovalParams,
   AttestationRecord,
   AttestorOptions

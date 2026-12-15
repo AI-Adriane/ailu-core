@@ -7,6 +7,9 @@ export type RequestApprovalParams = {
   runId: RunId;
   nodeId: NodeId;
   requestedBy: string;
+  producer?: NodeId;
+  supersedesApprovalId?: ApprovalId;
+  changeRound?: number;
   subject: ArtifactRef | { description: string };
   /**
    * Tenant the approval belongs to (ADR 0036 #4). Optional + back-compat: the engine itself is
@@ -22,11 +25,10 @@ export interface ApprovalEngine {
   approve(id: ApprovalId, resolvedBy: string): Promise<ApprovalRequest>;
   reject(id: ApprovalId, resolvedBy: string, reason: string): Promise<ApprovalRequest>;
   /**
-   * ADR 0061 — send the request back to its agent with `comment`: resolved as
+   * ADR 0062 — return the proposal to its producer or agent, resolved as
    * `changes_requested`, by another principal than the requester, with a non-blank comment.
-   * Optional: an engine without it simply offers no change requests.
    */
-  requestChanges?(id: ApprovalId, resolvedBy: string, comment: string): Promise<ApprovalRequest>;
+  requestChanges(id: ApprovalId, resolvedBy: string, comment: string): Promise<ApprovalRequest>;
   getPending(runId?: RunId): Promise<ApprovalRequest[]>;
   getById(id: ApprovalId): Promise<ApprovalRequest | undefined>;
 }

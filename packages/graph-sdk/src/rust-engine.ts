@@ -254,6 +254,9 @@ export const engineCatalogSpec = (input: CatalogSpecInput): CatalogSpecOutcome =
 
 /** A request a governed catalog run files with its approval engine (ADR 0045 D3.1). */
 export type ApprovalToFile = {
+  producer?: string;
+  changeRound?: number;
+  supersedesApprovalId?: string;
   runId: string;
   nodeId: string;
   requestedBy: string;
@@ -562,7 +565,7 @@ export type ApprovedToolWire = {
 };
 
 /**
- * A gated tool a reviewer sent back to its agent with a comment (ADR 0061), with the same
+ * A gated tool a reviewer sent back to its agent with a comment (ADR 0062), with the same
  * provenance as a grant. On resume the engine validates it (a resolver who is not the requester,
  * a comment of 1 to 2 000 characters, not granted in the same resume) and the agent's next gated
  * call of that tool gets the comment back, once, instead of a new gate.
@@ -604,8 +607,9 @@ type EngineSpecWire = {
    */
   replayJournal?: string;
   approvedTools?: ApprovedToolWire[];
-  /** ADR 0061 — tools sent back for changes, on the resume path only. */
+  /** ADR 0062 — tools sent back for changes, on the resume path only. */
   changeRequests?: ChangeRequestWire[];
+  approvalRecords?: Record<string, unknown>;
   agents: Record<string, AgentSpecWire>;
   /**
    * Per-node native component configuration, keyed by node id. The Phase C carrier:
@@ -1105,7 +1109,9 @@ export class RustGraphRunner<TState extends ChannelValues> {
       ...this.baseSpec(),
       ...this.checkpointSpec,
       state,
-      approvedTools, changeRequests
+      approvedTools,
+      changeRequests,
+      ...(persistence === undefined ? { approvalRecords } : {})
     };
     if (persistence !== undefined)
       return this.invokeProtected("resume", spec, persistence, approvalRecords);

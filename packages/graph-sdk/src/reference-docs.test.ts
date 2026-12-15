@@ -101,6 +101,7 @@ const RUN_EVENT_FIELDS: {
   node_failed: { nodeId: true, error: true, attempt: true, category: true },
   node_error_routed: { nodeId: true, toNodeId: true, errorEdgeId: true, error: true, category: true },
   run_suspended: { nodeId: true, reason: true },
+  approval_changes_requested: { nodeId: true, approvalId: true, producer: true, changeRound: true },
   run_resumed: { nodeId: true },
   run_completed: { finalState: true },
   run_failed: { error: true },

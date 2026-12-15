@@ -333,6 +333,7 @@ mod tests {
                 id: NodeId::from("assistant"),
                 node_type: NodeType::Agent,
                 label: "assistant".to_owned(),
+                producer: None,
                 subgraph_id: None,
                 input_mapping: None,
                 output_mapping: None,
@@ -471,7 +472,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1); // ran once approval was granted
     }
 
-    /// ADR 0061: a tool sent back for changes gives the agent the reviewer's comment as the
+    /// ADR 0062: a tool sent back for changes gives the agent the reviewer's comment as the
     /// observation of its next call of that tool, once; nothing runs, and the agent's new
     /// proposal opens a new gate.
     #[tokio::test]
@@ -606,6 +607,7 @@ mod tests {
                 id: NodeId::from("fanner"),
                 node_type: NodeType::Agent,
                 label: "fanner".to_owned(),
+                producer: None,
                 subgraph_id: None,
                 input_mapping: None,
                 output_mapping: None,
@@ -1284,6 +1286,7 @@ mod tests {
                 id: NodeId::from("assistant"),
                 node_type: NodeType::Agent,
                 label: "assistant".to_owned(),
+                producer: None,
                 subgraph_id: None,
                 input_mapping: None,
                 output_mapping: None,

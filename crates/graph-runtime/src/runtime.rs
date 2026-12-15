@@ -75,18 +75,28 @@ pub const AGENT_RESUME_KEY: &str = "__agentResume";
 /// Engine-owned channels no node handler receives (ADR 0045 rev. 1 N3; ADR 0053 K6): they can be
 /// large and personal (a finished item's whole result, an agent's transcript), and an agent's seed
 /// serializes the state it is given.
-const HIDDEN_FROM_HANDLERS: &[&str] = &[MAP_RESULTS_KEY, AGENT_RESUME_KEY];
+const HIDDEN_FROM_HANDLERS: &[&str] = &[MAP_RESULTS_KEY, AGENT_RESUME_KEY, GATE_REVISION];
 
 /// Channel holding the human-granted tool approvals an agent node checks before running a
 /// gated tool (re-exported by `ailu-agents-core`). Written only through the control plane's
 /// validated approve/resume path or [`GraphRuntime::update_state`].
 pub const APPROVED_TOOLS_CHANNEL: &str = "__approvedTools";
 
-/// Gated tools a reviewer sent back to the agent with a comment (ADR 0061): a JSON array of
+/// Gated tools a reviewer sent back to the agent with a comment (ADR 0062): a JSON array of
 /// `{ "name", "comment" }`. Written only by the resume entry, after the bridge validated each one
 /// against the approval store; the agent's next gated call of that tool gets the comment back as
 /// an observation, once, instead of a new gate.
 pub const CHANGE_REQUESTS_CHANNEL: &str = "__changeRequests";
+
+pub const GATE_REVISION: &str = "__gateRevision";
+const HUMAN_FEEDBACK: &str = "humanFeedback";
+
+/// A decision validated against the suspended gate by the catalog bridge.
+pub struct GateRevision {
+    pub approval_id: String,
+    pub change_round: u8,
+    pub comment: String,
+}
 
 /// Request IDs written by a governed host after filing the current suspension.
 pub const APPROVAL_IDS_CHANNEL: &str = "__approvalIds";
@@ -100,6 +110,8 @@ pub const APPROVAL_IDS_CHANNEL: &str = "__approvalIds";
 const ENGINE_OWNED_CHANNELS: &[&str] = &[
     APPROVED_TOOLS_CHANNEL,
     CHANGE_REQUESTS_CHANNEL,
+    HUMAN_FEEDBACK,
+    GATE_REVISION,
     APPROVAL_IDS_CHANNEL,
     SUSPEND_META_KEY,
     SIGNALS_KEY,
@@ -267,6 +279,8 @@ pub enum RuntimeError {
     NodeNotFound(String),
     #[error("no node handler registered for '{0}'")]
     NoHandler(String),
+    #[error("invalid change request for gate {0}")]
+    InvalidRevision(String),
     #[error("no checkpoint found for run '{0}'")]
     NoCheckpoint(String),
     #[error("checkpoint '{0}' not found for run '{1}'")]
@@ -970,7 +984,18 @@ impl GraphRuntime {
     /// Resume a previously suspended run from its latest checkpoint.
     pub async fn resume(&self, run_id: &RunId) -> Result<GraphState, RuntimeError> {
         self.check_transition_root(run_id)?;
-        self.resume_with_ctx(run_id, self.top_ctx()).await
+        self.resume_with_ctx(run_id, self.top_ctx(), None).await
+    }
+
+    /// Re-enter the declared producer under the same checkpoint and event boundary as resume.
+    pub async fn resume_for_changes(
+        &self,
+        run_id: &RunId,
+        revision: GateRevision,
+    ) -> Result<GraphState, RuntimeError> {
+        self.check_transition_root(run_id)?;
+        self.resume_with_ctx(run_id, self.top_ctx(), Some(revision))
+            .await
     }
 
     /// Resume a run against a specific graph context. The public [`Self::resume`]
@@ -981,6 +1006,7 @@ impl GraphRuntime {
         &self,
         run_id: &RunId,
         ctx: GraphCtx<'_>,
+        revision: Option<GateRevision>,
     ) -> Result<GraphState, RuntimeError> {
         let checkpoint = self
             .checkpointer
@@ -1004,7 +1030,43 @@ impl GraphRuntime {
         // The suspension is being resolved — drop its metadata before continuing.
         clear_suspend_meta(&mut state.channels);
 
-        let next = if advance {
+        let next = if let Some(revision) = revision {
+            let gate = &state.current_node_id;
+            let producer = ctx
+                .graph
+                .revision_producer(gate)
+                .cloned()
+                .filter(|_| {
+                    is_gate
+                        && advance
+                        && revision.change_round < 3
+                        && !revision.comment.trim().is_empty()
+                        && revision.comment.chars().count() <= 500
+                        && state.channels.get(APPROVAL_IDS_CHANNEL)
+                            == Some(&serde_json::json!([revision.approval_id]))
+                })
+                .ok_or_else(|| RuntimeError::InvalidRevision(gate.0.clone()))?;
+            state
+                .channels
+                .insert(HUMAN_FEEDBACK.into(), Value::String(revision.comment));
+            state.channels.insert(GATE_REVISION.into(), serde_json::json!({
+                "nodeId":gate,"supersedesApprovalId":revision.approval_id,"changeRound":revision.change_round+1
+            }));
+            state.channels.remove(APPROVAL_IDS_CHANNEL);
+            state.version += 1;
+            self.emit(RunEvent::ApprovalChangesRequested {
+                run_id: state.run_id.clone(),
+                node_id: gate.clone(),
+                producer: producer.clone(),
+                approval_id: revision.approval_id,
+                change_round: revision.change_round,
+                timestamp: self.now_string(),
+            });
+            Some(producer)
+        } else if advance {
+            if is_gate {
+                state.channels.remove(GATE_REVISION);
+            }
             match self.next_node(&state.current_node_id.clone(), &state, ctx.graph) {
                 Ok(next) => next,
                 Err(error) => return self.fail_run(state, error).await,
@@ -1412,7 +1474,15 @@ impl GraphRuntime {
         }
 
         let mut channels = state.channels.clone();
-        self.apply_update(&mut channels, output.update.clone(), ctx.graph);
+        if channels
+            .remove(HUMAN_FEEDBACK)
+            .is_some_and(|v| v.is_string())
+        {
+            // A revision replaces the previous proposal even on append/merge channels.
+            channels.extend(output.update.clone());
+        } else {
+            self.apply_update(&mut channels, output.update.clone(), ctx.graph);
+        }
 
         self.emit(RunEvent::NodeCompleted {
             run_id: state.run_id.clone(),
@@ -1629,7 +1699,7 @@ impl GraphRuntime {
         // The recursive child run is boxed to break the async-recursion cycle
         // (execute_node → execute_subgraph → start/resume → run_loop → execute_node).
         let child_state = if resume_child {
-            Box::pin(self.resume_with_ctx(&child_run_id, child_ctx)).await?
+            Box::pin(self.resume_with_ctx(&child_run_id, child_ctx, None)).await?
         } else {
             Box::pin(self.start_with_ctx(child_run_id.clone(), child_initial, child_ctx)).await?
         };
@@ -1833,7 +1903,9 @@ impl GraphRuntime {
                     self.restore_child(&state, child_run_id, child_ctx.graph);
                 child_budgets.run(pending_index, async move {
                     let result = match already_checkpointed {
-                        Ok(true) => Box::pin(self.resume_with_ctx(child_run_id, child_ctx)).await,
+                        Ok(true) => {
+                            Box::pin(self.resume_with_ctx(child_run_id, child_ctx, None)).await
+                        }
                         Ok(false) => {
                             Box::pin(self.start_with_ctx(
                                 child_run_id.clone(),
@@ -2371,6 +2443,7 @@ mod tests {
             id: NodeId::from(id),
             node_type,
             label: id.to_owned(),
+            producer: None,
             subgraph_id: None,
             input_mapping: None,
             output_mapping: None,

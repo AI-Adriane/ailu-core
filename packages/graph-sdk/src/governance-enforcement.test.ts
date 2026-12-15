@@ -198,7 +198,7 @@ rustOnly("@ailu-ai/graph-sdk governance — a governed resume needs the engine's
     ]);
   });
 
-  it("resumes a run whose tool was sent back for changes, with the comment, and runs nothing (ADR 0061)", async () => {
+  it("resumes a run whose tool was sent back for changes, with the comment, and runs nothing (ADR 0062)", async () => {
     const engine = new InMemoryApprovalEngine();
     const { state, request } = await suspendedForRefund(engine, "run_gov_changes");
     await engine.requestChanges(request.id, "alice", "Refund 40, not 400.");
@@ -226,7 +226,7 @@ rustOnly("@ailu-ai/graph-sdk governance — a governed resume needs the engine's
     }
   });
 
-  it("refuses a resume that drops or alters the reviewer's change request (ADR 0061)", async () => {
+  it("refuses a resume that drops or alters the reviewer's change request (ADR 0062)", async () => {
     const engine = new InMemoryApprovalEngine();
     const { state, request } = await suspendedForRefund(engine, "run_gov_changes_dropped");
     await engine.requestChanges(request.id, "alice", "Refund 40, not 400.");

@@ -269,7 +269,7 @@ pub struct ApprovedTool {
     pub key: Option<String>,
 }
 
-/// One gated tool a human sent back to its agent with a comment (ADR 0061). Nothing ran; on
+/// One gated tool a human sent back to its agent with a comment (ADR 0062). Nothing ran; on
 /// resume the bridge writes `{ name, comment }` into the `__changeRequests` channel and the
 /// agent's next gated call of that tool gets the comment back as an observation instead of a
 /// new gate, once. The same provenance rule as a grant: a non-blank resolver who is not the
@@ -337,10 +337,12 @@ pub struct EngineSpec {
     /// ordinary resume past a non-approval gate) deserializing to an empty list.
     #[serde(default)]
     pub approved_tools: Vec<ApprovedTool>,
-    /// Gated tools a human sent back for changes (ADR 0061), validated like grants and written
+    /// Gated tools a human sent back for changes (ADR 0062), validated like grants and written
     /// into `__changeRequests` on resume. Empty for every other run.
     #[serde(default)]
     pub change_requests: Vec<ChangeRequest>,
+    #[serde(default)]
+    pub approval_records: Option<serde_json::Map<String, Value>>,
     /// Per-node agent configuration, keyed by node id.
     #[serde(default)]
     pub agents: BTreeMap<String, AgentSpec>,

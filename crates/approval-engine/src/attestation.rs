@@ -36,7 +36,7 @@ pub struct AttestationView {
     /// when the grant is the call (it then equals `call_key`), else the tool's name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant: Option<String>,
-    /// ADR 0061 — for a `changes_requested` decision, the sha256 of the reviewer's comment. The
+    /// ADR 0062 — for a `changes_requested` decision, the sha256 of the reviewer's comment. The
     /// comment itself is never signed: a chain cannot be erased, a comment may have to be.
     /// Omitted for every other status, so their records hash and verify as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -351,6 +351,9 @@ mod tests {
             resolved_at: Some("1000".to_owned()),
             rejection_reason: None,
             change_request: None,
+            producer: None,
+            supersedes_approval_id: None,
+            change_round: 0,
             created_at: "900".to_owned(),
         }
     }

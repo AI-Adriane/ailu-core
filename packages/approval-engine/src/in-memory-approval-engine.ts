@@ -9,7 +9,7 @@ import {
   ApprovalSelfApprovalError
 } from "./errors.js";
 
-/** The longest comment a change request may carry (ADR 0061); the resume enforces it too. */
+/** The longest comment a change request may carry (ADR 0062); the resume enforces it too. */
 export const MAX_CHANGE_REQUEST_CHARS = 2000;
 
 const createApprovalId = (): ApprovalId =>
@@ -19,8 +19,17 @@ export class InMemoryApprovalEngine implements ApprovalEngine {
   private readonly approvals = new Map<ApprovalId, ApprovalRequest>();
 
   public async request(params: RequestApprovalParams): Promise<ApprovalRequest> {
+    const id =
+      params.supersedesApprovalId === undefined
+        ? createApprovalId()
+        : (`${params.supersedesApprovalId}:revision` as ApprovalId);
+    const existing = this.approvals.get(id);
+    if (existing) return existing;
     const approval: ApprovalRequest = {
-      id: createApprovalId(),
+      id,
+      changeRound: params.changeRound ?? 0,
+      supersedesApprovalId: params.supersedesApprovalId,
+      producer: params.producer,
       runId: params.runId,
       nodeId: params.nodeId,
       requestedBy: params.requestedBy,
@@ -50,7 +59,11 @@ export class InMemoryApprovalEngine implements ApprovalEngine {
     return resolved;
   }
 
-  public async reject(id: ApprovalId, resolvedBy: string, reason: string): Promise<ApprovalRequest> {
+  public async reject(
+    id: ApprovalId,
+    resolvedBy: string,
+    reason: string
+  ): Promise<ApprovalRequest> {
     const approval = this.getOrThrow(id);
     this.ensureCanResolve(approval, resolvedBy);
 
@@ -72,11 +85,17 @@ export class InMemoryApprovalEngine implements ApprovalEngine {
     comment: string
   ): Promise<ApprovalRequest> {
     const approval = this.getOrThrow(id);
-    const length = [...comment.trim()].length;
-    if (length === 0 || length > MAX_CHANGE_REQUEST_CHARS) {
+    this.ensureCanResolve(approval, resolvedBy);
+    const gate =
+      "description" in approval.subject && approval.subject.description.startsWith("gate:");
+    if (
+      !resolvedBy.trim() ||
+      !comment.trim() ||
+      [...comment].length > (gate ? 500 : MAX_CHANGE_REQUEST_CHARS) ||
+      (gate && (!approval.producer || approval.changeRound >= 3))
+    ) {
       throw new ApprovalInvalidChangeRequestError(id);
     }
-    this.ensureCanResolve(approval, resolvedBy);
 
     const resolved: ApprovalRequest = {
       ...approval,
@@ -92,7 +111,9 @@ export class InMemoryApprovalEngine implements ApprovalEngine {
   }
 
   public async getPending(runId?: RunId): Promise<ApprovalRequest[]> {
-    const pending = [...this.approvals.values()].filter((approval) => approval.status === "pending");
+    const pending = [...this.approvals.values()].filter(
+      (approval) => approval.status === "pending"
+    );
     if (runId === undefined) {
       return pending;
     }

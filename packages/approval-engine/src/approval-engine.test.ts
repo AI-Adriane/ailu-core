@@ -61,7 +61,7 @@ describe("InMemoryApprovalEngine", () => {
     expect(resolved.rejectionReason).toBe("Missing business context");
   });
 
-  it("requestChanges resolves the approval with the comment (ADR 0061)", async () => {
+  it("requestChanges resolves the approval with the comment (ADR 0062)", async () => {
     const engine = new InMemoryApprovalEngine();
     const approval = await engine.request({ runId, nodeId, requestedBy: "node:agent-review", subject });
 

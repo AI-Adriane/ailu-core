@@ -18,7 +18,7 @@ pub(crate) fn now_string() -> String {
         .to_string()
 }
 
-/// The longest comment a change request may carry (ADR 0061); the resume enforces it too.
+/// The longest comment a change request may carry (ADR 0062); the resume enforces it too.
 pub const MAX_CHANGE_REQUEST_CHARS: usize = 2_000;
 
 pub struct RequestApprovalParams {
@@ -26,6 +26,9 @@ pub struct RequestApprovalParams {
     pub node_id: NodeId,
     pub requested_by: String,
     pub subject: Value,
+    pub producer: Option<NodeId>,
+    pub supersedes_approval_id: Option<ApprovalId>,
+    pub change_round: u8,
 }
 
 pub trait ApprovalEngine {
@@ -38,7 +41,7 @@ pub trait ApprovalEngine {
         resolved_by: &str,
         reason: &str,
     ) -> Result<ApprovalRequest, ApprovalError>;
-    /// Send the request back to its agent with `comment` (ADR 0061): resolved as
+    /// Send the request back to its agent with `comment` (ADR 0062): resolved as
     /// `changes_requested`, by another principal than the requester, with a non-blank comment.
     fn request_changes(
         &self,
@@ -81,8 +84,18 @@ impl ApprovalEngine for InMemoryApprovalEngine {
     fn request(&self, params: RequestApprovalParams) -> ApprovalRequest {
         let n = self.seq.get();
         self.seq.set(n + 1);
+        let id = params.supersedes_approval_id.as_ref().map_or_else(
+            || ApprovalId(format!("approval-{n}")),
+            |previous| ApprovalId(format!("{}:revision", previous.0)),
+        );
+        if let Some(existing) = self.get_by_id(&id) {
+            return existing;
+        }
         let request = ApprovalRequest {
-            id: ApprovalId(format!("approval-{n}")),
+            id,
+            producer: params.producer,
+            supersedes_approval_id: params.supersedes_approval_id,
+            change_round: params.change_round,
             run_id: params.run_id,
             node_id: params.node_id,
             requested_by: params.requested_by,
@@ -156,11 +169,20 @@ impl ApprovalEngine for InMemoryApprovalEngine {
             .get(id.0.as_str())
             .ok_or_else(|| ApprovalError::NotFound(id.0.clone()))?
             .clone();
-        let length = comment.trim().chars().count();
-        if length == 0 || length > MAX_CHANGE_REQUEST_CHARS {
+        Self::ensure_can_resolve(&request, resolved_by)?;
+        let gate = request.subject["description"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("gate:"));
+        if resolved_by.trim().is_empty()
+            || comment.trim().is_empty()
+            || comment.chars().count() > MAX_CHANGE_REQUEST_CHARS
+            || (gate
+                && (request.producer.is_none()
+                    || request.change_round >= 3
+                    || comment.chars().count() > 500))
+        {
             return Err(ApprovalError::InvalidChangeRequest(id.0.clone()));
         }
-        Self::ensure_can_resolve(&request, resolved_by)?;
         let resolved = ApprovalRequest {
             status: ApprovalStatus::ChangesRequested,
             resolved_by: Some(resolved_by.to_owned()),
@@ -201,7 +223,24 @@ mod tests {
             node_id: NodeId::from("assistant"),
             requested_by: "assistant".to_owned(),
             subject: json!({ "description": "tool:refund" }),
+            producer: None,
+            supersedes_approval_id: None,
+            change_round: 0,
         }
+    }
+
+    #[test]
+    fn a_gate_without_a_producer_stays_pending() {
+        let engine = InMemoryApprovalEngine::new();
+        let gate = engine.request(RequestApprovalParams {
+            subject: json!({"description": "gate:assistant"}),
+            ..params()
+        });
+        assert!(matches!(
+            engine.request_changes(&gate.id, "reviewer", "revise"),
+            Err(ApprovalError::InvalidChangeRequest(_))
+        ));
+        assert_eq!(engine.get_pending(None), vec![gate]);
     }
 
     #[test]

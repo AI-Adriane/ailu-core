@@ -49,6 +49,15 @@ export type RunEvent =
       reason: string;
       timestamp: string;
     }
+  | {
+      type: "approval_changes_requested";
+      runId: RunId;
+      nodeId: NodeId;
+      approvalId: string;
+      producer: NodeId;
+      changeRound: number;
+      timestamp: string;
+    }
   | { type: "run_resumed"; runId: RunId; nodeId: NodeId; timestamp: string }
   | {
       type: "run_completed";

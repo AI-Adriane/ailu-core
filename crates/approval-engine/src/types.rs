@@ -14,7 +14,7 @@ pub enum ApprovalStatus {
     Pending,
     Approved,
     Rejected,
-    /// The reviewer sent the action back to the agent with a comment (ADR 0061): the request is
+    /// The reviewer sent the action back to the agent with a comment (ADR 0062): the request is
     /// resolved, nothing ran, and the agent may propose again.
     #[serde(rename = "changes_requested")]
     ChangesRequested,
@@ -31,6 +31,12 @@ pub struct ApprovalRequest {
     pub requested_by: String,
     pub subject: Value,
     pub status: ApprovalStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub producer: Option<NodeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes_approval_id: Option<ApprovalId>,
+    #[serde(default)]
+    pub change_round: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

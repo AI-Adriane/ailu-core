@@ -36,7 +36,7 @@ export type AttestationView = {
    */
   grant?: string;
   /**
-   * ADR 0061 — for a `changes_requested` decision, the sha256 (hex) of the reviewer's comment.
+   * ADR 0062 — for a `changes_requested` decision, the sha256 (hex) of the reviewer's comment.
    * The comment itself is never signed: a chain cannot be erased, a comment may have to be.
    * Absent for every other status, so their records hash and verify as before.
    */
