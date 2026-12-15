@@ -31,6 +31,11 @@ describe("governed revisions", () => {
   it("checkpoints feedback before replacing the draft and files one successor across retries", async () => {
     const approvalEngine = new InMemoryApprovalEngine();
     const events: RunEvent[] = [];
+    // N-API may deliver the final callback after the resume promise settles (ADR 0059).
+    let suspended!: () => void;
+    const delivered = new Promise<void>((resolve) => {
+      suspended = resolve;
+    });
     const snapshots: Checkpoint[] = [];
     let sends = 0;
     const comment = "Shorten the proposal";
@@ -74,6 +79,7 @@ describe("governed revisions", () => {
       },
       onEvent: (e) => {
         events.push(e);
+        if (e.type === "run_suspended") suspended();
       }
     });
     expect(seen).toEqual([undefined, comment]);
@@ -81,6 +87,7 @@ describe("governed revisions", () => {
     expect(second.state.channels.draft).toEqual(["new"]);
     expect(second.state.channels.humanFeedback).toBeUndefined();
     expect(second.status).toBe("suspended");
+    await delivered;
     expect(events.map((e) => e.type)).toEqual([
       "approval_changes_requested",
       "run_resumed",
