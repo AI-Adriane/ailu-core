@@ -32,6 +32,10 @@ All notable changes to the Ailu engine are documented here. The project follows
   TypeScript. An absent or null initial round means zero. A revision must identify its parent
   and round. Consumers with exhaustive matches should handle the `changes_requested` status
   and the `approval_changes_requested` event.
+- Python adapters from 2.11 must accept three new optional keyword arguments in
+  `ApprovalEngine.request` (or use `**kwargs`) to match the protocol. The bridge passes
+  `producer` only when the gate declares it and adds `supersedes_approval_id` and `change_round`
+  on revisions. Graphs without `producer` run as before.
 
 ### Rust source compatibility
 
