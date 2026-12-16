@@ -1,11 +1,98 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   createEmbeddings,
   EmbeddingsResponseError,
+  EmbeddingsTransportError,
   MissingEmbeddingsKeyError,
   type EmbeddingsRequestBody
-} from "./embeddings.js";
+} from "./index.js";
+
+describe("createEmbeddings requests", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("aborts an in-flight fetch with the caller's reason and leaves the client reusable", async () => {
+    const controller = new AbortController();
+    const reason = new DOMException("Deadline reached", "TimeoutError");
+    const onAbort = vi.fn();
+    const request = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(Response.json({ data: [{ embedding: [2] }] }))
+      .mockImplementationOnce((_url, init) => {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            onAbort();
+            reject(new DOMException("Fetch aborted", "AbortError"));
+          });
+        });
+      });
+    const client = createEmbeddings({ apiKey: "fixture-key" });
+
+    const first = client.embed(["first"], controller.signal);
+    expect(request.mock.calls[0]?.[1]?.signal).toBe(controller.signal);
+    controller.abort(reason);
+    await expect(first).rejects.toBe(reason);
+    expect(onAbort).toHaveBeenCalledOnce();
+
+    await expect(client.embed(["second"])).resolves.toEqual([[2]]);
+    expect(request.mock.calls[1]?.[1]?.signal).toBeUndefined();
+  });
+
+  it("never dispatches a request for an already aborted signal", async () => {
+    const request = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ data: [] }));
+    const signal = AbortSignal.abort();
+    const client = createEmbeddings({ apiKey: "fixture-key" });
+
+    await expect(client.embed(["first"], signal)).rejects.toBe(signal.reason);
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it("passes a separate signal to an injected transport only when supplied", async () => {
+    const transport = vi.fn(() => ({ data: [{ embedding: [1] }] }));
+    const signal = new AbortController().signal;
+    const client = createEmbeddings({ transport });
+    const body = { model: "mistral-embed", input: ["first"] };
+
+    await expect(client.embed(["first"], signal)).resolves.toEqual([[1]]);
+    expect(transport).toHaveBeenNthCalledWith(1, body, signal);
+    await expect(client.embed(["first"])).resolves.toEqual([[1]]);
+    expect(transport).toHaveBeenNthCalledWith(2, body);
+  });
+
+  it("refuses redirects and keeps fetch errors out of the transport error", async () => {
+    const request = vi
+      .spyOn(globalThis, "fetch")
+      .mockRejectedValue(new TypeError("redirect refused: Authorization: Bearer fixture-key"));
+    const client = createEmbeddings({ apiKey: "fixture-key" });
+
+    const result = client.embed(["fixture-input"]);
+    await expect(result).rejects.toBeInstanceOf(EmbeddingsTransportError);
+    expect(request.mock.calls[0]?.[1]?.redirect).toBe("error");
+    await expect(result).rejects.not.toThrow(/fixture-key|authorization|fixture-input/i);
+  });
+
+  it("reports the HTTP status without echoing credentials or request data", async () => {
+    const echoed = 'Authorization: Bearer fixture-key\n{"input":["fixture-input"]}';
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(echoed, { status: 401 }));
+    const client = createEmbeddings({ apiKey: "fixture-key" });
+
+    const result = client.embed(["fixture-input"]);
+    await expect(result).rejects.toBeInstanceOf(EmbeddingsResponseError);
+    await expect(result).rejects.toThrow(/401/);
+    await expect(result).rejects.not.toThrow(/fixture-key|authorization|fixture-input/i);
+  });
+
+  it("keeps malformed JSON out of the response error", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("fixture-key"));
+    const client = createEmbeddings({ apiKey: "fixture-key" });
+
+    const result = client.embed(["fixture-input"]);
+    await expect(result).rejects.toBeInstanceOf(EmbeddingsResponseError);
+    await expect(result).rejects.not.toThrow(/fixture-key/);
+  });
+});
 
 describe("@ailu-ai/graph-sdk — createEmbeddings (injected transport, offline)", () => {
   it("returns the parsed vectors from an injected transport, preserving order", async () => {

@@ -3,6 +3,17 @@
 All notable changes to the Ailu engine are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Added
+
+- The TypeScript client returned by `createEmbeddings()` accepts an optional `AbortSignal` in
+  `embed(texts, signal?)`. Aborting it cancels that request and rejects the promise with
+  `signal.reason`. The default transport refuses redirects with `EmbeddingsTransportError`
+  and limits HTTP error details to the status code.
+  Python's synchronous `Embeddings.embed(texts)` uses the Rust transport, which has no parameter
+  for cancelling an individual request.
+
 ## 2.13.0 — 2026-12-17
 
 ### Changed
