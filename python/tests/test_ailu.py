@@ -72,6 +72,28 @@ def test_validate_graph_valid_returns_empty():
     assert errors == [], errors
 
 
+def test_validate_graph_rejects_a_missing_revision_producer():
+    graph = _graph(
+        [("draft", "action"), ("review", "human-gate")],
+        [{"from": "draft", "to": "review", "type": "default"}],
+        "draft",
+    )
+    graph["nodes"][1]["producer"] = "missing"
+    errors = ailu.validate_graph(graph)
+    assert [error["code"] for error in errors] == ["INVALID_REVISION_PRODUCER"], errors
+
+
+def test_validate_graph_rejects_duplicate_node_ids():
+    graph = _graph([("a", "action"), ("a", "agent")], [], "a")
+    errors = ailu.validate_graph(graph)
+    assert [error["code"] for error in errors] == ["DUPLICATE_NODE_ID"], errors
+
+
+def test_validate_graph_rejects_a_missing_entry_node():
+    errors = ailu.validate_graph({**_VALID_GRAPH, "entryNodeId": "missing"})
+    assert [error["code"] for error in errors] == ["MISSING_ENTRY_NODE"], errors
+
+
 def test_validate_graph_dangling_edge_flags_invalid_edge_reference():
     errors = ailu.validate_graph(_DANGLING_EDGE_GRAPH)
     assert isinstance(errors, list)
