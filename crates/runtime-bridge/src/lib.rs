@@ -3162,18 +3162,20 @@ mod tests {
                     { "id": "review", "type": "human-gate", "label": "Review", "producer": "draft" }
                 ],
                 "edges": [{ "id": "e", "from": "draft", "to": "review", "type": "default" }] },
-            "agents": { "draft": { "provider": "mock", "toolNames": ["lookup"],
+            "agents": { "draft": { "provider": "mock", "visibleChannels": ["question"],
+                "toolNames": ["lookup"],
                 "approvalToolNames": ["lookup"], "suspendForApproval": true } },
             "state": { "runId": "r", "graphId": "g", "currentNodeId": "review",
-                "status": "suspended", "channels": { "__approvalIds": ["a"] },
+                "status": "suspended", "channels": { "__approvalIds": ["a"],
+                    "question": "Draft a quote", "internal": "hidden" },
                 "version": 1, "createdAt": "0", "updatedAt": "0" },
             "approvalRecords": { "a": { "runId": "r", "nodeId": "review", "producer": "draft",
                 "subject": { "description": "gate:review" }, "requestedBy": "review",
                 "resolvedBy": "reviewer", "status": "changes_requested", "changeRequest": comment } }
         }))
         .unwrap();
-        let runtime =
-            build_runtime(&spec, NodeHost::answering(Ok("{}")), &ReplayMode::Live).unwrap();
+        let mode = record_mode();
+        let runtime = build_runtime(&spec, NodeHost::answering(Ok("{}")), &mode).unwrap();
         let waiting = drive(&runtime, &spec, Entry::Resume).await.unwrap();
         assert_eq!(waiting.status, GraphStatus::Suspended);
         assert_eq!(waiting.current_node_id.as_str(), "draft");
@@ -3203,6 +3205,25 @@ mod tests {
         let events = serde_json::to_string(&runtime.events().events()).unwrap();
         assert!(!events.contains("humanFeedback"));
         assert!(!events.contains(comment));
+
+        // The producer sees the reviewer's comment on both sides of the tool approval.
+        let ReplayMode::Record { journal, .. } = mode else {
+            unreachable!()
+        };
+        let calls = journal.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        for call in calls.iter() {
+            let seed = &call.request.messages[0];
+            assert_eq!(seed.role, "user");
+            let (_, state) = seed.content.split_once("\nState: ").unwrap();
+            let state: Value = serde_json::from_str(state).unwrap();
+            assert!(
+                state["humanFeedback"] == comment,
+                "missing reviewer feedback"
+            );
+            assert_eq!(state["question"], "Draft a quote");
+            assert!(state.get("internal").is_none());
+        }
     }
 
     /// A gated agent suspends with a pending approval recorded in its output
