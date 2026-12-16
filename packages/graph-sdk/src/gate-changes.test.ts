@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 import { describe, expect, it } from "vitest";
 import {
   ApprovalChangesUnsupportedError,
@@ -7,6 +9,8 @@ import {
   runCatalogGraph,
   resumeCatalogGraph,
   type ApprovalEngine,
+  type ApprovalId,
+  type ApprovalRequest,
   type GraphDefinition,
   type HostNodeInput,
   type RunEvent,
@@ -29,6 +33,46 @@ const graph = {
     { id: "b", from: "review", to: "send", type: "default" }
   ]
 } as unknown as GraphDefinition;
+
+// Keep the in-memory engine's decisions and retry behavior, but expose a UUID per successor.
+const opaqueApprovalStore = (): ApprovalEngine => {
+  const store = new InMemoryApprovalEngine();
+  const publicIds = new Map<ApprovalId, ApprovalId>();
+  const storeIds = new Map<ApprovalId, ApprovalId>();
+  const expose = (request: ApprovalRequest) => ({
+    ...request,
+    id: publicIds.get(request.id)!,
+    supersedesApprovalId: request.supersedesApprovalId
+      ? publicIds.get(request.supersedesApprovalId)
+      : undefined
+  });
+  return {
+    async request(params) {
+      const request = await store.request({
+        ...params,
+        supersedesApprovalId: params.supersedesApprovalId
+          ? storeIds.get(params.supersedesApprovalId)
+          : undefined
+      });
+      if (!publicIds.has(request.id)) {
+        const id = params.supersedesApprovalId ? (String(randomUUID()) as ApprovalId) : request.id;
+        publicIds.set(request.id, id);
+        storeIds.set(id, request.id);
+      }
+      return expose(request);
+    },
+    async getById(id) {
+      const internal = storeIds.get(id);
+      const request = internal && (await store.getById(internal));
+      return request && expose(request);
+    },
+    getPending: async (runId) => (await store.getPending(runId)).map(expose),
+    approve: async (id, by) => expose(await store.approve(storeIds.get(id)!, by)),
+    reject: async (id, by, reason) => expose(await store.reject(storeIds.get(id)!, by, reason)),
+    requestChanges: async (id, by, comment) =>
+      expose(await store.requestChanges(storeIds.get(id)!, by, comment))
+  };
+};
 
 describe("governed revisions", () => {
   it("reports unsupported changes without resolving a 2.11 adapter's pending gate", async () => {
@@ -136,6 +180,29 @@ describe("governed revisions", () => {
     await approvalEngine.approve(pending[0]!.id, "reviewer");
     expect((await resumeCatalogGraph(graph, second.state, options)).status).toBe("completed");
     expect(sends).toBe(1);
+  });
+
+  it("reuses the store's opaque successor ID when retrying a revision", async () => {
+    const approvalEngine = opaqueApprovalStore();
+    const first = await runCatalogGraph(graph, { approvalEngine });
+    expect(first.status).toBe("suspended");
+    const [original] = await approvalEngine.getPending();
+    await requestChanges(approvalEngine, original!.id, "reviewer", "Shorten the proposal");
+
+    const revised = await resumeCatalogGraph(graph, first.state, { approvalEngine });
+    expect(revised.status).toBe("suspended");
+    const [successor] = await approvalEngine.getPending();
+    expect(successor).toMatchObject({ supersedesApprovalId: original!.id, changeRound: 1 });
+    expect(successor!.id).not.toContain(original!.id);
+    expect(revised.state.channels.__approvalIds).toEqual([successor!.id]);
+
+    const retry = await resumeCatalogGraph(graph, first.state, { approvalEngine });
+    expect(retry.status).toBe("suspended");
+    expect(retry.state.channels.__approvalIds).toEqual([successor!.id]);
+    expect(await approvalEngine.getPending()).toEqual([successor]);
+    await approvalEngine.approve(successor!.id, "reviewer");
+    const done = await resumeCatalogGraph(graph, retry.state, { approvalEngine });
+    expect(done.status).toBe("completed");
   });
 
   it("keeps a gate pending without an eligible producer", async () => {

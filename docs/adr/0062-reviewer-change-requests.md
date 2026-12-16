@@ -44,6 +44,11 @@ untrusted input. The producer consumes the feedback and replaces the values of a
 writes, including append and merge channels. Use dedicated channels for the proposal to avoid
 overwriting shared history. The earlier checkpoint still holds the original proposal.
 
+If an agent pauses for tool approval while revising a proposal, the suspended state returned
+to the host is a checkpoint that still contains `humanFeedback`. The host must not treat the
+comment as output. Lifecycle events, including `run_suspended`, omit it. When the producer
+completes, the runtime removes `humanFeedback` from the current state before the gate runs again.
+
 The gate suspends again with `run_suspended`. Its new request carries `supersedesApprovalId`
 and increments `changeRound`. At round three the reviewer can approve or reject. Successor IDs
 are opaque and must differ from the parent ID. Storage adapters must persist the parent and

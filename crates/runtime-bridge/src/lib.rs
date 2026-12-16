@@ -3151,6 +3151,60 @@ mod tests {
             .contains("not a finite number"));
     }
 
+    #[tokio::test]
+    async fn a_revising_agent_keeps_feedback_in_its_checkpoint_while_awaiting_tool_approval() {
+        let comment = "Check the subtotal";
+        let spec: EngineSpec = serde_json::from_value(json!({
+            "graph": { "id": "g", "version": "0.0.0", "name": "g", "entryNodeId": "draft",
+                "channels": { "agentResult": { "type": "json", "reducer": "replace" } },
+                "nodes": [
+                    { "id": "draft", "type": "agent", "label": "Draft" },
+                    { "id": "review", "type": "human-gate", "label": "Review", "producer": "draft" }
+                ],
+                "edges": [{ "id": "e", "from": "draft", "to": "review", "type": "default" }] },
+            "agents": { "draft": { "provider": "mock", "toolNames": ["lookup"],
+                "approvalToolNames": ["lookup"], "suspendForApproval": true } },
+            "state": { "runId": "r", "graphId": "g", "currentNodeId": "review",
+                "status": "suspended", "channels": { "__approvalIds": ["a"] },
+                "version": 1, "createdAt": "0", "updatedAt": "0" },
+            "approvalRecords": { "a": { "runId": "r", "nodeId": "review", "producer": "draft",
+                "subject": { "description": "gate:review" }, "requestedBy": "review",
+                "resolvedBy": "reviewer", "status": "changes_requested", "changeRequest": comment } }
+        }))
+        .unwrap();
+        let runtime =
+            build_runtime(&spec, NodeHost::answering(Ok("{}")), &ReplayMode::Live).unwrap();
+        let waiting = drive(&runtime, &spec, Entry::Resume).await.unwrap();
+        assert_eq!(waiting.status, GraphStatus::Suspended);
+        assert_eq!(waiting.current_node_id.as_str(), "draft");
+        assert_eq!(waiting.channels["humanFeedback"], comment);
+        let checkpoint = runtime.checkpointer().load(&waiting.run_id).unwrap();
+        assert_eq!(checkpoint.graph_state, waiting);
+        assert!(matches!(
+            runtime.events().events().as_slice(),
+            [
+                RunEvent::ApprovalChangesRequested { .. },
+                RunEvent::RunResumed { .. },
+                RunEvent::NodeStarted { .. },
+                RunEvent::RunSuspended { reason, .. }
+            ] if reason == ailu_agents_core::AGENT_APPROVAL_INTERRUPT
+        ));
+
+        runtime
+            .update_state(
+                &waiting.run_id,
+                [(APPROVED_TOOLS_CHANNEL.into(), json!(["lookup"]))].into(),
+            )
+            .unwrap();
+        let revised = runtime.resume(&waiting.run_id).await.unwrap();
+        assert_eq!(revised.status, GraphStatus::Suspended);
+        assert_eq!(revised.current_node_id.as_str(), "review");
+        assert!(!revised.channels.contains_key("humanFeedback"));
+        let events = serde_json::to_string(&runtime.events().events()).unwrap();
+        assert!(!events.contains("humanFeedback"));
+        assert!(!events.contains(comment));
+    }
+
     /// A gated agent suspends with a pending approval recorded in its output
     /// channel — exactly the shape `collect_pending_approvals` reads.
     #[tokio::test]
