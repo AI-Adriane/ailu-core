@@ -3162,7 +3162,6 @@ mod tests {
                 unreachable!()
             };
             let calls = journal.lock().unwrap().clone();
-            assert!(!calls.is_empty(), "expected an agent call on this resume");
             (runtime, state, calls)
         }
 
@@ -3210,6 +3209,7 @@ mod tests {
         };
 
         let (runtime, waiting, before_approval) = resume(&spec).await;
+        assert_eq!(before_approval.len(), 1);
         assert_eq!(waiting.status, GraphStatus::Suspended);
         assert_eq!(waiting.current_node_id.as_str(), "draft");
         assert_eq!(waiting.channels["humanFeedback"], comment);
@@ -3232,6 +3232,8 @@ mod tests {
         spec["approvedTools"] =
             json!([{ "name": "lookup", "requestedBy": "draft", "resolvedBy": "reviewer" }]);
         let (runtime, revised, after_approval) = resume(&spec).await;
+        // The fresh mock requests lookup again, then returns the revised draft.
+        assert_eq!(after_approval.len(), 2);
         assert_eq!(revised.status, GraphStatus::Suspended);
         assert_eq!(revised.current_node_id.as_str(), "review");
         assert!(!revised.channels.contains_key("humanFeedback"));
@@ -3241,6 +3243,9 @@ mod tests {
             .channels
             .contains_key("humanFeedback"));
         assert_eq!(checkpoint.graph_state, revised);
+        assert!(!serde_json::to_string(&checkpoint)
+            .unwrap()
+            .contains(comment));
         let resumed_events = runtime.events().events();
         assert!(matches!(
             resumed_events.as_slice(),
@@ -3276,6 +3281,7 @@ mod tests {
         approve(&mut spec, revised);
         spec["approvedTools"] = json!([]);
         let (runtime, done, downstream) = resume(&spec).await;
+        assert_eq!(downstream.len(), 1);
         assert_eq!(done.status, GraphStatus::Completed);
         assert_eq!(done.current_node_id.as_str(), "send");
         assert!(!done.channels.contains_key("humanFeedback"));
@@ -3285,7 +3291,20 @@ mod tests {
             .graph_state
             .channels
             .contains_key("humanFeedback"));
-        let events = serde_json::to_string(&runtime.events().events()).unwrap();
+        assert!(!serde_json::to_string(&checkpoint)
+            .unwrap()
+            .contains(comment));
+        let events = runtime.events().events();
+        assert!(matches!(
+            events.as_slice(),
+            [
+                RunEvent::RunResumed { node_id: resumed, .. },
+                RunEvent::NodeStarted { node_id: started, .. },
+                RunEvent::NodeCompleted { node_id: completed, .. },
+                RunEvent::RunCompleted { .. }
+            ] if resumed.as_str() == "send" && started == resumed && completed == resumed
+        ));
+        let events = serde_json::to_string(&events).unwrap();
         assert!(!events.contains("humanFeedback"));
         assert!(!events.contains(comment));
         for call in downstream {
