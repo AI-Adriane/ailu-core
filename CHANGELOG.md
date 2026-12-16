@@ -9,10 +9,16 @@ All notable changes to the Ailu engine are documented here. The project follows
 
 - The TypeScript client returned by `createEmbeddings()` accepts an optional `AbortSignal` in
   `embed(texts, signal?)`. Aborting it cancels that request and rejects the promise with
-  `signal.reason`. The default transport refuses redirects with `EmbeddingsTransportError`
-  and limits HTTP error details to the status code.
-  Python's synchronous `Embeddings.embed(texts)` uses the Rust transport, which has no parameter
-  for cancelling an individual request.
+  `signal.reason`. Python's synchronous `Embeddings.embed(texts)` uses the Rust transport,
+  which has no parameter for cancelling an individual request.
+
+### Changed
+
+- The default TypeScript embeddings transport now refuses redirects. If `baseUrl` redirects,
+  even from HTTP to HTTPS, `embed()` rejects with `EmbeddingsTransportError`. Set `baseUrl`
+  to the final URL.
+- For HTTP errors, `EmbeddingsResponseError` now reports only the status code. The response
+  body could contain credentials or input text.
 
 ## 2.13.0 — 2026-12-17
 

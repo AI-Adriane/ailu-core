@@ -95,7 +95,7 @@ export class MissingEmbeddingsKeyError extends Error {
 /** Raised when fetch fails before receiving a response, including a refused redirect. */
 export class EmbeddingsTransportError extends Error {
   public constructor() {
-    super("createEmbeddings: request failed. The endpoint must accept POST without redirects.");
+    super("createEmbeddings: request failed before a response (network error or refused redirect)");
     this.name = "EmbeddingsTransportError";
   }
 }

@@ -73,6 +73,18 @@ describe("createEmbeddings requests", () => {
     await expect(result).rejects.not.toThrow(/fixture-key|authorization|fixture-input/i);
   });
 
+  it("reports network failures without exposing the URL or original cause", async () => {
+    const baseUrl = "https://embeddings.invalid";
+    vi.spyOn(globalThis, "fetch").mockRejectedValue(new TypeError(`ENOTFOUND ${baseUrl}`));
+    const client = createEmbeddings({ apiKey: "fixture-key", baseUrl });
+
+    const result = client.embed(["fixture-input"]);
+    await expect(result).rejects.toBeInstanceOf(EmbeddingsTransportError);
+    await expect(result).rejects.toThrow(/network error or refused redirect/i);
+    await expect(result).rejects.not.toThrow(/ENOTFOUND|embeddings\.invalid|fixture-key/i);
+    await expect(result).rejects.not.toHaveProperty("cause");
+  });
+
   it("reports the HTTP status without echoing credentials or request data", async () => {
     const echoed = 'Authorization: Bearer fixture-key\n{"input":["fixture-input"]}';
     vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(echoed, { status: 401 }));
