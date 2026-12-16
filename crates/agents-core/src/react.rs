@@ -974,6 +974,47 @@ mod tests {
         }
     }
 
+    async fn visible_seed_state(visible: Vec<String>, feedback: Value) -> Value {
+        let gateway = Arc::new(CapturingGateway {
+            last: Mutex::new(None),
+        });
+        let agent = ReActAgent::new("draft", "", gateway.clone()).with_visible_channels(visible);
+        let channels = BTreeMap::from([
+            ("question".to_owned(), json!("Draft a quote")),
+            ("internal".to_owned(), json!("hidden")),
+            ("humanFeedback".to_owned(), feedback),
+        ]);
+        agent
+            .run(&Value::Null, &channels, &HashSet::new(), None)
+            .await
+            .unwrap();
+        let request = gateway.last.lock().unwrap().take().expect("a model call");
+        let (_, state) = request.messages[0].content.split_once("\nState: ").unwrap();
+        serde_json::from_str(state).unwrap()
+    }
+
+    #[tokio::test]
+    async fn empty_visible_channels_show_only_text_feedback() {
+        assert_eq!(visible_seed_state(vec![], json!(false)).await, json!({}));
+        assert_eq!(
+            visible_seed_state(vec![], json!("Shorten it")).await,
+            json!({ "humanFeedback": "Shorten it" })
+        );
+    }
+
+    #[tokio::test]
+    async fn visible_channels_hide_unlisted_channels_and_non_text_feedback() {
+        let visible = vec!["question".to_owned()];
+        assert_eq!(
+            visible_seed_state(visible.clone(), json!({ "comment": "Shorten it" })).await,
+            json!({ "question": "Draft a quote" })
+        );
+        assert_eq!(
+            visible_seed_state(visible, json!("Shorten it")).await,
+            json!({ "question": "Draft a quote", "humanFeedback": "Shorten it" })
+        );
+    }
+
     #[tokio::test]
     async fn input_blocks_channel_builds_a_multimodal_seed_and_excludes_the_channel() {
         let gateway = Arc::new(CapturingGateway {
