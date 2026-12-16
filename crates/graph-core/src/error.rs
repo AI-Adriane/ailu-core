@@ -14,6 +14,8 @@ pub enum ValidationErrorCode {
     InvalidConditionFormat,
     /// ADR 0076 — a node has more than one outgoing `"error"` edge (ambiguous routing).
     MultipleErrorEdges,
+    /// ADR 0062 — a human gate names a producer that cannot handle a revision.
+    InvalidRevisionProducer,
 }
 
 /// A single graph validation failure. `validate_graph` returns a list of these

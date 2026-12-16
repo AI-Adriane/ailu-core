@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { GRAPH_VALIDATION_ERROR_CODES } from "./errors.js";
 import { validateGraph } from "./validator.js";
-import type { GraphDefinition } from "./types.js";
+import type { EdgeId, GraphDefinition, NodeDefinition, NodeId } from "./types.js";
 
 const createValidGraph = (): GraphDefinition => ({
   id: "graph-1" as GraphDefinition["id"],
@@ -35,6 +35,86 @@ const createValidGraph = (): GraphDefinition => ({
 });
 
 describe("validateGraph", () => {
+  describe("human gate revision producer", () => {
+    const reviewGraph = () => {
+      const graph = createValidGraph();
+      const draft = graph.nodes[0]!;
+      const gate = graph.nodes[1]!;
+      gate.type = "human-gate";
+      gate.producer = draft.id;
+      const other: NodeDefinition = { id: "other" as NodeId, type: "action", label: "Other" };
+      graph.nodes.push(other);
+      return { graph, draft, gate, other, edge: graph.edges[0]! };
+    };
+
+    const expectInvalidProducer = (graph: GraphDefinition) => {
+      expect(validateGraph(graph)).toMatchObject([
+        { code: "INVALID_REVISION_PRODUCER", path: ["nodes", 1, "producer"] }
+      ]);
+    };
+
+    it("rejects a missing producer", () => {
+      const { graph, gate } = reviewGraph();
+      gate.producer = "missing" as NodeId;
+      expectInvalidProducer(graph);
+    });
+
+    it("rejects a tool as producer", () => {
+      const { graph, draft } = reviewGraph();
+      draft.type = "tool";
+      expectInvalidProducer(graph);
+    });
+
+    it("rejects a producer that fans out", () => {
+      const { graph, draft, gate, other } = reviewGraph();
+      draft.fanOut = { parallelTo: [other.id], joinAt: gate.id };
+      expectInvalidProducer(graph);
+    });
+
+    it("rejects a producer targeted by fan-out", () => {
+      const { graph, draft, gate, other } = reviewGraph();
+      other.fanOut = { parallelTo: [draft.id], joinAt: gate.id };
+      expectInvalidProducer(graph);
+    });
+
+    it("rejects a producer without an outgoing edge", () => {
+      const { graph } = reviewGraph();
+      graph.edges = [];
+      expectInvalidProducer(graph);
+    });
+
+    it("rejects an edge to a different node", () => {
+      const { graph, edge, other } = reviewGraph();
+      edge.to = other.id;
+      expectInvalidProducer(graph);
+    });
+
+    it("rejects a conditional edge to the gate", () => {
+      const { graph, edge } = reviewGraph();
+      edge.type = "conditional";
+      edge.condition = "ready";
+      expectInvalidProducer(graph);
+    });
+
+    it("rejects an additional outgoing edge even if it handles errors", () => {
+      const { graph, edge, other } = reviewGraph();
+      graph.edges.push({ ...edge, id: "on-error" as EdgeId, type: "error", to: other.id });
+      expectInvalidProducer(graph);
+    });
+
+    it.each(["action", "agent"] as const)("accepts an %s as producer", (type) => {
+      const { graph, draft } = reviewGraph();
+      draft.type = type;
+      expect(validateGraph(graph)).toEqual([]);
+    });
+
+    it("accepts a gate without a producer", () => {
+      const { graph, gate } = reviewGraph();
+      delete gate.producer;
+      expect(validateGraph(graph)).toEqual([]);
+    });
+  });
+
   it("returns no errors for a valid graph definition", () => {
     const graph = createValidGraph();
 

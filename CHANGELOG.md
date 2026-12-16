@@ -3,6 +3,15 @@
 All notable changes to the Ailu engine are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Changed
+
+- Graph validation now rejects graphs that 2.12.0 accepted when a human gate declares an
+  ineligible `producer` (`INVALID_REVISION_PRODUCER`). Choose an action or agent outside
+  fan-out whose only outgoing edge is a default edge to the gate, or omit `producer` if
+  reviewers only need to approve or reject. See [ADR 0062](docs/adr/0062-reviewer-change-requests.md).
+
 ## 2.12.0 — 2026-12-15
 
 ### Added
