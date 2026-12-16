@@ -5,6 +5,13 @@ All notable changes to the Ailu engine are documented here. The project follows
 
 ## Unreleased
 
+### Breaking
+
+- Rust graph validation now rejects cycles without `recursionLimit`, subgraph nodes without
+  `subgraphId`, `fanOut` references to missing nodes in `parallelTo` or `joinAt`, and empty or
+  whitespace-only conditions on any edge. Graphs that passed validation before may now fail.
+  Error messages have changed to match TypeScript, and one edge can produce multiple errors.
+
 ### Changed
 
 - Graph validation now rejects graphs that 2.12.0 accepted when a human gate declares an

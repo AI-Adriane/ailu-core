@@ -6,19 +6,78 @@ use std::collections::{HashMap, HashSet};
 use crate::error::{ValidationError, ValidationErrorCode};
 use crate::types::{EdgeType, GraphDefinition, NodeType};
 
+fn is_blank_condition(condition: &str) -> bool {
+    // JavaScript's String.trim includes the BOM and excludes NEXT LINE.
+    condition
+        .chars()
+        .all(|c| c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}'))
+}
+
+// Kahn's algorithm visits each node and edge at most once without using the call stack.
+fn has_cycle(def: &GraphDefinition, indices: &HashMap<&str, usize>) -> bool {
+    let mut incoming = vec![0usize; def.nodes.len()];
+    let mut outgoing = vec![Vec::new(); def.nodes.len()];
+    for edge in &def.edges {
+        if let (Some(&from), Some(&to)) = (
+            indices.get(edge.from.as_str()),
+            indices.get(edge.to.as_str()),
+        ) {
+            outgoing[from].push(to);
+            incoming[to] += 1;
+        }
+    }
+
+    let mut ready: Vec<_> = (0..incoming.len()).filter(|&i| incoming[i] == 0).collect();
+    while let Some(node) = ready.pop() {
+        for &target in &outgoing[node] {
+            incoming[target] -= 1;
+            if incoming[target] == 0 {
+                ready.push(target);
+            }
+        }
+    }
+    incoming.iter().any(|&count| count > 0)
+}
+
 /// Validate a graph definition. An empty vec means the graph is structurally sound.
 pub fn validate_graph(def: &GraphDefinition) -> Vec<ValidationError> {
     let mut errors = Vec::new();
 
-    let mut node_ids: HashSet<&str> = HashSet::new();
-    for node in &def.nodes {
-        if !node_ids.insert(node.id.as_str()) {
+    // TypeScript reports all schema issues before the structural diagnostics.
+    for edge in &def.edges {
+        let message = match edge.condition.as_deref() {
+            None if edge.edge_type == EdgeType::Conditional => {
+                "Conditional edges require a named condition string."
+            }
+            Some(condition) if is_blank_condition(condition) => {
+                "Condition must be a non-empty named string."
+            }
+            _ => continue,
+        };
+        errors.push(ValidationError::new(
+            ValidationErrorCode::InvalidConditionFormat,
+            message,
+            vec![edge.id.0.clone()],
+        ));
+    }
+
+    let mut node_indices = HashMap::new();
+    for (index, node) in def.nodes.iter().enumerate() {
+        if node_indices.insert(node.id.as_str(), index).is_some() {
             errors.push(ValidationError::new(
                 ValidationErrorCode::DuplicateNodeId,
                 format!("Duplicate node id '{}'.", node.id),
                 vec![node.id.0.clone()],
             ));
             continue;
+        }
+
+        if node.node_type == NodeType::Subgraph && node.subgraph_id.is_none() {
+            errors.push(ValidationError::new(
+                ValidationErrorCode::InvalidEdgeReference,
+                format!("Subgraph node '{}' must define subgraphId.", node.id),
+                vec![node.id.0.clone()],
+            ));
         }
 
         let Some(producer) = &node.producer else {
@@ -38,6 +97,8 @@ pub fn validate_graph(def: &GraphDefinition) -> Vec<ValidationError> {
     }
 
     let mut edge_ids: HashSet<&str> = HashSet::new();
+    let mut error_edge_counts = HashMap::new();
+    let mut error_sources = Vec::new();
     for edge in &def.edges {
         if !edge_ids.insert(edge.id.as_str()) {
             errors.push(ValidationError::new(
@@ -46,72 +107,111 @@ pub fn validate_graph(def: &GraphDefinition) -> Vec<ValidationError> {
                 vec![edge.id.0.clone()],
             ));
         }
-        if !node_ids.contains(edge.from.as_str()) {
+        if !node_indices.contains_key(edge.from.as_str()) {
             errors.push(ValidationError::new(
                 ValidationErrorCode::InvalidEdgeReference,
                 format!(
-                    "Edge '{}' references unknown node '{}'.",
+                    "Edge '{}' references unknown source node '{}'.",
                     edge.id, edge.from
                 ),
                 vec![edge.id.0.clone()],
             ));
         }
-        if !node_ids.contains(edge.to.as_str()) {
+        if !node_indices.contains_key(edge.to.as_str()) {
             errors.push(ValidationError::new(
                 ValidationErrorCode::InvalidEdgeReference,
-                format!("Edge '{}' references unknown node '{}'.", edge.id, edge.to),
+                format!(
+                    "Edge '{}' references unknown target node '{}'.",
+                    edge.id, edge.to
+                ),
                 vec![edge.id.0.clone()],
             ));
         }
-        if edge.edge_type == EdgeType::Conditional {
-            let valid = edge
-                .condition
-                .as_ref()
-                .map(|condition| !condition.trim().is_empty())
-                .unwrap_or(false);
-            if !valid {
-                errors.push(ValidationError::new(
-                    ValidationErrorCode::InvalidConditionFormat,
-                    format!(
-                        "Conditional edge '{}' requires a non-empty named condition.",
-                        edge.id
-                    ),
-                    vec![edge.id.0.clone()],
-                ));
-            }
+        let blank = edge.condition.as_deref().is_some_and(is_blank_condition);
+        if edge.edge_type == EdgeType::Conditional && (edge.condition.is_none() || blank) {
+            errors.push(ValidationError::new(
+                ValidationErrorCode::InvalidConditionFormat,
+                format!(
+                    "Conditional edge '{}' must declare a non-empty named condition.",
+                    edge.id
+                ),
+                vec![edge.id.0.clone()],
+            ));
+        }
+        if blank {
+            errors.push(ValidationError::new(
+                ValidationErrorCode::InvalidConditionFormat,
+                format!("Edge '{}' has an invalid condition format.", edge.id),
+                vec![edge.id.0.clone()],
+            ));
+        }
+        if edge.edge_type == EdgeType::Error {
+            let source = edge.from.as_str();
+            *error_edge_counts.entry(source).or_insert_with(|| {
+                error_sources.push(source);
+                0usize
+            }) += 1;
         }
     }
 
     // ADR 0076: at most one outgoing "error" edge per node (ambiguous routing otherwise).
-    let mut error_edge_count_by_node: HashMap<&str, u32> = HashMap::new();
-    for edge in &def.edges {
-        if edge.edge_type == EdgeType::Error {
-            *error_edge_count_by_node
-                .entry(edge.from.as_str())
-                .or_insert(0) += 1;
-        }
-    }
-    for (node_id, count) in &error_edge_count_by_node {
-        if *count > 1 {
+    for node_id in error_sources {
+        let count = error_edge_counts[node_id];
+        if count > 1 {
             errors.push(ValidationError::new(
                 ValidationErrorCode::MultipleErrorEdges,
                 format!(
-                    "Node '{}' has {} outgoing error edges; at most one is allowed.",
-                    node_id, count
+                    "Node '{node_id}' has {count} outgoing error edges; at most one is allowed (ambiguous routing)."
                 ),
-                vec![(*node_id).to_owned()],
+                vec![node_id.to_owned()],
             ));
         }
     }
 
-    if !node_ids.contains(def.entry_node_id.as_str()) {
+    if !node_indices.contains_key(def.entry_node_id.as_str()) {
         errors.push(ValidationError::new(
             ValidationErrorCode::MissingEntryNode,
             format!(
-                "Entry node '{}' is not declared in the graph.",
+                "Entry node '{}' does not exist in nodes.",
                 def.entry_node_id
             ),
             vec![def.entry_node_id.0.clone()],
+        ));
+    }
+
+    for node in &def.nodes {
+        let Some(fan) = &node.fan_out else {
+            continue;
+        };
+        for target in &fan.parallel_to {
+            if !node_indices.contains_key(target.as_str()) {
+                errors.push(ValidationError::new(
+                    ValidationErrorCode::InvalidEdgeReference,
+                    format!(
+                        "Fan-out node '{}' references unknown parallel node '{target}'.",
+                        node.id
+                    ),
+                    vec![node.id.0.clone()],
+                ));
+            }
+        }
+        if !node_indices.contains_key(fan.join_at.as_str()) {
+            errors.push(ValidationError::new(
+                ValidationErrorCode::InvalidEdgeReference,
+                format!(
+                    "Fan-out node '{}' references unknown join node '{}'.",
+                    node.id, fan.join_at
+                ),
+                vec![node.id.0.clone()],
+            ));
+        }
+    }
+
+    if def.recursion_limit.is_none() && has_cycle(def, &node_indices) {
+        errors.push(ValidationError::new(
+            ValidationErrorCode::CycleDetected,
+            "Cycle detected and recursionLimit is missing. Set recursionLimit to acknowledge cyclic execution.",
+            vec![def.id.0.clone()],
         ));
     }
 
@@ -198,6 +298,91 @@ mod tests {
             "a",
         );
         assert!(validate_graph(&def).is_empty());
+    }
+
+    #[test]
+    fn cycles_require_a_recursion_limit_even_outside_the_entry_component() {
+        let mut def = graph(
+            vec![node("a", NodeType::Action), node("b", NodeType::Action)],
+            vec![edge("loop", "b", "b", EdgeType::Default, None)],
+            "a",
+        );
+        let errors = validate_graph(&def);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].code, ValidationErrorCode::CycleDetected);
+        def.recursion_limit = Some(3);
+        assert!(validate_graph(&def).is_empty());
+    }
+
+    #[test]
+    fn detects_a_back_edge_in_a_deep_graph_without_recursing() {
+        let nodes = (0..10_000)
+            .map(|i| node(&i.to_string(), NodeType::Action))
+            .collect();
+        let edges = (1..10_000)
+            .map(|i| {
+                let id = i.to_string();
+                edge(&id, &(i - 1).to_string(), &id, EdgeType::Default, None)
+            })
+            .collect();
+        let mut def = graph(nodes, edges, "0");
+        assert!(validate_graph(&def).is_empty());
+        def.edges
+            .push(edge("back", "9999", "1", EdgeType::Error, None));
+        let errors = validate_graph(&def);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].code, ValidationErrorCode::CycleDetected);
+    }
+
+    #[test]
+    fn requires_a_subgraph_id() {
+        let mut def = graph(vec![node("child", NodeType::Subgraph)], vec![], "child");
+        let errors = validate_graph(&def);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].code, ValidationErrorCode::InvalidEdgeReference);
+        assert_eq!(errors[0].path, ["child"]);
+        def.nodes[0].subgraph_id = Some("nested".into());
+        assert!(validate_graph(&def).is_empty());
+    }
+
+    #[test]
+    fn reports_each_missing_fan_out_target_and_accepts_forward_references() {
+        let mut start = node("start", NodeType::Action);
+        start.fan_out = Some(FanOut {
+            parallel_to: vec!["a".into(), "b".into()],
+            join_at: "end".into(),
+        });
+        let mut def = graph(vec![start, node("a", NodeType::Action)], vec![], "start");
+        let errors = validate_graph(&def);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        for error in errors {
+            assert_eq!(error.code, ValidationErrorCode::InvalidEdgeReference);
+            assert_eq!(error.path, ["start"]);
+        }
+        def.nodes.push(node("b", NodeType::Action));
+        def.nodes.push(node("end", NodeType::Action));
+        assert!(validate_graph(&def).is_empty());
+    }
+
+    #[test]
+    fn rejects_blank_conditions_on_every_edge_type() {
+        for (kind, count) in [
+            (EdgeType::Default, 2),
+            (EdgeType::Error, 2),
+            (EdgeType::Conditional, 3),
+        ] {
+            let def = graph(
+                vec![node("a", NodeType::Action), node("b", NodeType::Action)],
+                vec![edge("e1", "a", "b", kind, Some(" \t"))],
+                "a",
+            );
+            let errors = validate_graph(&def);
+            assert_eq!(errors.len(), count, "{errors:?}");
+            for error in errors {
+                assert_eq!(error.code, ValidationErrorCode::InvalidConditionFormat);
+                assert_eq!(error.path, ["e1"]);
+            }
+        }
     }
 
     fn review_graph() -> GraphDefinition {
