@@ -640,7 +640,7 @@ describe.skipIf(!NATIVE)("verifyCapsule", () => {
     expect(result.ok).toBe(false);
   });
 
-  it("rejects a re-signed capsule with an altered change request digest after approval", async () => {
+  it("detects an altered change request digest after approval", async () => {
     const approvalEngine = new InMemoryApprovalEngine();
     const runId = "verify-gate-revised" as RunId;
     const first = await record(() =>
@@ -673,7 +673,7 @@ describe.skipIf(!NATIVE)("verifyCapsule", () => {
     const journals = [first, revised, done].map(
       (run) => JSON.parse(run.replayJournal!) as Journal & { clock: string[] }
     );
-    const capsule = signBody({
+    const body = {
       schemaVersion: "1",
       run: { status: done.status },
       reproduction: {
@@ -683,16 +683,16 @@ describe.skipIf(!NATIVE)("verifyCapsule", () => {
         graphDefinition: GATED_DRAFT
       },
       attestation: { records: [request, approval] }
+    };
+    expect(await verifyCapsule(signBody(body), PINNED)).toMatchObject({
+      signatureValid: true,
+      chainValid: true
     });
 
     // Re-sign the bundle to isolate the attestation chain's check of the digest.
     const altered = { ...request, changeRequestSha256: "0".repeat(64) };
-    const body: Record<string, unknown> = {
-      ...capsule,
-      attestation: { records: [altered, approval] }
-    };
-    delete body.signature;
-    expect(await verifyCapsule(signBody(body), PINNED)).toMatchObject({
+    const tampered = signBody({ ...body, attestation: { records: [altered, approval] } });
+    expect(await verifyCapsule(tampered, PINNED)).toMatchObject({
       signatureValid: true,
       chainValid: false,
       ok: false
@@ -891,7 +891,9 @@ describe.skipIf(!NATIVE)("verifyCapsule on a run that stops at a human gate", ()
     delete body.signature;
     const rotated = signBody(body, CURRENT);
     const result = await verifyCapsule(rotated, {
-      expectedPublicKey: CURRENT.publicKey.export({ type: "spki", format: "der" }).toString("base64")
+      expectedPublicKey: CURRENT.publicKey
+        .export({ type: "spki", format: "der" })
+        .toString("base64")
     });
     expect(result.issuerTrusted).toBe(true);
     expect(result.replayValid).toBe(true);

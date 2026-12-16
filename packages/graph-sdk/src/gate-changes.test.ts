@@ -39,10 +39,21 @@ const opaqueApprovalStore = (): ApprovalEngine => {
   const store = new InMemoryApprovalEngine();
   const publicIds = new Map<ApprovalId, ApprovalId>();
   const storeIds = new Map<ApprovalId, ApprovalId>();
-  const expose = (request: ApprovalRequest) => ({ ...request, id: publicIds.get(request.id)! });
+  const expose = (request: ApprovalRequest) => ({
+    ...request,
+    id: publicIds.get(request.id)!,
+    supersedesApprovalId: request.supersedesApprovalId
+      ? publicIds.get(request.supersedesApprovalId)
+      : undefined
+  });
   return {
     async request(params) {
-      const request = await store.request(params);
+      const request = await store.request({
+        ...params,
+        supersedesApprovalId: params.supersedesApprovalId
+          ? storeIds.get(params.supersedesApprovalId)
+          : undefined
+      });
       if (!publicIds.has(request.id)) {
         const id = params.supersedesApprovalId ? (String(randomUUID()) as ApprovalId) : request.id;
         publicIds.set(request.id, id);
