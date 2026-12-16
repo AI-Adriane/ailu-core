@@ -3275,9 +3275,19 @@ mod tests {
         // Only the approved draft goes to the downstream agent.
         approve(&mut spec, revised);
         spec["approvedTools"] = json!([]);
-        let (_, done, downstream) = resume(&spec).await;
+        let (runtime, done, downstream) = resume(&spec).await;
         assert_eq!(done.status, GraphStatus::Completed);
         assert_eq!(done.current_node_id.as_str(), "send");
+        assert!(!done.channels.contains_key("humanFeedback"));
+        let checkpoint = runtime.checkpointer().load(&done.run_id).unwrap();
+        assert_eq!(checkpoint.graph_state, done);
+        assert!(!checkpoint
+            .graph_state
+            .channels
+            .contains_key("humanFeedback"));
+        let events = serde_json::to_string(&runtime.events().events()).unwrap();
+        assert!(!events.contains("humanFeedback"));
+        assert!(!events.contains(comment));
         for call in downstream {
             let prompt = serde_json::to_string(&call.request).unwrap();
             assert!(prompt.contains("agentResult"));
