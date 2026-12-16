@@ -163,7 +163,7 @@ pub struct ReActAgent {
     /// the channel is excluded from the stringified State dump so binary bytes are not
     /// re-fed as text. `None` → text-only seed (unchanged).
     input_blocks_channel: Option<String>,
-    /// The only channels the agent is shown in its seed `State` (context isolation). `None` →
+    /// Application channels the agent is shown in its seed `State` (context isolation). `None` →
     /// every channel. A council reviewer, for instance, sees the query and the anonymized field,
     /// never the members' own channels.
     visible_channels: Option<Vec<String>>,
@@ -216,7 +216,7 @@ impl ReActAgent {
         self
     }
 
-    /// Show the agent only these channels in its seed `State` (context isolation).
+    /// Limit the seed `State` to these channels plus reviewer feedback during a revision.
     pub fn with_visible_channels(mut self, channels: Vec<String>) -> Self {
         self.visible_channels = Some(channels);
         self
@@ -336,10 +336,13 @@ impl ReActAgent {
             channels
                 .iter()
                 .filter(|(key, _)| Some(key.as_str()) != self.input_blocks_channel.as_deref())
-                .filter(|(key, _)| {
-                    self.visible_channels
-                        .as_ref()
-                        .is_none_or(|visible| visible.iter().any(|name| name == *key))
+                .filter(|(key, value)| {
+                    // ADR 0062: the runtime supplies this comment only to the revising producer.
+                    (*key == "humanFeedback" && value.is_string())
+                        || self
+                            .visible_channels
+                            .as_ref()
+                            .is_none_or(|visible| visible.contains(key))
                 })
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect(),

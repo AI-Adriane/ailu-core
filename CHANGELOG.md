@@ -3,6 +3,13 @@
 All notable changes to the Ailu engine are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Fixed
+
+- Agent producers now receive the reviewer's comment when revising a proposal, even if
+  `visibleChannels` omits `humanFeedback`.
+
 ## 2.12.0 — 2026-12-15
 
 ### Added
