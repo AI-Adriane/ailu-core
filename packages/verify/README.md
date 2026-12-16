@@ -69,6 +69,12 @@ mean « gate X was approved according to its quorum ». In particular:
   the approvers.
 - **The replay starts at the graph's entry node.** A capsule whose entry state starts elsewhere is
   NOT VERIFIED: the replay would skip part of the run.
+- **The replay stops at the first suspension and never resumes.** A human gate, a tool call
+  awaiting approval (`suspendForApproval`), `sleepUntil` or `waitForSignal` can cause that
+  suspension. Multiple requests filed then, or one signed by a quorum, can still yield VERIFIED.
+  A signed decision on a request filed after the run resumes means NOT VERIFIED even with a
+  valid signature and chain. This includes approving a revision, rejecting it or asking for
+  more changes ([ADR 0062](../../docs/adr/0062-reviewer-change-requests.md)).
 - **The replay calls no LLM provider and needs no key — but it may reach the services your
   environment configures.** With `AILU_PII_REDACTOR_URL`, `AILU_SECRETS_REDACTOR_URL`,
   `AILU_LLMLINGUA_URL` or `AILU_RERANK_ENDPOINT` set, a replay of a graph that uses that service
