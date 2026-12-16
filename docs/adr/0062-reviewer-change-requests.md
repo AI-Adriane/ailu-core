@@ -32,9 +32,13 @@ A top-level catalog gate can name the node that drafts its proposal.
 ```
 
 The graph author must keep the producer free of side effects. Put the action after the gate.
-The producer must be an action or agent with one direct default edge back to the gate.
-The engine withholds this option for fan-out nodes, parallel branches and descendant gates.
-This keeps a revision from repeating intervening work.
+The producer must be an action or agent in the same graph. Its only outgoing edge must be a
+default edge to the gate. It cannot start a fan-out or be a parallel target. Graph validation
+reports `INVALID_REVISION_PRODUCER` if a declared producer fails any of these checks.
+
+Parent graph validation cannot check a subgraph gate whose producer is known only at runtime.
+The catalog runtime files every descendant gate's approval without a producer. A reviewer can
+approve or reject it. A call to `requestChanges` fails and leaves the approval pending.
 
 On governed resume, Rust checks the stored decision against the suspended gate and its producer.
 It emits `approval_changes_requested` with the run, gate, producer and approval IDs, timestamp

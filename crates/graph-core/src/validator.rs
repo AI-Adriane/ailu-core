@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::error::{ValidationError, ValidationErrorCode};
-use crate::types::{EdgeType, GraphDefinition};
+use crate::types::{EdgeType, GraphDefinition, NodeType};
 
 /// Validate a graph definition. An empty vec means the graph is structurally sound.
 pub fn validate_graph(def: &GraphDefinition) -> Vec<ValidationError> {
@@ -16,6 +16,22 @@ pub fn validate_graph(def: &GraphDefinition) -> Vec<ValidationError> {
             errors.push(ValidationError::new(
                 ValidationErrorCode::DuplicateNodeId,
                 format!("Duplicate node id '{}'.", node.id),
+                vec![node.id.0.clone()],
+            ));
+            continue;
+        }
+
+        let Some(producer) = &node.producer else {
+            continue;
+        };
+        if node.node_type == NodeType::HumanGate && def.revision_producer(&node.id).is_none() {
+            errors.push(ValidationError::new(
+                ValidationErrorCode::InvalidRevisionProducer,
+                format!(
+                    "Producer '{producer}' for gate '{}' must be an action or agent outside fan-out \
+                     with a single outgoing default edge to the gate.",
+                    node.id
+                ),
                 vec![node.id.0.clone()],
             ));
         }
@@ -108,7 +124,7 @@ mod tests {
 
     use crate::ids::{EdgeId, GraphId, NodeId};
     use crate::types::{
-        ChannelDefinition, ChannelReducer, EdgeDefinition, EdgeType, GraphDefinition,
+        ChannelDefinition, ChannelReducer, EdgeDefinition, EdgeType, FanOut, GraphDefinition,
         NodeDefinition, NodeType,
     };
 
@@ -181,6 +197,103 @@ mod tests {
             vec![edge("e1", "a", "b", EdgeType::Default, None)],
             "a",
         );
+        assert!(validate_graph(&def).is_empty());
+    }
+
+    fn review_graph() -> GraphDefinition {
+        let mut gate = node("review", NodeType::HumanGate);
+        gate.producer = Some("draft".into());
+        graph(
+            vec![
+                node("draft", NodeType::Action),
+                gate,
+                node("other", NodeType::Action),
+            ],
+            vec![edge("e1", "draft", "review", EdgeType::Default, None)],
+            "draft",
+        )
+    }
+
+    fn assert_invalid_producer(def: &GraphDefinition) {
+        let errors = validate_graph(def);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(
+            serde_json::to_value(errors[0].code).unwrap(),
+            "INVALID_REVISION_PRODUCER"
+        );
+        assert_eq!(errors[0].path, ["review"]);
+    }
+
+    #[test]
+    fn rejects_a_missing_revision_producer() {
+        let mut def = review_graph();
+        def.nodes[1].producer = Some("missing".into());
+        assert_invalid_producer(&def);
+    }
+
+    #[test]
+    fn rejects_a_tool_as_revision_producer() {
+        let mut def = review_graph();
+        def.nodes[0].node_type = NodeType::Tool;
+        assert_invalid_producer(&def);
+    }
+
+    #[test]
+    fn rejects_a_revision_producer_that_fans_out() {
+        let mut def = review_graph();
+        def.nodes[0].fan_out = Some(FanOut {
+            parallel_to: vec!["other".into()],
+            join_at: "review".into(),
+        });
+        assert_invalid_producer(&def);
+    }
+
+    #[test]
+    fn rejects_a_revision_producer_targeted_by_fan_out() {
+        let mut def = review_graph();
+        def.nodes[2].fan_out = Some(FanOut {
+            parallel_to: vec!["draft".into()],
+            join_at: "review".into(),
+        });
+        assert_invalid_producer(&def);
+    }
+
+    #[test]
+    fn requires_a_single_default_edge_from_the_producer_to_the_gate() {
+        let mut def = review_graph();
+        for edges in [
+            vec![],
+            vec![edge("e1", "draft", "other", EdgeType::Default, None)],
+            vec![edge(
+                "e1",
+                "draft",
+                "review",
+                EdgeType::Conditional,
+                Some("ready"),
+            )],
+            vec![
+                edge("e1", "draft", "review", EdgeType::Default, None),
+                edge("e2", "draft", "other", EdgeType::Error, None),
+            ],
+        ] {
+            def.edges = edges;
+            assert_invalid_producer(&def);
+        }
+    }
+
+    #[test]
+    fn accepts_action_and_agent_revision_producers() {
+        let mut def = review_graph();
+        for kind in [NodeType::Action, NodeType::Agent] {
+            def.nodes[0].node_type = kind;
+            assert!(validate_graph(&def).is_empty());
+        }
+    }
+
+    #[test]
+    fn accepts_a_gate_without_a_revision_producer() {
+        let mut def = review_graph();
+        def.nodes[1].producer = None;
         assert!(validate_graph(&def).is_empty());
     }
 
