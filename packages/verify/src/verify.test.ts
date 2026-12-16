@@ -5,6 +5,7 @@ import {
   InMemoryApprovalEngine,
   exampleGraphs,
   runCatalogGraph,
+  resumeCatalogGraph,
   replayCatalogGraph,
   rustEngineAvailable,
   type ApprovalRequest,
@@ -637,6 +638,65 @@ describe.skipIf(!NATIVE)("verifyCapsule", () => {
     const result = await verifyCapsule(capsule, { expectedPublicKey: "a-different-known-key" });
     expect(result.keyPinned).toBe(false);
     expect(result.ok).toBe(false);
+  });
+
+  it("rejects a re-signed capsule with an altered change request digest after approval", async () => {
+    const approvalEngine = new InMemoryApprovalEngine();
+    const runId = "verify-gate-revised" as RunId;
+    const first = await record(() =>
+      runCatalogGraph(GATED_DRAFT, {
+        runId,
+        initialData: { body: "The draft.", docType: "memo" },
+        approvalEngine
+      })
+    );
+    expect(first.status).toBe("suspended");
+    const [original] = await approvalEngine.getPending(runId);
+    const changes = await approvalEngine.requestChanges(original!.id, "member", "shorter");
+    const revised = await record(() =>
+      resumeCatalogGraph(GATED_DRAFT, first.state, { approvalEngine })
+    );
+    expect(revised.status).toBe("suspended");
+    const [successor] = await approvalEngine.getPending(runId);
+    expect(successor).toMatchObject({ supersedesApprovalId: changes.id, changeRound: 1 });
+    const approved = await approvalEngine.approve(successor!.id, "member");
+    const done = await record(() =>
+      resumeCatalogGraph(GATED_DRAFT, revised.state, { approvalEngine })
+    );
+    expect(done.status).toBe("completed");
+
+    const attestor = new Ed25519Attestor(ISSUER, { signCallKey: true });
+    const request = attestor.attest(changes);
+    const approval = attestor.attest(approved, request.payloadHash);
+    expect(request.changeRequestSha256).toBe(createHash("sha256").update("shorter").digest("hex"));
+    // This graph has no model, tool or host calls. Only the clock spans the three segments.
+    const journals = [first, revised, done].map(
+      (run) => JSON.parse(run.replayJournal!) as Journal & { clock: string[] }
+    );
+    const capsule = signBody({
+      schemaVersion: "1",
+      run: { status: done.status },
+      reproduction: {
+        entryCheckpointId: `${runId}:entry`,
+        entryState: first.entryState,
+        journal: { ...journals[0], clock: journals.flatMap((journal) => journal.clock) },
+        graphDefinition: GATED_DRAFT
+      },
+      attestation: { records: [request, approval] }
+    });
+
+    // Re-sign the bundle to isolate the attestation chain's check of the digest.
+    const altered = { ...request, changeRequestSha256: "0".repeat(64) };
+    const body: Record<string, unknown> = {
+      ...capsule,
+      attestation: { records: [altered, approval] }
+    };
+    delete body.signature;
+    expect(await verifyCapsule(signBody(body), PINNED)).toMatchObject({
+      signatureValid: true,
+      chainValid: false,
+      ok: false
+    });
   });
 });
 
