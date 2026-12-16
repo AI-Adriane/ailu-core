@@ -4,10 +4,24 @@ import {
   GraphValidationError,
   type GraphValidationErrorCode
 } from "./errors";
-import type { GraphDefinition } from "./types";
+import type { GraphDefinition, NodeId } from "./types";
 
 const isNonEmptyCondition = (value: string | undefined): value is string =>
   typeof value === "string" && value.trim().length > 0;
+
+// Keep this rule in sync with GraphDefinition::revision_producer (ADR 0062).
+const isRevisionProducer = (def: GraphDefinition, gate: NodeId, id: NodeId): boolean => {
+  const producer = def.nodes.find((node) => node?.id === id);
+  const outgoing = def.edges.filter((edge) => edge.from === id);
+  return (
+    (producer?.type === "action" || producer?.type === "agent") &&
+    producer.fanOut === undefined &&
+    !def.nodes.some((node) => node?.fanOut?.parallelTo.includes(id)) &&
+    outgoing.length === 1 &&
+    outgoing[0]?.type === "default" &&
+    outgoing[0].to === gate
+  );
+};
 
 const createError = (
   code: GraphValidationErrorCode,
@@ -53,6 +67,20 @@ export const validateGraph = (def: GraphDefinition): GraphValidationError[] => {
     }
 
     nodeIds.add(nodeId);
+
+    if (
+      node.type === "human-gate" &&
+      node.producer !== undefined &&
+      !isRevisionProducer(def, nodeId, node.producer)
+    ) {
+      errors.push(
+        createError(
+          GRAPH_VALIDATION_ERROR_CODES.INVALID_REVISION_PRODUCER,
+          `Producer '${node.producer}' for gate '${nodeId}' must be an action or agent outside fan-out with a single outgoing default edge to the gate.`,
+          ["nodes", i, "producer"]
+        )
+      );
+    }
 
     if (node.type === "subgraph" && node.subgraphId === undefined) {
       errors.push(

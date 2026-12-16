@@ -5,6 +5,13 @@ All notable changes to the Ailu engine are documented here. The project follows
 
 ## Unreleased
 
+### Changed
+
+- Graph validation now rejects graphs that 2.12.0 accepted when a human gate declares an
+  ineligible `producer` (`INVALID_REVISION_PRODUCER`). Choose an action or agent outside
+  fan-out whose only outgoing edge is a default edge to the gate, or omit `producer` if
+  reviewers only need to approve or reject. See [ADR 0062](docs/adr/0062-reviewer-change-requests.md).
+
 ### Fixed
 
 - Agent producers now receive the reviewer's comment when revising a proposal, even if
