@@ -228,7 +228,42 @@ describe("AnthropicProviderAdapter", () => {
 describe("AnthropicProviderAdapter default port errors", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
   });
+
+  it.each(["warn", "debug"])(
+    "writes nothing to the console on stream data that is not JSON (ANTHROPIC_LOG=%s)",
+    async (envLevel) => {
+      vi.stubEnv("ANTHROPIC_LOG", envLevel);
+      // A fresh console object: the SDK caches bound log functions per logger object, so spies
+      // set on the real console after an earlier client was built would see nothing.
+      const sink = {
+        ...console,
+        error: vi.fn(),
+        warn: vi.fn(),
+        log: vi.fn(),
+        info: vi.fn(),
+        debug: vi.fn()
+      };
+      vi.stubGlobal("console", sink);
+      const marker = "synthetic-sse-body-marker";
+      vi.stubGlobal(
+        "fetch",
+        async () =>
+          new Response(`event: message_start\ndata: ${marker}\n\n`, {
+            headers: { "content-type": "text/event-stream" }
+          })
+      );
+      const adapter = new AnthropicProviderAdapter({ apiKey: "synthetic-key" });
+
+      const error: unknown = await stream(adapter).catch((e: unknown) => e);
+
+      expect(error).toBeInstanceOf(LLMProviderError);
+      for (const method of [sink.error, sink.warn, sink.log, sink.info, sink.debug]) {
+        expect(method.mock.calls).toEqual([]);
+      }
+    }
+  );
 
   it.each([
     ["an internal line feed", "sk-fake-AAA\nzzmarkerzz"],
@@ -275,7 +310,6 @@ describe("AnthropicProviderAdapter default port errors", () => {
     ["stream, 401", stream, 401, json, errorJson],
     ["stream, error event", stream, 200, sse, `event: error\ndata: ${errorJson}\n\n`],
     ["complete, 200 that is not JSON", complete, 200, json, key],
-    // MessageStream wraps this SyntaxError and keeps it as `cause`.
     ["stream, data that is not JSON", stream, 200, sse, `event: message_start\ndata: ${key}\n\n`]
   ])("keeps only the status: %s", async (_name, call, status, contentType, body) => {
     const fetchStub = vi.fn(
@@ -331,7 +365,7 @@ describe("AnthropicProviderAdapter default port errors without a status", () => 
       return adapter.complete(req).catch((e: unknown) => e);
     },
     stream: async (thrown: unknown): Promise<unknown> => {
-      vi.spyOn(Messages.prototype, "stream").mockImplementation(() => {
+      vi.spyOn(Messages.prototype, "create").mockImplementation(() => {
         throw thrown;
       });
       const adapter = new AnthropicProviderAdapter({ apiKey: "synthetic-key" });
@@ -381,5 +415,155 @@ describe("AnthropicProviderAdapter default port errors without a status", () => 
         marker
       );
     });
+  });
+});
+
+describe("AnthropicProviderAdapter default port stream events", () => {
+  const sdk = createRequire(import.meta.url)(
+    "@anthropic-ai/sdk"
+  ) as typeof import("@anthropic-ai/sdk");
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const event = (type: string, data: Record<string, unknown> = {}): string =>
+    `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
+  const start = event("message_start", {
+    message: {
+      id: "msg_synthetic",
+      type: "message",
+      role: "assistant",
+      model: "claude-opus-4-8",
+      content: [],
+      stop_reason: null,
+      stop_sequence: null,
+      usage: { input_tokens: 1, output_tokens: 0 }
+    }
+  });
+  const block = event("content_block_start", {
+    index: 0,
+    content_block: { type: "text", text: "" }
+  });
+  const text = (value: string): string =>
+    event("content_block_delta", { index: 0, delta: { type: "text_delta", text: value } });
+  const blockStop = event("content_block_stop", { index: 0 });
+  const messageDelta = event("message_delta", {
+    delta: { stop_reason: "end_turn", stop_sequence: null },
+    usage: { output_tokens: 2 }
+  });
+  const stop = event("message_stop");
+
+  const read = async (body: BodyInit) => {
+    vi.stubGlobal(
+      "fetch",
+      async () => new Response(body, { headers: { "content-type": "text/event-stream" } })
+    );
+    const adapter = new AnthropicProviderAdapter({ apiKey: "synthetic-key" });
+    const chunks: LLMStreamChunk[] = [];
+    let error: unknown;
+    try {
+      for await (const chunk of adapter.stream(baseRequest())) chunks.push(chunk);
+    } catch (e) {
+      error = e;
+    }
+    return { chunks, error };
+  };
+
+  it("yields only the text deltas, in order, of a stream with tool use, usage and a stop reason", async () => {
+    const tool = [
+      event("content_block_start", {
+        index: 1,
+        content_block: { type: "tool_use", id: "toolu_synthetic", name: "search", input: {} }
+      }),
+      event("content_block_delta", {
+        index: 1,
+        delta: { type: "input_json_delta", partial_json: '{"q":"x"}' }
+      }),
+      event("content_block_stop", { index: 1 })
+    ].join("");
+
+    expect(
+      await read(start + block + text("hel") + text("lo") + blockStop + tool + messageDelta + stop)
+    ).toEqual({
+      chunks: [
+        { delta: "hel", done: false },
+        { delta: "lo", done: false },
+        { delta: "", done: true }
+      ],
+      error: undefined
+    });
+  });
+
+  it("completes a stream that ends without message_stop", async () => {
+    expect(await read(start + block + text("hel"))).toEqual({
+      chunks: [
+        { delta: "hel", done: false },
+        { delta: "", done: true }
+      ],
+      error: undefined
+    });
+  });
+
+  it("fails on an error event that follows text", async () => {
+    const marker = "synthetic-midstream-marker";
+    const { error } = await read(
+      start +
+        block +
+        text("hel") +
+        event("error", { error: { type: "overloaded_error", message: marker } })
+    );
+
+    expect(error).toBeInstanceOf(LLMProviderError);
+    expect(error).toHaveProperty("status", 200);
+    expect(String(error) + inspect(error, { showHidden: true, depth: null })).not.toContain(marker);
+  });
+
+  it.each([
+    ["no events at all", ""],
+    ["only a ping", event("ping")],
+    ["an event before message_start", messageDelta + start + stop],
+    ["a second message_start", start + start + stop],
+    ["a delta before any content_block_start", start + text("hel") + stop]
+  ])("fails a stream with %s", async (_name, body) => {
+    const { error } = await read(body);
+
+    expect((error as Error | undefined)?.message).toBe("LLM provider request failed.");
+  });
+
+  it("fails as aborted when the body read is aborted mid-stream", async () => {
+    let pulls = 0;
+    const body = new ReadableStream({
+      pull(controller) {
+        if (pulls++ === 0)
+          controller.enqueue(new TextEncoder().encode(start + block + text("hel")));
+        else controller.error(new DOMException("This operation was aborted", "AbortError"));
+      }
+    });
+
+    const { error } = await read(body);
+
+    expect(error).toBeInstanceOf(sdk.APIUserAbortError);
+  });
+
+  it("aborts the request when the consumer stops reading", async () => {
+    let signal: AbortSignal | null | undefined;
+    vi.stubGlobal("fetch", async (_url: unknown, init: RequestInit) => {
+      signal = init.signal;
+      const body = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(start + block + text("hel")));
+        }
+      });
+      return new Response(body, { headers: { "content-type": "text/event-stream" } });
+    });
+    const adapter = new AnthropicProviderAdapter({ apiKey: "synthetic-key" });
+
+    for await (const chunk of adapter.stream(baseRequest())) {
+      expect(chunk.delta).toBe("hel");
+      break;
+    }
+
+    await vi.waitFor(() => expect(signal?.aborted).toBe(true));
   });
 });

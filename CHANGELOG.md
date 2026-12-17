@@ -22,6 +22,10 @@ All notable changes to the Ailu engine are documented here. The project follows
 
 ### Changed
 
+- The deprecated TypeScript `AnthropicProviderAdapter` no longer lets `@anthropic-ai/sdk` log
+  response bodies: the SDK logger is off, so `ANTHROPIC_LOG` has no effect on it, and streams are
+  read with the client that carries that setting (the SDK wrote stream data that is not JSON to
+  `console.error`). Event order is still checked.
 - The deprecated TypeScript `AnthropicProviderAdapter` and `OpenAICompatibleProviderAdapter` reject
   an `apiKey` option that contains a control character when they are constructed, including a
   trailing line feed: trim a key read from a file. Before this, `fetch` quoted the key in its
