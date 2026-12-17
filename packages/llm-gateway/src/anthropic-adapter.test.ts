@@ -1,3 +1,4 @@
+import { createRequire } from "node:module";
 import { inspect } from "node:util";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -281,5 +282,83 @@ describe("AnthropicProviderAdapter default port errors", () => {
     }
     expect(error).toBeInstanceOf(LLMProviderError);
     expect(error).toHaveProperty("status", status);
+  });
+});
+
+describe("AnthropicProviderAdapter default port errors without a status", () => {
+  const sdk = createRequire(import.meta.url)(
+    "@anthropic-ai/sdk"
+  ) as typeof import("@anthropic-ai/sdk");
+  const { Messages } = sdk.Anthropic;
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const marker = "synthetic-server-text-marker";
+  const req: LLMRequest = {
+    provider: "anthropic",
+    model: "claude-opus-4-8",
+    messages: [{ role: "user", content: "Hi" }]
+  };
+  const calls = {
+    complete: async (thrown: unknown): Promise<unknown> => {
+      vi.spyOn(Messages.prototype, "create").mockImplementation(() => {
+        throw thrown;
+      });
+      const adapter = new AnthropicProviderAdapter({ apiKey: "synthetic-key" });
+      return adapter.complete(req).catch((e: unknown) => e);
+    },
+    stream: async (thrown: unknown): Promise<unknown> => {
+      vi.spyOn(Messages.prototype, "stream").mockImplementation(() => {
+        throw thrown;
+      });
+      const adapter = new AnthropicProviderAdapter({ apiKey: "synthetic-key" });
+      try {
+        for await (const chunk of adapter.stream(req)) void chunk;
+      } catch (e) {
+        return e;
+      }
+      return undefined;
+    }
+  };
+
+  describe.each(["complete", "stream"] as const)("%s", (method) => {
+    it.each([
+      ["an unexpected SDK error", new sdk.AnthropicError(`unexpected: ${marker}`)],
+      ["an unexpected plain error", new Error("unexpected", { cause: marker })],
+      ["a thrown string", marker]
+    ])("replaces %s with a fixed message", async (_name, thrown) => {
+      const error = await calls[method](thrown);
+
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toBe("LLM provider request failed.");
+      expect(String(error) + inspect(error, { showHidden: true, depth: null })).not.toContain(
+        marker
+      );
+    });
+
+    it.each([
+      ["AbortError", new DOMException("This operation was aborted", "AbortError")],
+      ["APIUserAbortError", new sdk.APIUserAbortError()]
+    ])("rethrows %s untouched", async (_name, thrown) => {
+      expect(await calls[method](thrown)).toBe(thrown);
+    });
+
+    it.each([
+      [sdk.APIConnectionError, "Connection error."],
+      [sdk.APIConnectionTimeoutError, "Request timed out."]
+    ])("keeps %o without its cause", async (ErrorClass, message) => {
+      const thrown = new ErrorClass({ message: marker });
+      Object.assign(thrown, { cause: new Error(marker) });
+
+      const error = await calls[method](thrown);
+
+      expect(error).toBeInstanceOf(ErrorClass);
+      expect((error as Error).message).toBe(message);
+      expect(String(error) + inspect(error, { showHidden: true, depth: null })).not.toContain(
+        marker
+      );
+    });
   });
 });

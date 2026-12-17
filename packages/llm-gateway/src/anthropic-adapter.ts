@@ -169,7 +169,8 @@ export class AnthropicProviderAdapter implements LLMProviderAdapter {
 const ephemeral: Anthropic.CacheControlEphemeral = { type: "ephemeral" };
 
 /** Constructor shape of the SDK default export — typed from the (erased) type import. */
-type AnthropicCtor = new (opts?: { apiKey?: string }) => Anthropic;
+type AnthropicCtor = (new (opts?: { apiKey?: string }) => Anthropic) &
+  Pick<typeof Anthropic, "APIUserAbortError" | "APIConnectionError" | "APIConnectionTimeoutError">;
 
 let cachedAnthropicCtor: AnthropicCtor | undefined;
 
@@ -193,9 +194,24 @@ const anthropicCtor = (): AnthropicCtor => {
   return cachedAnthropicCtor;
 };
 
-/** SDK and JSON parse errors quote the response body: replace them with the status only. */
-const withoutBody = (error: unknown): unknown => {
-  if (!(error instanceof Error)) return error;
+/** An error of unknown shape: its message could quote the response, so none of it is kept. */
+class UnexpectedProviderError extends Error {
+  public constructor() {
+    super("LLM provider request failed.");
+    this.name = "UnexpectedProviderError";
+  }
+}
+
+/**
+ * SDK and JSON parse errors can quote the response body. Only errors known to carry none are
+ * passed on (aborts) or rebuilt without their cause (connection errors).
+ */
+const withoutBody = (Ctor: AnthropicCtor, error: unknown): unknown => {
+  if (!(error instanceof Error)) return new UnexpectedProviderError();
+  if (error instanceof Ctor.APIUserAbortError) return error;
+  if (error instanceof DOMException && error.name === "AbortError") return error;
+  if (error instanceof Ctor.APIConnectionTimeoutError) return new Ctor.APIConnectionTimeoutError();
+  if (error instanceof Ctor.APIConnectionError) return new Ctor.APIConnectionError({});
   if ("status" in error && typeof error.status === "number") {
     return new LLMProviderError(error.status);
   }
@@ -207,7 +223,7 @@ const withoutBody = (error: unknown): unknown => {
   ) {
     return new LLMProviderError(200);
   }
-  return error;
+  return new UnexpectedProviderError();
 };
 
 /** Wraps a real Anthropic client. This is the only code that touches the SDK (lazily). */
@@ -268,7 +284,7 @@ const createDefaultPort = (apiKey?: string): AnthropicClientPort => {
       try {
         return await client.messages.create(toSdkParams(params));
       } catch (error) {
-        throw withoutBody(error);
+        throw withoutBody(Ctor, error);
       }
     },
     async *stream(params) {
@@ -280,7 +296,7 @@ const createDefaultPort = (apiKey?: string): AnthropicClientPort => {
           }
         }
       } catch (error) {
-        throw withoutBody(error);
+        throw withoutBody(Ctor, error);
       }
       yield { delta: "", done: true };
     }
