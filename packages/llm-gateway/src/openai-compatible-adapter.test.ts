@@ -1,3 +1,5 @@
+import { inspect } from "node:util";
+
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -284,7 +286,36 @@ describe("OpenAICompatibleProviderAdapter", () => {
       expect(error).toBeInstanceOf(LLMProviderError);
       expect(error).toHaveProperty("status", 401);
       expect(error).not.toHaveProperty("body");
-      expect(JSON.stringify(error)).not.toContain(marker);
+      // JSON.stringify skips message, cause and non-enumerable properties.
+      const e = error as LLMProviderError;
+      const deep = { showHidden: true, depth: null };
+      const surfaces = [
+        String(e),
+        e.message,
+        inspect(e.cause, deep),
+        ...Object.getOwnPropertyNames(e).map((key) => inspect(Reflect.get(e, key), deep))
+      ];
+      for (const surface of surfaces) {
+        expect(surface).not.toContain(marker);
+      }
+    });
+
+    it("cancels the unread body of a non-2xx response", async () => {
+      let cancelled = false;
+      const body = new ReadableStream({
+        cancel() {
+          cancelled = true;
+        }
+      });
+      vi.stubGlobal("fetch", async () => new Response(body, { status: 401 }));
+      const adapter = new OpenAICompatibleProviderAdapter({
+        baseUrl: "https://provider.invalid/v1",
+        defaultModel: "mistral-small-latest"
+      });
+
+      await expect(adapter.complete(baseRequest())).rejects.toBeInstanceOf(LLMProviderError);
+
+      expect(cancelled).toBe(true);
     });
   });
 
