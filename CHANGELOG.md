@@ -22,13 +22,14 @@ All notable changes to the Ailu engine are documented here. The project follows
   and the N-API `llmComplete` binding all get the shorter message. TypeScript gets the same
   change separately: the deprecated `OpenAICompatibleProviderAdapter` still keeps the body in
   `LLMProviderError.body`.
-- Input that does not match the expected JSON now fails with the field name and the expected
-  type, without the value received, which could be a prompt, a text or an API key passed in the
-  wrong place. This covers the LLM request and provider keys of Python `llm_complete` and the
-  N-API `llmComplete` binding (``invalid LLM request JSON: field `messages`: expected struct
-  LlmMessage``), and the embeddings options and texts of Python `create_embeddings` and the N-API
-  `engineEmbed` and `engineEmbeddingsBody` bindings (``invalid embeddings options JSON: field
-  `dimensions`: expected u32``).
+- Input that does not match the expected JSON now fails without the value received, which could
+  be a prompt, a text or an API key passed in the wrong place. For the LLM request of Python
+  `llm_complete` and the N-API `llmComplete` binding, and for the embeddings options of Python
+  `create_embeddings` and the N-API `engineEmbed` and `engineEmbeddingsBody` bindings, the error
+  gives the field name and the expected type (``invalid LLM request JSON: field `messages`:
+  expected struct LlmMessage``). For the provider keys and the embeddings texts, it gives the
+  expected type only (`invalid texts JSON: expected a sequence`). Syntax errors and missing
+  fields keep serde's message, which holds only a position or a field name.
 
 ### Fixed
 

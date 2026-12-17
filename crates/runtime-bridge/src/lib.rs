@@ -7488,10 +7488,10 @@ mod tests {
         );
         let error = llm_complete_json(
             r#"{"provider":"anthropic","model":"","messages":[]}"#,
-            r#"{"anthropic":["sk-fake-misplaced"]}"#,
+            r#""sk-fake-misplaced""#,
         )
         .await
         .unwrap_err();
-        assert_eq!(error, "invalid provider keys JSON: expected a string");
+        assert_eq!(error, "invalid provider keys JSON: expected a map");
     }
 }
