@@ -23,7 +23,7 @@
     "zod": "^4.6.6"
   },
   "optionalDependencies": {
-    "@anthropic-ai/sdk": ">=0.56.0"
+    "@anthropic-ai/sdk": ">=0.56.0 <1.0.0"
   },
   "devDependencies": {
     "typescript": "^5.8.3",

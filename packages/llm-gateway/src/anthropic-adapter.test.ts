@@ -272,10 +272,7 @@ describe("AnthropicProviderAdapter default port errors", () => {
   ])("accepts an API key with %s and sends it trimmed", async (_name, apiKey) => {
     let sent: string | null = null;
     vi.stubGlobal("fetch", async (_url: unknown, init: RequestInit) => {
-      const headers = new Headers(init.headers);
-      // @anthropic-ai/sdk 1.x sends the key as a bearer token.
-      sent =
-        headers.get("x-api-key") ?? headers.get("authorization")?.replace(/^Bearer /, "") ?? null;
+      sent = new Headers(init.headers).get("x-api-key");
       return new Response(null, { status: 401, headers: { "x-should-retry": "false" } });
     });
 

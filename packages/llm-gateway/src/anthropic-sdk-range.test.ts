@@ -7,8 +7,9 @@ const manifest = (path: string): Record<string, unknown> =>
 
 // 0.56.0 is the first @anthropic-ai/sdk whose `Stream.fromSSEResponse` takes the client. Older
 // versions write a stream event that is not JSON to the console, whatever `logLevel` says.
+// 1.x sends the API key as a bearer token and has not been tried against the API.
 describe("@anthropic-ai/sdk range", () => {
-  const range = { "@anthropic-ai/sdk": ">=0.56.0" };
+  const range = { "@anthropic-ai/sdk": ">=0.56.0 <1.0.0" };
 
   it("is declared by llm-gateway as an optional dependency", () => {
     expect(manifest("../package.json").optionalDependencies).toMatchObject(range);

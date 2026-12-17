@@ -38,10 +38,11 @@ All notable changes to the Ailu engine are documented here. The project follows
   from a file keeps working. Before this, `OpenAICompatibleProviderAdapter` quoted a key with an
   internal line break in the `TypeError` from `Headers`, `AnthropicProviderAdapter` failed the
   request without quoting it, and a key with an internal tab or DEL was sent as is.
-- TypeScript only: the minimum `@anthropic-ai/sdk` version for the deprecated
-  `AnthropicProviderAdapter` is 0.56.0, declared by `@ailu-ai/graph-sdk` as an optional peer
-  dependency (`>=0.56.0`). Older versions either lack the stream reader the adapter uses or write
-  stream data that is not JSON to the console. Upgrade the SDK if you have one below 0.56.0.
+- TypeScript only: the deprecated `AnthropicProviderAdapter` supports `@anthropic-ai/sdk`
+  `>=0.56.0 <1.0.0`, declared by `@ailu-ai/graph-sdk` as an optional peer dependency. Versions
+  below 0.56.0 either lack the stream reader the adapter uses or write stream data that is not
+  JSON to the console. 1.x sends the API key as `Authorization: Bearer` instead of `X-Api-Key`
+  and has not been tried against the API yet.
 
 ### Added
 
