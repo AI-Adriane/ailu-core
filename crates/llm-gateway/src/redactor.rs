@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::LlmError;
 use crate::gateway::LlmGateway;
+use crate::http::{send_failure, NO_JSON_RESPONSE};
 use crate::types::{ContentBlock, LlmRequest, LlmResponse};
 
 /// Scrubs PII from an outbound request before it reaches a provider.
@@ -209,7 +210,7 @@ impl PiiRedactor for HttpPiiRedactor {
                     response.texts.len()
                 )
             }
-            Err(error) => error.to_string(),
+            Err(error) => service_failure(&error),
         };
         if self.fail_closed {
             return Err(LlmError::PiiBlocked(format!(
@@ -218,9 +219,25 @@ impl PiiRedactor for HttpPiiRedactor {
         }
         // Fail-open (the default): the hard block lives at the control-plane input gate; a flaky
         // redaction service must not abort an otherwise-valid run.
-        eprintln!("[pii] redaction service error, passing text through: {failure}");
+        eprintln!("{}", fail_open_line(&failure));
         Ok(request)
     }
+}
+
+/// Why the redaction service failed: the status only, or a fixed reason. reqwest's error text
+/// names the service URL, so it is never used.
+fn service_failure(error: &reqwest::Error) -> String {
+    match error.status() {
+        Some(status) => format!("redaction service returned {status}"),
+        // reqwest reports a body cut short as a decode error too.
+        None if error.is_decode() => NO_JSON_RESPONSE.to_owned(),
+        None => send_failure(error).to_owned(),
+    }
+}
+
+/// The line fail-open logs before it passes the text through.
+fn fail_open_line(failure: &str) -> String {
+    format!("[pii] redaction service error, passing text through: {failure}")
 }
 
 /// Every text a request sends, in a fixed order: the system prompt, then per message its
@@ -514,5 +531,76 @@ mod tests {
             server.join().unwrap(),
             serde_json::json!({ "texts": ["hi"] })
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_redaction_service_reports_a_fixed_message_without_the_url() {
+        use crate::http::{assert_fixed_error, refused_base_url, serve_cut_short, serve_once};
+
+        let blocked = "blocked by PII policy: PII redaction unavailable and \
+                       AILU_PII_REDACTOR_FAIL_CLOSED is set";
+        let request = || request_with(vec![LlmMessage::text("user", "hi")], None);
+
+        let refused = HttpPiiRedactor::new(refused_base_url(), None).with_fail_closed(true);
+        let error = refused.redact_request(request()).await.unwrap_err();
+        assert_fixed_error(
+            &error,
+            &format!("{blocked}: no complete response (network error or timeout)"),
+        );
+        // Fail-open: the same failure lets the text through unchanged. It only reaches the
+        // log, as the same fixed reason the fail-closed error carries above.
+        let fail_open = HttpPiiRedactor::new(refused_base_url(), None);
+        assert_eq!(fail_open.redact_request(request()).await, Ok(request()));
+
+        let (base_url, server) = serve_cut_short(1);
+        let cut = HttpPiiRedactor::new(base_url, None).with_fail_closed(true);
+        let error = cut.redact_request(request()).await.unwrap_err();
+        server.join().expect("server");
+        assert_fixed_error(&error, &format!("{blocked}: no complete JSON response"));
+
+        let (base_url, server) = serve_once("500 Internal Server Error", "{}");
+        let failing =
+            HttpPiiRedactor::new(format!("{base_url}/url-marker"), None).with_fail_closed(true);
+        let error = failing.redact_request(request()).await.unwrap_err();
+        server.join().expect("server");
+        assert_fixed_error(
+            &error,
+            &format!("{blocked}: redaction service returned 500 Internal Server Error"),
+        );
+    }
+
+    #[tokio::test]
+    async fn an_invalid_redaction_url_reports_a_fixed_message_without_the_url() {
+        use crate::http::{assert_fixed_error, URL_MARKER};
+
+        let redactor = HttpPiiRedactor::new(URL_MARKER.to_owned(), None).with_fail_closed(true);
+        let error = redactor
+            .redact_request(request_with(vec![LlmMessage::text("user", "hi")], None))
+            .await
+            .unwrap_err();
+        assert_fixed_error(
+            &error,
+            "blocked by PII policy: PII redaction unavailable and \
+             AILU_PII_REDACTOR_FAIL_CLOSED is set: invalid request (URL or header)",
+        );
+    }
+
+    /// The fail-open log line carries the fixed reason, never the service URL.
+    #[tokio::test]
+    async fn the_fail_open_log_line_does_not_name_the_url() {
+        use crate::http::{refused_base_url, URL_MARKER};
+
+        let error = crate::http::http_client()
+            .post(refused_base_url())
+            .send()
+            .await
+            .unwrap_err();
+        let line = fail_open_line(&service_failure(&error));
+        assert_eq!(
+            line,
+            "[pii] redaction service error, passing text through: \
+             no complete response (network error or timeout)"
+        );
+        assert!(!line.contains(URL_MARKER), "{line}");
     }
 }

@@ -126,6 +126,7 @@ export type { PrebuiltOptions, RagAnswererOptions } from "./prebuilt-agents.js";
 export {
   createEmbeddings,
   MissingEmbeddingsKeyError,
+  EmbeddingsTransportError,
   EmbeddingsResponseError
 } from "./embeddings.js";
 export type {
@@ -352,6 +353,8 @@ export {
   MockLLMProviderAdapter,
   AnthropicProviderAdapter,
   OpenAICompatibleProviderAdapter,
+  LLMProviderError,
+  LLMInvalidApiKeyError,
   InMemoryPromptRegistry,
   ModelPolicy,
   MODEL_TIERS,

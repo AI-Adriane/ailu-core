@@ -30,6 +30,7 @@ use serde_json::{json, Map, Value};
 
 use crate::error::LlmError;
 use crate::gateway::{LlmProviderAdapter, TokenSink};
+use crate::http::{send_failure, NO_JSON_RESPONSE, NO_RESPONSE};
 use crate::sse::SseDecoder;
 use crate::types::{
     ContentBlock, LlmProvider, LlmRequest, LlmResponse, LlmToolCall, LlmUsage, ResponseFormat,
@@ -926,7 +927,10 @@ impl OpenAiCompatiblePort for HttpPort {
             }
         }
         let response = builder.json(&body).send().await.map_err(|err| {
-            LlmError::Provider(format!("mistral conversations request failed: {err}"))
+            LlmError::Provider(format!(
+                "mistral conversations request failed: {}",
+                send_failure(&err)
+            ))
         })?;
         let status = response.status();
         if !status.is_success() {
@@ -935,9 +939,9 @@ impl OpenAiCompatiblePort for HttpPort {
                 "mistral conversations returned {status}"
             )));
         }
-        response.json::<Value>().await.map_err(|err| {
+        response.json::<Value>().await.map_err(|_| {
             LlmError::Provider(format!(
-                "mistral conversations response decode failed: {err}"
+                "mistral conversations response decode failed: {NO_JSON_RESPONSE}"
             ))
         })
     }
@@ -955,7 +959,10 @@ impl OpenAiCompatiblePort for HttpPort {
         }
 
         let response = builder.json(&body).send().await.map_err(|err| {
-            LlmError::Provider(format!("openai-compatible request failed: {err}"))
+            LlmError::Provider(format!(
+                "openai-compatible request failed: {}",
+                send_failure(&err)
+            ))
         })?;
 
         let status = response.status();
@@ -966,8 +973,10 @@ impl OpenAiCompatiblePort for HttpPort {
             )));
         }
 
-        response.json::<Value>().await.map_err(|err| {
-            LlmError::Provider(format!("openai-compatible response decode failed: {err}"))
+        response.json::<Value>().await.map_err(|_| {
+            LlmError::Provider(format!(
+                "openai-compatible response decode failed: {NO_JSON_RESPONSE}"
+            ))
         })
     }
 
@@ -988,7 +997,10 @@ impl OpenAiCompatiblePort for HttpPort {
         }
 
         let response = builder.json(&body).send().await.map_err(|err| {
-            LlmError::Provider(format!("openai-compatible stream request failed: {err}"))
+            LlmError::Provider(format!(
+                "openai-compatible stream request failed: {}",
+                send_failure(&err)
+            ))
         })?;
 
         let status = response.status();
@@ -1003,8 +1015,10 @@ impl OpenAiCompatiblePort for HttpPort {
         let mut accumulator = OpenAiStreamAccumulator::default();
         let mut stream = response.bytes_stream();
         while let Some(chunk) = stream.next().await {
-            let bytes = chunk.map_err(|err| {
-                LlmError::Provider(format!("openai-compatible stream read failed: {err}"))
+            let bytes = chunk.map_err(|_| {
+                LlmError::Provider(format!(
+                    "openai-compatible stream read failed: {NO_RESPONSE}"
+                ))
             })?;
             for payload in decoder.push_bytes(&bytes) {
                 if let Some(delta) = accumulator.push_event(&payload) {
@@ -2057,5 +2071,65 @@ mod tests {
             };
             assert_eq!(result.unwrap_err().to_string(), expected, "{call}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_failed_transport_reports_a_fixed_message_without_the_url() {
+        use crate::http::{assert_fixed_error, refused_base_url, serve_cut_short};
+
+        let refused = HttpPort::new(refused_base_url(), Some("sk-test".to_owned()));
+        let error = refused.send(json!({})).await.unwrap_err();
+        assert_fixed_error(&error, "provider error: openai-compatible request failed: no complete response (network error or timeout)");
+        let error = refused.send_stream(json!({}), &|_| {}).await.unwrap_err();
+        assert_fixed_error(
+            &error,
+            "provider error: openai-compatible stream request failed: no complete response (network error or timeout)",
+        );
+        let error = refused.send_conversation(json!({})).await.unwrap_err();
+        assert_fixed_error(
+            &error,
+            "provider error: mistral conversations request failed: no complete response (network error or timeout)",
+        );
+
+        let (base_url, server) = serve_cut_short(3);
+        let cut = HttpPort::new(base_url, Some("sk-test".to_owned()));
+        let error = cut.send(json!({})).await.unwrap_err();
+        assert_fixed_error(
+            &error,
+            "provider error: openai-compatible response decode failed: no complete JSON response",
+        );
+        let error = cut.send_stream(json!({}), &|_| {}).await.unwrap_err();
+        assert_fixed_error(
+            &error,
+            "provider error: openai-compatible stream read failed: no complete response (network error or timeout)",
+        );
+        let error = cut.send_conversation(json!({})).await.unwrap_err();
+        assert_fixed_error(
+            &error,
+            "provider error: mistral conversations response decode failed: no complete JSON response",
+        );
+        server.join().expect("server");
+    }
+
+    #[tokio::test]
+    async fn an_invalid_request_reports_a_fixed_message_without_the_url() {
+        use crate::http::{assert_fixed_error, URL_MARKER};
+
+        let port = HttpPort::new(URL_MARKER, Some("sk-test".to_owned()));
+        let error = port.send(json!({})).await.unwrap_err();
+        assert_fixed_error(
+            &error,
+            "provider error: openai-compatible request failed: invalid request (URL or header)",
+        );
+        let error = port.send_stream(json!({}), &|_| {}).await.unwrap_err();
+        assert_fixed_error(
+            &error,
+            "provider error: openai-compatible stream request failed: invalid request (URL or header)",
+        );
+        let error = port.send_conversation(json!({})).await.unwrap_err();
+        assert_fixed_error(
+            &error,
+            "provider error: mistral conversations request failed: invalid request (URL or header)",
+        );
     }
 }

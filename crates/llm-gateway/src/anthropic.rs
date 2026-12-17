@@ -32,6 +32,7 @@ use serde_json::{json, Map, Value};
 
 use crate::error::LlmError;
 use crate::gateway::{LlmProviderAdapter, TokenSink};
+use crate::http::{send_failure, NO_JSON_RESPONSE, NO_RESPONSE};
 use crate::sse::SseDecoder;
 use crate::types::{
     ContentBlock, LlmProvider, LlmRequest, LlmResponse, LlmToolCall, LlmUsage, MediaSource,
@@ -955,7 +956,9 @@ impl AnthropicPort for HttpAnthropicPort {
             .json(&body)
             .send()
             .await
-            .map_err(|err| LlmError::Provider(format!("anthropic request failed: {err}")))?;
+            .map_err(|err| {
+                LlmError::Provider(format!("anthropic request failed: {}", send_failure(&err)))
+            })?;
 
         let status = response.status();
         if !status.is_success() {
@@ -963,10 +966,11 @@ impl AnthropicPort for HttpAnthropicPort {
             return Err(LlmError::Provider(format!("anthropic returned {status}")));
         }
 
-        response
-            .json::<AnthropicRawResponse>()
-            .await
-            .map_err(|err| LlmError::Provider(format!("anthropic response decode failed: {err}")))
+        response.json::<AnthropicRawResponse>().await.map_err(|_| {
+            LlmError::Provider(format!(
+                "anthropic response decode failed: {NO_JSON_RESPONSE}"
+            ))
+        })
     }
 
     /// Real SSE over `POST /v1/messages` with `"stream": true`. Consumes the byte stream,
@@ -992,7 +996,12 @@ impl AnthropicPort for HttpAnthropicPort {
             .json(&body)
             .send()
             .await
-            .map_err(|err| LlmError::Provider(format!("anthropic stream request failed: {err}")))?;
+            .map_err(|err| {
+                LlmError::Provider(format!(
+                    "anthropic stream request failed: {}",
+                    send_failure(&err)
+                ))
+            })?;
 
         let status = response.status();
         if !status.is_success() {
@@ -1004,8 +1013,8 @@ impl AnthropicPort for HttpAnthropicPort {
         let mut accumulator = AnthropicStreamAccumulator::default();
         let mut stream = response.bytes_stream();
         while let Some(chunk) = stream.next().await {
-            let bytes = chunk.map_err(|err| {
-                LlmError::Provider(format!("anthropic stream read failed: {err}"))
+            let bytes = chunk.map_err(|_| {
+                LlmError::Provider(format!("anthropic stream read failed: {NO_RESPONSE}"))
             })?;
             for payload in decoder.push_bytes(&bytes) {
                 if let Some(delta) = accumulator.push_event(&payload) {
@@ -1880,6 +1889,63 @@ mod tests {
                 result.unwrap_err().to_string(),
                 "provider error: anthropic returned 401 Unauthorized",
                 "stream: {stream}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_transport_reports_a_fixed_message_without_the_url() {
+        use crate::http::{assert_fixed_error, refused_base_url, serve_cut_short};
+
+        let params: AnthropicCreateParams =
+            serde_json::from_value(json!({ "model": "m", "maxTokens": 1, "messages": [] }))
+                .expect("params");
+        let refused = HttpAnthropicPort::with_base_url("sk-test", refused_base_url());
+        let error = refused.create(params.clone()).await.unwrap_err();
+        assert_fixed_error(&error, "provider error: anthropic request failed: no complete response (network error or timeout)");
+        let error = refused
+            .create_stream(params.clone(), &|_| {})
+            .await
+            .unwrap_err();
+        assert_fixed_error(&error, "provider error: anthropic stream request failed: no complete response (network error or timeout)");
+
+        let (base_url, server) = serve_cut_short(2);
+        let cut = HttpAnthropicPort::with_base_url("sk-test", base_url);
+        let error = cut.create(params.clone()).await.unwrap_err();
+        assert_fixed_error(
+            &error,
+            "provider error: anthropic response decode failed: no complete JSON response",
+        );
+        let error = cut.create_stream(params, &|_| {}).await.unwrap_err();
+        assert_fixed_error(&error, "provider error: anthropic stream read failed: no complete response (network error or timeout)");
+        server.join().expect("server");
+    }
+
+    /// A request that cannot be built (a base URL without a scheme, a key that is not a valid
+    /// header value) is a configuration error, not a network one, and names neither.
+    #[tokio::test]
+    async fn an_invalid_request_reports_a_fixed_message_without_the_url() {
+        use crate::http::{assert_fixed_error, URL_MARKER};
+
+        let params: AnthropicCreateParams =
+            serde_json::from_value(json!({ "model": "m", "maxTokens": 1, "messages": [] }))
+                .expect("params");
+        for port in [
+            HttpAnthropicPort::with_base_url("sk-test", URL_MARKER),
+            HttpAnthropicPort::with_base_url("sk-test\n", "http://127.0.0.1:9/url-marker"),
+        ] {
+            let error = port.create(params.clone()).await.unwrap_err();
+            assert_fixed_error(
+                &error,
+                "provider error: anthropic request failed: invalid request (URL or header)",
+            );
+            let error = port
+                .create_stream(params.clone(), &|_| {})
+                .await
+                .unwrap_err();
+            assert_fixed_error(
+                &error,
+                "provider error: anthropic stream request failed: invalid request (URL or header)",
             );
         }
     }
