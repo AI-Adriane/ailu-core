@@ -15,6 +15,21 @@ All notable changes to the Ailu engine are documented here. The project follows
   response now fails with the HTTP status only (`malformed embeddings response: status 401`).
   The error no longer includes the response body, which can echo the API key or the texts sent.
   TypeScript gets the same change separately.
+- The Rust chat adapters (Anthropic, Gemini, OpenAI-compatible and Mistral conversations,
+  streamed or not) now fail a non-2xx response with the provider and the HTTP status only
+  (`provider error: anthropic returned 401 Unauthorized`). The error no longer includes the
+  response body, which can echo the API key or the prompt. Graph runs, the Python `llm_complete`
+  and the N-API `llmComplete` binding all get the shorter message. TypeScript gets the same
+  change separately: the deprecated `OpenAICompatibleProviderAdapter` still keeps the body in
+  `LLMProviderError.body`.
+- Input that does not match the expected JSON now fails without the value received, which could
+  be a prompt, a text or an API key passed in the wrong place. For the LLM request of Python
+  `llm_complete` and the N-API `llmComplete` binding, and for the embeddings options of Python
+  `create_embeddings` and the N-API `engineEmbed` and `engineEmbeddingsBody` bindings, the error
+  gives the field name and the expected type (``invalid LLM request JSON: field `messages`:
+  expected struct LlmMessage``). For the provider keys and the embeddings texts, it gives the
+  expected type only (`invalid texts JSON: expected a sequence`). Syntax errors and missing
+  fields keep serde's message, which holds only a position or a field name.
 
 ### Fixed
 
