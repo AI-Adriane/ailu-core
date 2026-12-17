@@ -188,6 +188,17 @@ describe("validateGraph", () => {
     ).toBe(true);
   });
 
+  it("does not report a channel named condition as a condition format error", () => {
+    const graph = createValidGraph();
+    graph.channels = { condition: { type: "", reducer: "replace" } };
+
+    const errors = validateGraph(graph);
+
+    expect(
+      errors.some((error) => error.code === GRAPH_VALIDATION_ERROR_CODES.INVALID_CONDITION_FORMAT)
+    ).toBe(false);
+  });
+
   it("returns error when subgraph node misses subgraphId", () => {
     const graph = createValidGraph();
     const firstNode = graph.nodes[0];
