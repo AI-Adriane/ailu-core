@@ -11,14 +11,25 @@ All notable changes to the Ailu engine are documented here. The project follows
   `embed(texts, signal?)`. Aborting it cancels that request and rejects the promise with
   `signal.reason`. Python's synchronous `Embeddings.embed(texts)` uses the Rust transport,
   which has no parameter for cancelling an individual request.
+- `EmbeddingsTransport` takes the signal as an optional second argument. A custom transport
+  must pass it to its request, or aborting only takes effect once that request settles.
+  `embed()` called without a signal still calls the transport with the body alone.
+- `@ailu-ai/graph-sdk` exports `EmbeddingsTransportError`.
 
 ### Changed
 
+- When the default TypeScript embeddings transport fails before a response (DNS, refused
+  connection, TLS or a refused redirect), `embed()` now rejects with `EmbeddingsTransportError`
+  instead of the `TypeError` thrown by `fetch`. The error has a fixed message and no `cause`,
+  so it no longer exposes the URL or the original error, and the failure kind cannot be told
+  apart.
 - The default TypeScript embeddings transport now refuses redirects. If `baseUrl` redirects,
   even from HTTP to HTTPS, `embed()` rejects with `EmbeddingsTransportError`. Set `baseUrl`
   to the final URL.
 - For HTTP errors, `EmbeddingsResponseError` now reports only the status code. The response
-  body could contain credentials or input text.
+  body could contain credentials or input text. A successful response whose body is not valid
+  JSON now fails with `EmbeddingsResponseError` (`invalid JSON`) instead of a `SyntaxError`
+  that could quote the body.
 
 ## 2.13.0 — 2026-12-17
 
