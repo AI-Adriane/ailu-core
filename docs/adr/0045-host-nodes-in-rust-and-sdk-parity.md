@@ -862,7 +862,11 @@ implementation of the runtime.
 | M2     | D3.1–D3.2 (approvals and spec assembly in Rust) + Python `run_catalog_graph` + D2.4 (C ABI cancellation)                                                                               | 2.3.0                             |
 | M3     | D3.3–D3.4 (one attestation; verify-replay, explain)                                                                                                                                    | 2.4.0                             |
 | M4     | Python at the TypeScript level for the rest: graph builder, token streaming, `llm_complete`, durable helpers (`sleepUntil`, `waitForSignal`), embeddings and vector store              | 2.5.0                             |
-| M5     | D4 — retire the deprecated fallbacks                                                                                                                                                   | 3.0.0 (breaking)                  |
+| M5     | D4 — retire the deprecated fallbacks                                                                                                                                                   | 4.0.0 (breaking)                  |
+
+**Amended by the owner on 2026-12-17 (decision 1631):** M5 moves from 3.0.0 to **4.0.0**. 3.0.0
+already carries breaking validation and error changes (see the [CHANGELOG](../../CHANGELOG.md)),
+so it keeps the deprecated TypeScript adapters to limit the migration.
 
 Two items of D2 move from M1 to M2, decided at acceptance:
 
