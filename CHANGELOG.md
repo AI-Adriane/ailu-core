@@ -53,6 +53,8 @@ All notable changes to the Ailu engine are documented here. The project follows
   JSON now fails with `EmbeddingsResponseError` (`invalid JSON`) instead of a `SyntaxError`
   that could quote the body. This is the TypeScript change the 2.13.0 notes announced for
   2.14.0; it ships in 3.0.0.
+- In Rust, Python and the N-API `engineEmbed` binding, an embeddings call that fails before a
+  response now reports a fixed message without the request URL, as TypeScript does.
 
 ## 2.13.0 — 2026-12-17
 
