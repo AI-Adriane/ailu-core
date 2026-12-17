@@ -7,6 +7,24 @@ All notable changes to the Ailu engine are documented here. The project follows
 
 ### Breaking
 
+- Rust graph validation now rejects cycles without `recursionLimit`, subgraph nodes without
+  `subgraphId`, `fanOut` references to missing nodes in `parallelTo` or `joinAt`, and empty or
+  whitespace-only conditions on any edge. Graphs that passed validation before may now fail.
+  Error messages have changed to match TypeScript, and one edge can produce multiple errors.
+  Every entry point that validates on the engine applies these rules: `validate_graph`
+  (N-API `validateGraphJson`, Python `ailu.validate_graph`, C ABI `ailu_validate_graph_json`),
+  `compile_graph_yaml` (N-API `compileGraphYamlJson`, Python `ailu.compile_graph_yaml`, C ABI
+  `ailu_compile_graph_yaml_json`, the `sdks/` bindings over the C ABI, and the Rust `ailu` CLI),
+  Python `GraphBuilder.compile()`, and `createGraph(...).compile()` and `safeCompile()` in
+  `@ailu-ai/graph-sdk` when the native addon is loaded.
+- `compile_graph_yaml`, Python `GraphBuilder.compile()`, and TypeScript `createGraph(...).compile()`
+  and `safeCompile()` with the native addon now fail on a cyclic graph without `recursionLimit`.
+  The YAML compiler used to return such a graph with the `CycleWithoutRecursionLimit` warning,
+  and the two builders accepted it. Without the addon, the TypeScript fallback already rejected
+  it. Set `recursionLimit` in the YAML or in `createGraph`, or `recursion_limit` in
+  `create_graph`. SDK gap: TypeScript `compileGraphFile` (exported by `@ailu-ai/graph-ailu` and
+  `@ailu-ai/graph-sdk`, and used by the TypeScript CLI) does not run the structural validation,
+  so it still returns the graph with the warning. No release is scheduled yet to align it.
 - No TypeScript chat error carries the response body anymore. The deprecated
   `OpenAICompatibleProviderAdapter` no longer keeps the response body and `AnthropicProviderAdapter`
   no longer rethrows the SDK error: for a non-2xx response, an error event in a stream or a

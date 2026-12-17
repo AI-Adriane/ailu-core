@@ -51,7 +51,7 @@ ailu.validate_graph({            # -> list[dict] of validation errors ([] if sou
     "edges": [{"id": "e1", "from": "a", "to": "ghost", "type": "default"}],
     "entryNodeId": "a",
 })
-# [{'code': 'INVALID_EDGE_REFERENCE', 'message': "Edge 'e1' references unknown node 'ghost'.", 'path': ['e1']}]
+# [{'code': 'INVALID_EDGE_REFERENCE', 'message': "Edge 'e1' references unknown target node 'ghost'.", 'path': ['e1']}]
 
 ailu.compile_graph_yaml("""    # -> dict (a compiled GraphDefinition)
 id: g
