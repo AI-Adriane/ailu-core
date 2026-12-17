@@ -37,6 +37,58 @@ pub fn http_client() -> reqwest::Client {
         .expect("static HTTP client configuration is valid")
 }
 
+/// A one-shot local HTTP server for the adapters' tests: reads one request (headers, then
+/// `content-length` bytes of body), answers it with `status` and `body`, and hands back the
+/// request it read. Returns `http://127.0.0.1:<port>` and the server thread.
+#[cfg(test)]
+pub(crate) fn serve_once(
+    status: &'static str,
+    body: &'static str,
+) -> (String, std::thread::JoinHandle<String>) {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let address = listener.local_addr().expect("addr");
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut request = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        loop {
+            let text = String::from_utf8_lossy(&request);
+            if let Some(end) = text.find("\r\n\r\n") {
+                let length = text[..end]
+                    .lines()
+                    .find_map(|line| {
+                        let line = line.to_ascii_lowercase();
+                        line.strip_prefix("content-length:")
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                if request.len() >= end + 4 + length {
+                    break;
+                }
+            }
+            let read = stream.read(&mut buffer).expect("read");
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&buffer[..read]);
+        }
+        let _ = write!(
+            stream,
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        String::from_utf8_lossy(&request).into_owned()
+    });
+    (format!("http://{address}"), server)
+}
+
+/// A provider error body that echoes the key it was sent, for the non-2xx tests.
+#[cfg(test)]
+pub(crate) const ECHOED_KEY_BODY: &str =
+    r#"{"error":{"message":"invalid key sk-fake-echoed","input":"secret text"}}"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;

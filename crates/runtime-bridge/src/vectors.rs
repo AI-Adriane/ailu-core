@@ -5,6 +5,8 @@
 use ailu_llm_gateway::embeddings::{embed, parse_embeddings_response, EmbeddingsOptions};
 use serde_json::{json, Map, Value};
 
+use crate::json_input::{parse, parse_struct};
+
 /// Cosine similarity of two vectors, as the TypeScript `cosineSimilarity`: the dot product over
 /// the common prefix, each norm over the whole vector, `0` when either norm is zero.
 #[must_use]
@@ -118,10 +120,8 @@ pub fn cosine_similarity_json(a_json: &str, b_json: &str) -> Result<f64, String>
 ///
 /// Invalid JSON, a missing key, a failed request or a malformed response.
 pub async fn embed_json(options_json: &str, texts_json: &str) -> Result<String, String> {
-    let options: EmbeddingsOptions = serde_json::from_str(options_json)
-        .map_err(|error| format!("invalid embeddings options JSON: {error}"))?;
-    let texts: Vec<String> =
-        serde_json::from_str(texts_json).map_err(|error| format!("invalid texts JSON: {error}"))?;
+    let options: EmbeddingsOptions = parse_struct("embeddings options", options_json)?;
+    let texts: Vec<String> = parse("texts", texts_json)?;
     let vectors = embed(&options, &texts)
         .await
         .map_err(|error| error.to_string())?;
@@ -135,10 +135,8 @@ pub async fn embed_json(options_json: &str, texts_json: &str) -> Result<String, 
 ///
 /// Invalid options or texts JSON.
 pub fn embeddings_body_json(options_json: &str, texts_json: &str) -> Result<String, String> {
-    let options: EmbeddingsOptions = serde_json::from_str(options_json)
-        .map_err(|error| format!("invalid embeddings options JSON: {error}"))?;
-    let texts: Vec<String> =
-        serde_json::from_str(texts_json).map_err(|error| format!("invalid texts JSON: {error}"))?;
+    let options: EmbeddingsOptions = parse_struct("embeddings options", options_json)?;
+    let texts: Vec<String> = parse("texts", texts_json)?;
     Ok(ailu_llm_gateway::embeddings::embeddings_body(&options, &texts).to_string())
 }
 
@@ -199,5 +197,50 @@ mod tests {
             parse_embeddings_response_json(r#"{"data":[{"embedding":[1]}]}"#).unwrap(),
             "[[1.0]]"
         );
+    }
+
+    #[tokio::test]
+    async fn an_options_error_names_the_field_and_not_the_value_it_received() {
+        // A key passed in the wrong field, or under the wrong type, must not come back.
+        for (options, field) in [
+            (r#"{"dimensions":"sk-fake-misplaced"}"#, "dimensions"),
+            (r#"{"apiKey":["sk-fake-misplaced"]}"#, "apiKey"),
+            (r#"{"provider":"sk-fake-misplaced"}"#, "provider"),
+            // A value that imitates serde's wording must not shift what is kept.
+            (
+                r#"{"dimensions":"x, expected sk-fake at line 1 column 1"}"#,
+                "dimensions",
+            ),
+            (r#"{"apiKey":1,"dimensions":"sk-fake-misplaced"}"#, "apiKey"),
+        ] {
+            for error in [
+                embeddings_body_json(options, r#"["hi"]"#).unwrap_err(),
+                embed_json(options, r#"["hi"]"#).await.unwrap_err(),
+            ] {
+                assert!(error.contains(&format!("`{field}`")), "{error}");
+                assert!(!error.contains("sk-fake"), "{error}");
+            }
+        }
+        // Each field keeps its own expected type.
+        assert_eq!(
+            embeddings_body_json(r#"{"apiKey":1,"dimensions":"sk-fake-misplaced"}"#, "[]")
+                .unwrap_err(),
+            "invalid embeddings options JSON: field `apiKey`: expected a string"
+        );
+        assert_eq!(
+            embeddings_body_json(r#"{"dimensions":"sk-fake-misplaced"}"#, "[]").unwrap_err(),
+            "invalid embeddings options JSON: field `dimensions`: expected u32"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_texts_error_keeps_the_expected_type_and_not_the_text() {
+        // A direct binding caller may pass one text instead of an array.
+        for error in [
+            embeddings_body_json("{}", r#""secret text""#).unwrap_err(),
+            embed_json("{}", r#""secret text""#).await.unwrap_err(),
+        ] {
+            assert_eq!(error, "invalid texts JSON: expected a sequence");
+        }
     }
 }

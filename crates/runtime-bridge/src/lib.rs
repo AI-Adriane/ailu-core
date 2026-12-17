@@ -46,6 +46,7 @@ use serde_json::{json, Value};
 pub mod api_key_env;
 pub mod catalog;
 pub mod catalog_approvals;
+mod json_input;
 pub mod model_endpoint;
 pub mod node_journal;
 mod protected_persistence;
@@ -2160,10 +2161,9 @@ pub async fn llm_complete_json(
     request_json: &str,
     provider_keys_json: &str,
 ) -> BridgeResult<String> {
-    let request: ailu_llm_gateway::LlmRequest = serde_json::from_str(request_json)
-        .map_err(|error| format!("invalid LLM request JSON: {error}"))?;
-    let keys: BTreeMap<String, String> = serde_json::from_str(provider_keys_json)
-        .map_err(|error| format!("invalid provider keys JSON: {error}"))?;
+    let request: ailu_llm_gateway::LlmRequest =
+        json_input::parse_struct("LLM request", request_json)?;
+    let keys: BTreeMap<String, String> = json_input::parse("provider keys", provider_keys_json)?;
     let model = if request.model.is_empty() {
         None
     } else {
@@ -7471,5 +7471,27 @@ mod tests {
             error.contains("replay journal has no recorded response"),
             "{result}"
         );
+    }
+
+    #[tokio::test]
+    async fn an_llm_request_error_names_the_field_and_not_the_value_it_received() {
+        // A prompt (or a key) under the wrong type must not come back in the error.
+        let error = llm_complete_json(
+            r#"{"provider":"anthropic","model":"","messages":["secret text"]}"#,
+            "{}",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "invalid LLM request JSON: field `messages`: expected struct LlmMessage"
+        );
+        let error = llm_complete_json(
+            r#"{"provider":"anthropic","model":"","messages":[]}"#,
+            r#""sk-fake-misplaced""#,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, "invalid provider keys JSON: expected a map");
     }
 }
