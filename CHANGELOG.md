@@ -31,6 +31,9 @@ All notable changes to the Ailu engine are documented here. The project follows
   TypeScript CLI's `compile`, `validate`, `run` and `diff` reject the file. Duplicate node or edge
   IDs and a `conditional` edge without `condition` fail the same way, as they already did in Rust
   `compile_graph_yaml`. Set `recursionLimit` in the YAML for a graph that loops on purpose.
+- The TypeScript CLI's `run` now exits with code 1 when compilation rejects the file, after printing
+  the diagnostics. It used to exit with 0 without running the graph. With `--watch`, it still
+  exits with 0 and keeps watching.
 
 ### Fixed
 
