@@ -21,17 +21,15 @@ export class LLMValidationError extends Error {
 }
 
 /**
- * A provider returned a non-2xx HTTP response. Carries the status and the raw response
- * body so callers can surface the upstream error verbatim instead of a bare throw.
+ * A provider returned a non-2xx HTTP response. Carries the status only: the response body
+ * can echo the API key or the prompt.
  */
 export class LLMProviderError extends Error {
   public readonly status: number;
-  public readonly body: string;
 
-  public constructor(status: number, body: string) {
+  public constructor(status: number) {
     super(`LLM provider request failed with status ${status}.`);
     this.name = "LLMProviderError";
     this.status = status;
-    this.body = body;
   }
 }

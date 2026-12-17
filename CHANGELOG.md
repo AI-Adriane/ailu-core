@@ -25,6 +25,13 @@ All notable changes to the Ailu engine are documented here. The project follows
   `create_graph`. SDK gap: TypeScript `compileGraphFile` (exported by `@ailu-ai/graph-ailu` and
   `@ailu-ai/graph-sdk`, and used by the TypeScript CLI) does not run the structural validation,
   so it still returns the graph with the warning. No release is scheduled yet to align it.
+- No TypeScript chat error carries the response body anymore. The deprecated
+  `OpenAICompatibleProviderAdapter` no longer keeps the response body and `AnthropicProviderAdapter`
+  no longer rethrows the SDK error: for a non-2xx response, an error event in a stream or a
+  response that is not valid JSON, both throw `LLMProviderError`, which carries the status only.
+  Its constructor now takes the status alone. Any other error from the Anthropic SDK is replaced by
+  `LLM provider request failed.`, except aborts and connection errors, which keep their type
+  without their cause.
 
 ### Added
 

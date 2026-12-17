@@ -1,4 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { inspect } from "node:util";
+
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   buildRequestBody,
@@ -251,7 +253,7 @@ describe("OpenAICompatibleProviderAdapter", () => {
   it("throws LLMProviderError with status when the port reports a non-2xx", async () => {
     const port: OpenAICompatibleTransportPort = {
       async send() {
-        throw new LLMProviderError(401, '{"error":"unauthorized"}');
+        throw new LLMProviderError(401);
       }
     };
     const adapter = new OpenAICompatibleProviderAdapter({
@@ -262,8 +264,74 @@ describe("OpenAICompatibleProviderAdapter", () => {
 
     await expect(adapter.complete(baseRequest())).rejects.toMatchObject({
       name: "LLMProviderError",
-      status: 401,
-      body: '{"error":"unauthorized"}'
+      status: 401
+    });
+  });
+
+  describe("default fetch port", () => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    it("keeps only the status of a non-2xx response", async () => {
+      const marker = "synthetic-upstream-body";
+      vi.stubGlobal("fetch", async () => new Response(marker, { status: 401 }));
+      const adapter = new OpenAICompatibleProviderAdapter({
+        baseUrl: "https://provider.invalid/v1",
+        defaultModel: "mistral-small-latest"
+      });
+
+      const error: unknown = await adapter.complete(baseRequest()).catch((e: unknown) => e);
+
+      expect(error).toBeInstanceOf(LLMProviderError);
+      expect(error).toHaveProperty("status", 401);
+      expect(error).not.toHaveProperty("body");
+      // JSON.stringify skips message, cause and non-enumerable properties.
+      const e = error as LLMProviderError;
+      const deep = { showHidden: true, depth: null };
+      const surfaces = [
+        String(e),
+        e.message,
+        inspect(e.cause, deep),
+        ...Object.getOwnPropertyNames(e).map((key) => inspect(Reflect.get(e, key), deep))
+      ];
+      for (const surface of surfaces) {
+        expect(surface).not.toContain(marker);
+      }
+    });
+
+    it("keeps only the status of a 2xx response that is not JSON", async () => {
+      const marker = "synthetic-upstream-body";
+      vi.stubGlobal("fetch", async () => new Response(marker, { status: 200 }));
+      const adapter = new OpenAICompatibleProviderAdapter({
+        baseUrl: "https://provider.invalid/v1",
+        defaultModel: "mistral-small-latest"
+      });
+
+      const error: unknown = await adapter.complete(baseRequest()).catch((e: unknown) => e);
+
+      // A JSON.parse error quotes only the first characters of the body.
+      expect(inspect(error, { showHidden: true, depth: null })).not.toContain(marker.slice(0, 9));
+      expect(error).toBeInstanceOf(LLMProviderError);
+      expect(error).toHaveProperty("status", 200);
+    });
+
+    it("cancels the unread body of a non-2xx response", async () => {
+      let cancelled = false;
+      const body = new ReadableStream({
+        cancel() {
+          cancelled = true;
+        }
+      });
+      vi.stubGlobal("fetch", async () => new Response(body, { status: 401 }));
+      const adapter = new OpenAICompatibleProviderAdapter({
+        baseUrl: "https://provider.invalid/v1",
+        defaultModel: "mistral-small-latest"
+      });
+
+      await expect(adapter.complete(baseRequest())).rejects.toBeInstanceOf(LLMProviderError);
+
+      expect(cancelled).toBe(true);
     });
   });
 
