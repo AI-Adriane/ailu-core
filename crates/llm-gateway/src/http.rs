@@ -37,51 +37,121 @@ pub fn http_client() -> reqwest::Client {
         .expect("static HTTP client configuration is valid")
 }
 
-/// A one-shot local HTTP server for the adapters' tests: reads one request (headers, then
-/// `content-length` bytes of body), answers it with `status` and `body`, and hands back the
-/// request it read. Returns `http://127.0.0.1:<port>` and the server thread.
+/// Fixed failure reasons for a call that got no usable response: reqwest's error text names the
+/// request URL, so it is never passed on. (reqwest reports a body cut short as a decode error,
+/// so a failed JSON read cannot tell a broken connection from an unexpected body.)
+pub(crate) const NO_RESPONSE: &str = "no complete response (network error or timeout)";
+pub(crate) const NO_JSON_RESPONSE: &str = "no complete JSON response";
+pub(crate) const INVALID_REQUEST: &str = "invalid request (URL or header)";
+
+/// Why `send()` failed, as a fixed reason. A request that cannot be built (a URL without a
+/// scheme, a key that is not a valid header value) is a configuration error, not a network one.
+pub(crate) fn send_failure(error: &reqwest::Error) -> &'static str {
+    if error.is_builder() {
+        INVALID_REQUEST
+    } else {
+        NO_RESPONSE
+    }
+}
+
+/// Reads one request (headers, then `content-length` bytes of body) and returns it.
+#[cfg(test)]
+fn read_request(stream: &mut std::net::TcpStream) -> String {
+    use std::io::Read;
+
+    let mut request = Vec::new();
+    let mut buffer = [0_u8; 4096];
+    loop {
+        let text = String::from_utf8_lossy(&request);
+        if let Some(end) = text.find("\r\n\r\n") {
+            let length = text[..end]
+                .lines()
+                .find_map(|line| {
+                    let line = line.to_ascii_lowercase();
+                    line.strip_prefix("content-length:")
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            if request.len() >= end + 4 + length {
+                break;
+            }
+        }
+        let read = stream.read(&mut buffer).expect("read");
+        if read == 0 {
+            break;
+        }
+        request.extend_from_slice(&buffer[..read]);
+    }
+    String::from_utf8_lossy(&request).into_owned()
+}
+
+/// A one-shot local HTTP server for the adapters' tests: reads one request, answers it with
+/// `status` and `body`, and hands back the request it read. Returns `http://127.0.0.1:<port>`
+/// and the server thread.
 #[cfg(test)]
 pub(crate) fn serve_once(
     status: &'static str,
     body: &'static str,
 ) -> (String, std::thread::JoinHandle<String>) {
-    use std::io::{Read, Write};
+    use std::io::Write;
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let address = listener.local_addr().expect("addr");
     let server = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept");
-        let mut request = Vec::new();
-        let mut buffer = [0_u8; 4096];
-        loop {
-            let text = String::from_utf8_lossy(&request);
-            if let Some(end) = text.find("\r\n\r\n") {
-                let length = text[..end]
-                    .lines()
-                    .find_map(|line| {
-                        let line = line.to_ascii_lowercase();
-                        line.strip_prefix("content-length:")
-                            .and_then(|value| value.trim().parse::<usize>().ok())
-                    })
-                    .unwrap_or(0);
-                if request.len() >= end + 4 + length {
-                    break;
-                }
-            }
-            let read = stream.read(&mut buffer).expect("read");
-            if read == 0 {
-                break;
-            }
-            request.extend_from_slice(&buffer[..read]);
-        }
+        let request = read_request(&mut stream);
         let _ = write!(
             stream,
             "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
             body.len()
         );
-        String::from_utf8_lossy(&request).into_owned()
+        request
     });
     (format!("http://{address}"), server)
+}
+
+/// The path marker the transport tests put in their URLs, to show no error carries it.
+#[cfg(test)]
+pub(crate) const URL_MARKER: &str = "url-marker";
+
+/// A base URL nothing listens on (the port is bound, then freed), so a request is refused.
+#[cfg(test)]
+pub(crate) fn refused_base_url() -> String {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("bind")
+        .local_addr()
+        .expect("addr")
+        .port();
+    format!("http://127.0.0.1:{port}/{URL_MARKER}")
+}
+
+/// A local server that answers each of `connections` requests with a 200 announcing more body
+/// than it sends, then closes: the response is cut short. Returns a base URL with the marker.
+#[cfg(test)]
+pub(crate) fn serve_cut_short(connections: usize) -> (String, std::thread::JoinHandle<()>) {
+    use std::io::Write;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let address = listener.local_addr().expect("addr");
+    let server = std::thread::spawn(move || {
+        for _ in 0..connections {
+            let (mut stream, _) = listener.accept().expect("accept");
+            read_request(&mut stream);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 100\r\n\r\ndata: {\"a\"",
+            );
+        }
+    });
+    (format!("http://{address}/{URL_MARKER}"), server)
+}
+
+/// `error` reads `expected` and carries nothing of the request URL, in `Display` or `Debug`.
+#[cfg(test)]
+pub(crate) fn assert_fixed_error(error: &crate::LlmError, expected: &str) {
+    assert_eq!(error.to_string(), expected);
+    let debug = format!("{error:?}");
+    assert!(!debug.contains(URL_MARKER), "{debug}");
+    assert!(!debug.contains("127.0.0.1"), "{debug}");
 }
 
 /// A provider error body that echoes the key it was sent, for the non-2xx tests.

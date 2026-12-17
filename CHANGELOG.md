@@ -88,6 +88,12 @@ All notable changes to the Ailu engine are documented here. The project follows
 - A stream from the deprecated TypeScript `AnthropicProviderAdapter` that is aborted while its body
   is being read now throws `APIUserAbortError`. Before this, it could end as a complete response
   with truncated text.
+- Network errors from the Rust chat providers, the cross-encoder, the PII redactor and the HTTP
+  filesystem backend no longer include the request URL: like embeddings, they now report a fixed
+  message (`provider error: anthropic request failed: no complete response (network error or
+  timeout)`). A request that cannot be built (a URL without a scheme, an invalid header value)
+  now reports `invalid request (URL or header)` there and in embeddings, and the filesystem
+  backend no longer copies any part of an unexpected response body into its errors.
 
 ## 2.13.0 — 2026-12-17
 
