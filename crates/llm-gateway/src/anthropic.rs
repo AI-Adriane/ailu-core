@@ -32,7 +32,7 @@ use serde_json::{json, Map, Value};
 
 use crate::error::LlmError;
 use crate::gateway::{LlmProviderAdapter, TokenSink};
-use crate::http::{NO_JSON_RESPONSE, NO_RESPONSE};
+use crate::http::{send_failure, NO_JSON_RESPONSE, NO_RESPONSE};
 use crate::sse::SseDecoder;
 use crate::types::{
     ContentBlock, LlmProvider, LlmRequest, LlmResponse, LlmToolCall, LlmUsage, MediaSource,
@@ -956,7 +956,9 @@ impl AnthropicPort for HttpAnthropicPort {
             .json(&body)
             .send()
             .await
-            .map_err(|_| LlmError::Provider(format!("anthropic request failed: {NO_RESPONSE}")))?;
+            .map_err(|err| {
+                LlmError::Provider(format!("anthropic request failed: {}", send_failure(&err)))
+            })?;
 
         let status = response.status();
         if !status.is_success() {
@@ -994,8 +996,11 @@ impl AnthropicPort for HttpAnthropicPort {
             .json(&body)
             .send()
             .await
-            .map_err(|_| {
-                LlmError::Provider(format!("anthropic stream request failed: {NO_RESPONSE}"))
+            .map_err(|err| {
+                LlmError::Provider(format!(
+                    "anthropic stream request failed: {}",
+                    send_failure(&err)
+                ))
             })?;
 
         let status = response.status();
@@ -1914,5 +1919,34 @@ mod tests {
         let error = cut.create_stream(params, &|_| {}).await.unwrap_err();
         assert_fixed_error(&error, "provider error: anthropic stream read failed: no complete response (network error or timeout)");
         server.join().expect("server");
+    }
+
+    /// A request that cannot be built (a base URL without a scheme, a key that is not a valid
+    /// header value) is a configuration error, not a network one, and names neither.
+    #[tokio::test]
+    async fn an_invalid_request_reports_a_fixed_message_without_the_url() {
+        use crate::http::{assert_fixed_error, URL_MARKER};
+
+        let params: AnthropicCreateParams =
+            serde_json::from_value(json!({ "model": "m", "maxTokens": 1, "messages": [] }))
+                .expect("params");
+        for port in [
+            HttpAnthropicPort::with_base_url("sk-test", URL_MARKER),
+            HttpAnthropicPort::with_base_url("sk-test\n", "http://127.0.0.1:9/url-marker"),
+        ] {
+            let error = port.create(params.clone()).await.unwrap_err();
+            assert_fixed_error(
+                &error,
+                "provider error: anthropic request failed: invalid request (URL or header)",
+            );
+            let error = port
+                .create_stream(params.clone(), &|_| {})
+                .await
+                .unwrap_err();
+            assert_fixed_error(
+                &error,
+                "provider error: anthropic stream request failed: invalid request (URL or header)",
+            );
+        }
     }
 }

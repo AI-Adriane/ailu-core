@@ -42,6 +42,17 @@ pub fn http_client() -> reqwest::Client {
 /// so a failed JSON read cannot tell a broken connection from an unexpected body.)
 pub(crate) const NO_RESPONSE: &str = "no complete response (network error or timeout)";
 pub(crate) const NO_JSON_RESPONSE: &str = "no complete JSON response";
+pub(crate) const INVALID_REQUEST: &str = "invalid request (URL or header)";
+
+/// Why `send()` failed, as a fixed reason. A request that cannot be built (a URL without a
+/// scheme, a key that is not a valid header value) is a configuration error, not a network one.
+pub(crate) fn send_failure(error: &reqwest::Error) -> &'static str {
+    if error.is_builder() {
+        INVALID_REQUEST
+    } else {
+        NO_RESPONSE
+    }
+}
 
 /// Reads one request (headers, then `content-length` bytes of body) and returns it.
 #[cfg(test)]

@@ -33,7 +33,7 @@ use serde_json::{json, Map, Value};
 
 use crate::error::LlmError;
 use crate::gateway::{LlmProviderAdapter, TokenSink};
-use crate::http::{NO_JSON_RESPONSE, NO_RESPONSE};
+use crate::http::{send_failure, NO_JSON_RESPONSE, NO_RESPONSE};
 use crate::sse::SseDecoder;
 use crate::types::{
     ContentBlock, LlmProvider, LlmRequest, LlmResponse, LlmToolCall, LlmUsage, MediaSource,
@@ -580,7 +580,9 @@ impl GeminiPort for HttpGeminiPort {
             .json(&body)
             .send()
             .await
-            .map_err(|_| LlmError::Provider(format!("gemini request failed: {NO_RESPONSE}")))?;
+            .map_err(|err| {
+                LlmError::Provider(format!("gemini request failed: {}", send_failure(&err)))
+            })?;
 
         let status = response.status();
         if !status.is_success() {
@@ -615,8 +617,11 @@ impl GeminiPort for HttpGeminiPort {
             .json(&body)
             .send()
             .await
-            .map_err(|_| {
-                LlmError::Provider(format!("gemini stream request failed: {NO_RESPONSE}"))
+            .map_err(|err| {
+                LlmError::Provider(format!(
+                    "gemini stream request failed: {}",
+                    send_failure(&err)
+                ))
             })?;
 
         let status = response.status();
@@ -1214,5 +1219,25 @@ mod tests {
             .unwrap_err();
         assert_fixed_error(&error, "provider error: gemini stream read failed: no complete response (network error or timeout)");
         server.join().expect("server");
+    }
+
+    #[tokio::test]
+    async fn an_invalid_request_reports_a_fixed_message_without_the_url() {
+        use crate::http::{assert_fixed_error, URL_MARKER};
+
+        let port = HttpGeminiPort::with_base_url("sk-test", URL_MARKER);
+        let error = port.generate("m".to_owned(), json!({})).await.unwrap_err();
+        assert_fixed_error(
+            &error,
+            "provider error: gemini request failed: invalid request (URL or header)",
+        );
+        let error = port
+            .generate_stream("m".to_owned(), json!({}), &|_| {})
+            .await
+            .unwrap_err();
+        assert_fixed_error(
+            &error,
+            "provider error: gemini stream request failed: invalid request (URL or header)",
+        );
     }
 }

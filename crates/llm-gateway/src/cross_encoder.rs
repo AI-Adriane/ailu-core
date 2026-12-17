@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::error::LlmError;
-use crate::http::{NO_JSON_RESPONSE, NO_RESPONSE};
+use crate::http::{send_failure, NO_JSON_RESPONSE};
 
 /// A candidate document to re-score against the query.
 #[derive(Clone, Debug)]
@@ -85,7 +85,9 @@ impl RerankTransport for HttpRerankTransport {
             .json(&TeiRequest { query, texts })
             .send()
             .await
-            .map_err(|_| LlmError::Provider(format!("rerank request failed: {NO_RESPONSE}")))?;
+            .map_err(|err| {
+                LlmError::Provider(format!("rerank request failed: {}", send_failure(&err)))
+            })?;
         if !response.status().is_success() {
             return Err(LlmError::Provider(format!(
                 "rerank endpoint returned {}",
@@ -258,5 +260,19 @@ mod tests {
             "provider error: rerank response parse failed: no complete JSON response",
         );
         server.join().expect("server");
+    }
+
+    #[tokio::test]
+    async fn an_invalid_request_reports_a_fixed_message_without_the_url() {
+        use crate::http::{assert_fixed_error, URL_MARKER};
+
+        let error = HttpRerankTransport::new()
+            .score(URL_MARKER, "q", &["x".to_owned()])
+            .await
+            .unwrap_err();
+        assert_fixed_error(
+            &error,
+            "provider error: rerank request failed: invalid request (URL or header)",
+        );
     }
 }

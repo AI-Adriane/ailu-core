@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::LlmError;
 use crate::gateway::LlmGateway;
-use crate::http::{NO_JSON_RESPONSE, NO_RESPONSE};
+use crate::http::{send_failure, NO_JSON_RESPONSE};
 use crate::types::{ContentBlock, LlmRequest, LlmResponse};
 
 /// Scrubs PII from an outbound request before it reaches a provider.
@@ -215,7 +215,7 @@ impl PiiRedactor for HttpPiiRedactor {
                 Some(status) => format!("redaction service returned {status}"),
                 // reqwest reports a body cut short as a decode error too.
                 None if error.is_decode() => NO_JSON_RESPONSE.to_owned(),
-                None => NO_RESPONSE.to_owned(),
+                None => send_failure(&error).to_owned(),
             },
         };
         if self.fail_closed {
@@ -537,6 +537,10 @@ mod tests {
             &error,
             &format!("{blocked}: no complete response (network error or timeout)"),
         );
+        // Fail-open: the same failure lets the text through unchanged. It only reaches the
+        // log, as the same fixed reason the fail-closed error carries above.
+        let fail_open = HttpPiiRedactor::new(refused_base_url(), None);
+        assert_eq!(fail_open.redact_request(request()).await, Ok(request()));
 
         let (base_url, server) = serve_cut_short(1);
         let cut = HttpPiiRedactor::new(base_url, None).with_fail_closed(true);
@@ -552,6 +556,22 @@ mod tests {
         assert_fixed_error(
             &error,
             &format!("{blocked}: redaction service returned 500 Internal Server Error"),
+        );
+    }
+
+    #[tokio::test]
+    async fn an_invalid_redaction_url_reports_a_fixed_message_without_the_url() {
+        use crate::http::{assert_fixed_error, URL_MARKER};
+
+        let redactor = HttpPiiRedactor::new(URL_MARKER.to_owned(), None).with_fail_closed(true);
+        let error = redactor
+            .redact_request(request_with(vec![LlmMessage::text("user", "hi")], None))
+            .await
+            .unwrap_err();
+        assert_fixed_error(
+            &error,
+            "blocked by PII policy: PII redaction unavailable and \
+             AILU_PII_REDACTOR_FAIL_CLOSED is set: invalid request (URL or header)",
         );
     }
 }

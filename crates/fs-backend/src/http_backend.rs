@@ -71,8 +71,14 @@ impl HttpFilesystemBackend {
         let response = builder
             .send()
             .await
-            .map_err(|_| FsError::ServiceUnavailable {
-                reason: "no complete response (network error or timeout)".to_owned(),
+            .map_err(|error| FsError::ServiceUnavailable {
+                // A request that cannot be built is a configuration error, not a network one.
+                reason: if error.is_builder() {
+                    "invalid request (URL or header)"
+                } else {
+                    "no complete response (network error or timeout)"
+                }
+                .to_owned(),
             })?;
         let status = response.status();
         if !status.is_success() {
@@ -84,16 +90,17 @@ impl HttpFilesystemBackend {
             reason: "no complete JSON response".to_owned(),
         })?;
         // A service-reported semantic error (NotFound, PermissionDenied, …) rides a 200
-        // with an `error` envelope; surface it verbatim.
+        // with an `error` envelope; surface it verbatim. Anything else in the body (an unknown
+        // error, a result of the wrong shape) may carry file content: a fixed reason only.
         if let Some(error) = value.get("error") {
             return Err(serde_json::from_value::<FsError>(error.clone()).unwrap_or(
                 FsError::Backend {
-                    reason: error.to_string(),
+                    reason: "the fs service answered an unrecognized error".to_owned(),
                 },
             ));
         }
-        serde_json::from_value::<T>(value).map_err(|error| FsError::Backend {
-            reason: error.to_string(),
+        serde_json::from_value::<T>(value).map_err(|_| FsError::Backend {
+            reason: "the fs service answered an unexpected result".to_owned(),
         })
     }
 }
@@ -277,6 +284,57 @@ mod tests {
             server.join().unwrap();
             assert_eq!(err.to_string(), expected);
             assert_no_url(&err);
+        }
+    }
+
+    /// A service URL without a scheme is a configuration error, not a network one.
+    #[tokio::test]
+    async fn an_invalid_service_url_reports_a_fixed_reason_without_the_url() {
+        let err = backend_at("url-marker".to_owned())
+            .read("x", None)
+            .await
+            .expect_err("invalid");
+        assert_eq!(
+            err.to_string(),
+            "filesystem backend unavailable: invalid request (URL or header)"
+        );
+        assert!(!format!("{err:?}").contains("url-marker"), "{err:?}");
+    }
+
+    /// A 200 whose body is not a known error or not the op's result is reported by a fixed
+    /// reason: the body may carry file content, so none of it is passed on.
+    #[tokio::test]
+    async fn an_unexpected_body_is_not_passed_on() {
+        for (body, expected) in [
+            (
+                r#"{"error":{"unknown":"body-marker"}}"#,
+                "backend error: the fs service answered an unrecognized error",
+            ),
+            (
+                r#"{"version":"body-marker"}"#,
+                "backend error: the fs service answered an unexpected result",
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+            });
+            let err = backend_at(format!("http://{addr}"))
+                .read("x", None)
+                .await
+                .expect_err("fails");
+            server.join().unwrap();
+            assert_eq!(err.to_string(), expected);
+            assert!(!format!("{err:?}").contains("body-marker"), "{err:?}");
         }
     }
 }

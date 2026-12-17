@@ -30,7 +30,7 @@ use serde_json::{json, Map, Value};
 
 use crate::error::LlmError;
 use crate::gateway::{LlmProviderAdapter, TokenSink};
-use crate::http::{NO_JSON_RESPONSE, NO_RESPONSE};
+use crate::http::{send_failure, NO_JSON_RESPONSE, NO_RESPONSE};
 use crate::sse::SseDecoder;
 use crate::types::{
     ContentBlock, LlmProvider, LlmRequest, LlmResponse, LlmToolCall, LlmUsage, ResponseFormat,
@@ -926,9 +926,10 @@ impl OpenAiCompatiblePort for HttpPort {
                 builder = builder.header("authorization", format!("Bearer {api_key}"));
             }
         }
-        let response = builder.json(&body).send().await.map_err(|_| {
+        let response = builder.json(&body).send().await.map_err(|err| {
             LlmError::Provider(format!(
-                "mistral conversations request failed: {NO_RESPONSE}"
+                "mistral conversations request failed: {}",
+                send_failure(&err)
             ))
         })?;
         let status = response.status();
@@ -957,8 +958,11 @@ impl OpenAiCompatiblePort for HttpPort {
             }
         }
 
-        let response = builder.json(&body).send().await.map_err(|_| {
-            LlmError::Provider(format!("openai-compatible request failed: {NO_RESPONSE}"))
+        let response = builder.json(&body).send().await.map_err(|err| {
+            LlmError::Provider(format!(
+                "openai-compatible request failed: {}",
+                send_failure(&err)
+            ))
         })?;
 
         let status = response.status();
@@ -992,9 +996,10 @@ impl OpenAiCompatiblePort for HttpPort {
             }
         }
 
-        let response = builder.json(&body).send().await.map_err(|_| {
+        let response = builder.json(&body).send().await.map_err(|err| {
             LlmError::Provider(format!(
-                "openai-compatible stream request failed: {NO_RESPONSE}"
+                "openai-compatible stream request failed: {}",
+                send_failure(&err)
             ))
         })?;
 
@@ -2104,5 +2109,27 @@ mod tests {
             "provider error: mistral conversations response decode failed: no complete JSON response",
         );
         server.join().expect("server");
+    }
+
+    #[tokio::test]
+    async fn an_invalid_request_reports_a_fixed_message_without_the_url() {
+        use crate::http::{assert_fixed_error, URL_MARKER};
+
+        let port = HttpPort::new(URL_MARKER, Some("sk-test".to_owned()));
+        let error = port.send(json!({})).await.unwrap_err();
+        assert_fixed_error(
+            &error,
+            "provider error: openai-compatible request failed: invalid request (URL or header)",
+        );
+        let error = port.send_stream(json!({}), &|_| {}).await.unwrap_err();
+        assert_fixed_error(
+            &error,
+            "provider error: openai-compatible stream request failed: invalid request (URL or header)",
+        );
+        let error = port.send_conversation(json!({})).await.unwrap_err();
+        assert_fixed_error(
+            &error,
+            "provider error: mistral conversations request failed: invalid request (URL or header)",
+        );
     }
 }
