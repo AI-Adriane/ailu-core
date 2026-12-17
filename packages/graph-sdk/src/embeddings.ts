@@ -23,17 +23,19 @@
 
 /** An embedder: turn a batch of texts into one dense vector each (order-preserving). */
 export type Embeddings = {
-  /** Embed `texts` into a `number[][]` of the same length and order. */
-  embed(texts: string[]): Promise<number[][]>;
+  /** Embed texts in order. Aborting this call rejects its promise with `signal.reason`. */
+  embed(texts: string[], signal?: AbortSignal): Promise<number[][]>;
 };
 
 /**
- * The transport an embeddings client posts through: it receives the assembled request
- * body and must resolve to the parsed JSON response (the `{ data: [{ embedding }] }`
- * shape both Mistral's and OpenAI's embeddings APIs return). The real default builds this
- * from `fetch`; a test injects a fake to stay offline.
+ * The transport receives the request body and, when supplied, the signal for this call.
+ * Pass the signal to the underlying request so cancellation stops the I/O.
+ * Return the parsed JSON response (`{ data: [{ embedding }] }` for Mistral and OpenAI).
  */
-export type EmbeddingsTransport = (body: EmbeddingsRequestBody) => Promise<unknown> | unknown;
+export type EmbeddingsTransport = (
+  body: EmbeddingsRequestBody,
+  signal?: AbortSignal
+) => Promise<unknown> | unknown;
 
 /** The request body POSTed to the embeddings endpoint (`{ model, input }`). `dimensions` is
  *  OpenAI-specific (its `text-embedding-3-*` models support down-projecting via this field);
@@ -73,9 +75,8 @@ export type CreateEmbeddingsOptions = {
    *  a provider that doesn't support it silently ignores an unset field, never sent unless set). */
   dimensions?: number;
   /**
-   * An injectable transport overriding the default `fetch`-based call. Receives the
-   * request body and returns the parsed JSON response. Inject a fake to keep a test
-   * offline (or to point at a stub) — when set, no API key is required.
+   * Override the default `fetch` call with an {@link EmbeddingsTransport}, for example
+   * to run tests offline. An injected transport requires no API key.
    */
   transport?: EmbeddingsTransport;
 };
@@ -91,7 +92,15 @@ export class MissingEmbeddingsKeyError extends Error {
   }
 }
 
-/** Raised when the embeddings response doesn't carry the expected `data[].embedding` shape. */
+/** Raised when fetch fails before receiving a response, including a refused redirect. */
+export class EmbeddingsTransportError extends Error {
+  public constructor() {
+    super("createEmbeddings: request failed before a response (network error or refused redirect)");
+    this.name = "EmbeddingsTransportError";
+  }
+}
+
+/** Raised for a non-2xx status or a response without the expected `data[].embedding` shape. */
 export class EmbeddingsResponseError extends Error {
   public constructor(detail: string) {
     super(`createEmbeddings: malformed embeddings response: ${detail}`);
@@ -128,25 +137,38 @@ const parseEmbeddingsResponse = (parsed: unknown): number[][] => {
  * `{baseUrl}/embeddings` with an `Authorization: Bearer <key>` header, returning the
  * parsed JSON. Identical wire shape for Mistral and OpenAI (both accept/return the same
  * `{model, input}` request / `{data: [{embedding}]}` response — `dimensions` is simply
- * unknown-and-ignored by a provider that doesn't support it). Throws on a non-2xx status.
+ * unknown-and-ignored by a provider that doesn't support it). Refuses redirects and
+ * throws on a non-2xx status.
  * Only built when no `transport` is injected.
  */
 const createBearerJsonTransport =
   (apiKey: string, baseUrl: string): EmbeddingsTransport =>
-  async (body) => {
-    const response = await globalThis.fetch(`${baseUrl}/embeddings`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        authorization: `Bearer ${apiKey}`
-      },
-      body: JSON.stringify(body)
-    });
-    const text = await response.text();
-    if (!response.ok) {
-      throw new EmbeddingsResponseError(`status ${response.status}: ${text}`);
+  async (body, signal) => {
+    let response: Response;
+    try {
+      response = await globalThis.fetch(`${baseUrl}/embeddings`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${apiKey}`
+        },
+        body: JSON.stringify(body),
+        signal,
+        redirect: "error"
+      });
+    } catch {
+      throw new EmbeddingsTransportError();
     }
-    return JSON.parse(text) as unknown;
+    if (!response.ok) {
+      // Providers can echo credentials or input in the error body.
+      await response.body?.cancel().catch(() => undefined);
+      throw new EmbeddingsResponseError(`status ${response.status}`);
+    }
+    try {
+      return await response.json();
+    } catch {
+      throw new EmbeddingsResponseError("invalid JSON");
+    }
   };
 
 /**
@@ -177,16 +199,23 @@ export const createEmbeddings = (options: CreateEmbeddingsOptions = {}): Embeddi
   }
 
   return {
-    async embed(texts) {
+    async embed(texts, signal) {
+      signal?.throwIfAborted();
       if (texts.length === 0) {
         return [];
       }
-      const parsed = await transport({
+      const body = {
         model,
         input: texts,
         ...(dimensions !== undefined ? { dimensions } : {})
-      });
-      return parseEmbeddingsResponse(parsed);
+      };
+      try {
+        const response = signal === undefined ? transport(body) : transport(body, signal);
+        return parseEmbeddingsResponse(await response);
+      } finally {
+        // A transport may report a generic AbortError instead of the caller's reason.
+        signal?.throwIfAborted();
+      }
     }
   };
 };
