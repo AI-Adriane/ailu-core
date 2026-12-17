@@ -123,6 +123,28 @@ def test_compile_graph_yaml_raises_on_garbage():
     assert raised, "expected a ValueError on malformed DSL YAML"
 
 
+def test_compile_graph_yaml_rejects_a_cycle_without_a_recursion_limit():
+    loop = (
+        "id: loop\n"
+        "version: 0.0.0\n"
+        "name: loop\n"
+        "entryNodeId: a\n"
+        "channels: {}\n"
+        "nodes:\n"
+        "  - {id: a, type: action, label: A}\n"
+        "  - {id: b, type: action, label: B}\n"
+        "edges:\n"
+        "  - {id: e1, from: a, to: b, type: default}\n"
+        "  - {id: e2, from: b, to: a, type: default}\n"
+    )
+    try:
+        ailu.compile_graph_yaml(loop)
+        raise AssertionError("expected a compile error")
+    except ailu.GraphCompileError as error:
+        assert "Cycle detected" in str(error), error
+    assert ailu.compile_graph_yaml("recursionLimit: 3\n" + loop)["recursionLimit"] == 3
+
+
 def _force_mock_env():
     """Drop every provider credential from the process env and turn offline mode on
     (``AILU_LLM_MOCK=1``) so the engine resolves to the deterministic mock gateway
@@ -1960,6 +1982,18 @@ def test_the_builder_refuses_a_graph_the_engine_finds_invalid():
             pass
 
 
+def test_the_builder_refuses_a_cycle_without_a_recursion_limit():
+    def loop(builder):
+        return builder.node("a", _step).node("b", _step).edge("a", "b").edge("b", "a")
+
+    try:
+        loop(ailu.create_graph("Loop")).compile()
+        raise AssertionError("expected a compile error")
+    except ailu.GraphCompileError as error:
+        assert [e["code"] for e in error.errors] == ["CYCLE_DETECTED"], error.errors
+    loop(ailu.create_graph("Loop", recursion_limit=3)).compile()
+
+
 def test_a_built_graph_replays_without_calling_its_steps():
     calls = []
 
@@ -2095,6 +2129,24 @@ def test_an_embeddings_http_error_holds_the_status_and_not_the_response_body():
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+def test_an_embeddings_transport_error_has_a_fixed_message_without_the_url():
+    import socket
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    embeddings = ailu.create_embeddings(
+        api_key="sk-test", base_url=f"http://127.0.0.1:{port}/url-marker"
+    )
+    try:
+        embeddings.embed(["x"])
+        raise AssertionError("expected a transport error")
+    except ailu.RunError as error:
+        message = "embeddings request failed: no complete response (network error or timeout)"
+        assert str(error) == message, str(error)
+        assert str(error.__cause__) == message, str(error.__cause__)
 
 
 def test_an_embeddings_option_error_names_the_field_and_not_the_value():

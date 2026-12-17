@@ -8,6 +8,7 @@ import { createRequire } from "node:module";
 import type { LLMProviderAdapter } from "./interfaces.js";
 import type { LLMContentBlock, LLMRequest, LLMResponse, LLMStreamChunk } from "./types.js";
 
+import { LLMProviderError, normalizeApiKey } from "./errors.js";
 import { outputLimit } from "./output-limit.js";
 
 const DEFAULT_MODEL = "claude-opus-4-8";
@@ -67,8 +68,9 @@ export class AnthropicProviderAdapter implements LLMProviderAdapter {
   private readonly defaultModel: string;
 
   public constructor(options: AnthropicAdapterOptions = {}) {
+    const apiKey = normalizeApiKey(options.apiKey);
     this.defaultModel = options.defaultModel ?? DEFAULT_MODEL;
-    this.port = options.port ?? createDefaultPort(options.apiKey);
+    this.port = options.port ?? createDefaultPort(apiKey);
   }
 
   public async complete(req: LLMRequest): Promise<LLMResponse> {
@@ -168,7 +170,8 @@ export class AnthropicProviderAdapter implements LLMProviderAdapter {
 const ephemeral: Anthropic.CacheControlEphemeral = { type: "ephemeral" };
 
 /** Constructor shape of the SDK default export — typed from the (erased) type import. */
-type AnthropicCtor = new (opts?: { apiKey?: string }) => Anthropic;
+type AnthropicCtor = (new (opts?: { apiKey?: string; logLevel?: "off" }) => Anthropic) &
+  Pick<typeof Anthropic, "APIUserAbortError" | "APIConnectionError" | "APIConnectionTimeoutError">;
 
 let cachedAnthropicCtor: AnthropicCtor | undefined;
 
@@ -192,10 +195,41 @@ const anthropicCtor = (): AnthropicCtor => {
   return cachedAnthropicCtor;
 };
 
+/** An error of unknown shape: its message could quote the response, so none of it is kept. */
+class UnexpectedProviderError extends Error {
+  public constructor() {
+    super("LLM provider request failed.");
+    this.name = "UnexpectedProviderError";
+  }
+}
+
+/**
+ * SDK and JSON parse errors can quote the response body. Only errors known to carry none are
+ * passed on (aborts) or rebuilt without their cause (connection errors).
+ */
+const withoutBody = (Ctor: AnthropicCtor, error: unknown): unknown => {
+  if (!(error instanceof Error)) return new UnexpectedProviderError();
+  if (error instanceof Ctor.APIUserAbortError) return error;
+  if (error instanceof DOMException && error.name === "AbortError") return error;
+  if (error instanceof Ctor.APIConnectionTimeoutError) return new Ctor.APIConnectionTimeoutError();
+  if (error instanceof Ctor.APIConnectionError) return new Ctor.APIConnectionError({});
+  if ("status" in error && typeof error.status === "number") {
+    return new LLMProviderError(error.status);
+  }
+  // An `error` event in a stream has a body and no status; it arrives on a 200, like invalid JSON.
+  if (("error" in error && error.error !== undefined) || error instanceof SyntaxError) {
+    return new LLMProviderError(200);
+  }
+  return new UnexpectedProviderError();
+};
+
 /** Wraps a real Anthropic client. This is the only code that touches the SDK (lazily). */
 const createDefaultPort = (apiKey?: string): AnthropicClientPort => {
   const Ctor = anthropicCtor();
-  const client = new Ctor(apiKey === undefined ? {} : { apiKey });
+  const client = new Ctor({ ...(apiKey === undefined ? {} : { apiKey }), logLevel: "off" });
+  const { Stream } = createRequire(import.meta.url)(
+    "@anthropic-ai/sdk/core/streaming"
+  ) as typeof import("@anthropic-ai/sdk/core/streaming");
 
   const toSdkContent = (
     content: AnthropicCreateParams["messages"][number]["content"]
@@ -247,14 +281,43 @@ const createDefaultPort = (apiKey?: string): AnthropicClientPort => {
 
   return {
     async create(params) {
-      return client.messages.create(toSdkParams(params));
+      try {
+        return await client.messages.create(toSdkParams(params));
+      } catch (error) {
+        throw withoutBody(Ctor, error);
+      }
     },
     async *stream(params) {
-      const live = client.messages.stream({ ...toSdkParams(params), stream: true });
-      for await (const event of live) {
-        if (event.type === "content_block_delta" && event.delta.type === "text_delta") {
-          yield { delta: event.delta.text, done: false };
+      const controller = new AbortController();
+      try {
+        // Not `messages.stream()`: the SDK parses that stream without the client, so it writes an
+        // event that is not JSON to the global console, whatever `logLevel` says.
+        const response = await client.messages
+          .create({ ...toSdkParams(params), stream: true }, { signal: controller.signal })
+          .asResponse();
+        const events = Stream.fromSSEResponse<Anthropic.RawMessageStreamEvent>(
+          response,
+          controller,
+          client
+        );
+        // The event order checks that `messages.stream()` did.
+        let started = false;
+        let hasBlock = false;
+        for await (const event of events) {
+          const isStart = event.type === "message_start";
+          if (isStart === started) throw new UnexpectedProviderError();
+          started = true;
+          hasBlock ||= event.type === "content_block_start";
+          if (event.type === "content_block_delta") {
+            if (!hasBlock) throw new UnexpectedProviderError();
+            if (event.delta.type === "text_delta") yield { delta: event.delta.text, done: false };
+          }
         }
+        // The SDK ends an aborted body read like a complete stream.
+        if (controller.signal.aborted) throw new Ctor.APIUserAbortError();
+        if (!started) throw new UnexpectedProviderError();
+      } catch (error) {
+        throw withoutBody(Ctor, error);
       }
       yield { delta: "", done: true };
     }

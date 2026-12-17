@@ -5,8 +5,89 @@ All notable changes to the Ailu engine are documented here. The project follows
 
 ## Unreleased
 
+### Breaking
+
+- Rust graph validation now rejects cycles without `recursionLimit`, subgraph nodes without
+  `subgraphId`, `fanOut` references to missing nodes in `parallelTo` or `joinAt`, and empty or
+  whitespace-only conditions on any edge. Graphs that passed validation before may now fail.
+  Error messages have changed to match TypeScript, and one edge can produce multiple errors.
+  Every entry point that validates on the engine applies these rules: `validate_graph`
+  (N-API `validateGraphJson`, Python `ailu.validate_graph`, C ABI `ailu_validate_graph_json`),
+  `compile_graph_yaml` (N-API `compileGraphYamlJson`, Python `ailu.compile_graph_yaml`, C ABI
+  `ailu_compile_graph_yaml_json`, the `sdks/` bindings over the C ABI, and the Rust `ailu` CLI),
+  Python `GraphBuilder.compile()`, and `createGraph(...).compile()` and `safeCompile()` in
+  `@ailu-ai/graph-sdk` when the native addon is loaded.
+- `compile_graph_yaml`, Python `GraphBuilder.compile()`, and TypeScript `createGraph(...).compile()`
+  and `safeCompile()` with the native addon now fail on a cyclic graph without `recursionLimit`.
+  The YAML compiler used to return such a graph with the `CycleWithoutRecursionLimit` warning,
+  and the two builders accepted it. Without the addon, the TypeScript fallback already rejected
+  it. Set `recursionLimit` in the YAML or in `createGraph`, or `recursion_limit` in
+  `create_graph`. SDK gap: TypeScript `compileGraphFile` (exported by `@ailu-ai/graph-ailu` and
+  `@ailu-ai/graph-sdk`, and used by the TypeScript CLI) does not run the structural validation,
+  so it still returns the graph with the warning. No release is scheduled yet to align it.
+- No TypeScript chat error carries the response body anymore. The deprecated
+  `OpenAICompatibleProviderAdapter` no longer keeps the response body and `AnthropicProviderAdapter`
+  no longer rethrows the SDK error: for a non-2xx response, an error event in a stream or a
+  response that is not valid JSON, both throw `LLMProviderError`, which carries the status only.
+  Its constructor now takes the status alone. Any other error from the Anthropic SDK is replaced by
+  `LLM provider request failed.`, except aborts and connection errors, which keep their type
+  without their cause.
+- The deprecated TypeScript `AnthropicProviderAdapter` and `OpenAICompatibleProviderAdapter` throw
+  when constructed with an `apiKey` option that has a control character inside it, such as a line
+  break, a tab or DEL. Spaces, tabs and line breaks at either end are trimmed first, so a key read
+  from a file keeps working. Before this, `OpenAICompatibleProviderAdapter` quoted a key with an
+  internal line break in the `TypeError` from `Headers`, `AnthropicProviderAdapter` failed the
+  request without quoting it, and a key with an internal tab or DEL was sent as is.
+- TypeScript only: the deprecated `AnthropicProviderAdapter` supports `@anthropic-ai/sdk`
+  `>=0.56.0 <1.0.0`, declared by `@ailu-ai/graph-sdk` as an optional peer dependency. Versions
+  below 0.56.0 either lack the stream reader the adapter uses or write stream data that is not
+  JSON to the console. 1.x sends the API key as `Authorization: Bearer` instead of `X-Api-Key`
+  and has not been tried against the API yet. Because of the peer range, npm refuses to add
+  `@ailu-ai/graph-sdk` to a project that already has an `@anthropic-ai/sdk` outside it (`ERESOLVE`),
+  even if the project never uses the adapter; pnpm installs with a warning. A project on SDK 1.x
+  has to stay on 0.x to install `@ailu-ai/graph-sdk` 3.0.0, or use `--legacy-peer-deps` at its own
+  risk.
+
+### Added
+
+- The TypeScript client returned by `createEmbeddings()` accepts an optional `AbortSignal` in
+  `embed(texts, signal?)`. Aborting it cancels that request and rejects the promise with
+  `signal.reason`. Python's synchronous `Embeddings.embed(texts)` uses the Rust transport,
+  which has no parameter for cancelling an individual request. Python gets per-call
+  cancellation in 3.1.0.
+- `EmbeddingsTransport` takes the signal as an optional second argument. A custom transport
+  must pass it to its request, or aborting only takes effect once that request settles.
+  `embed()` called without a signal still calls the transport with the body alone.
+- `@ailu-ai/graph-sdk` exports `EmbeddingsTransportError`.
+- `@ailu-ai/graph-sdk` exports `LLMProviderError`, so callers of the deprecated TypeScript chat
+  adapters it already exports can test for it with `instanceof`. TypeScript only.
+- `@ailu-ai/graph-sdk` exports `LLMInvalidApiKeyError`, which the same adapters throw when
+  constructed with an API key that has a control character inside it. TypeScript only.
+
 ### Changed
 
+- When the default TypeScript embeddings transport fails before a response (DNS, refused
+  connection, TLS or a refused redirect), `embed()` now rejects with `EmbeddingsTransportError`
+  instead of the `TypeError` thrown by `fetch`. The error has a fixed message and no `cause`,
+  so it no longer exposes the URL or the original error, and the failure kind cannot be told
+  apart.
+- The default TypeScript embeddings transport now refuses redirects. If `baseUrl` redirects,
+  even from HTTP to HTTPS, `embed()` rejects with `EmbeddingsTransportError`. Set `baseUrl`
+  to the final URL.
+- For HTTP errors, `EmbeddingsResponseError` now reports only the status code. The response
+  body could contain credentials or input text. A successful response whose body is not valid
+  JSON now fails with `EmbeddingsResponseError` (`invalid JSON`) instead of a `SyntaxError`
+  that could quote the body. This is the TypeScript change the 2.13.0 notes announced for
+  2.14.0; it ships in 3.0.0.
+- In Rust, Python and the N-API `engineEmbed` binding, an embeddings call that fails before a
+  response now reports a fixed message without the request URL, as TypeScript does.
+- The deprecated TypeScript `AnthropicProviderAdapter` no longer lets `@anthropic-ai/sdk` log
+  response bodies: the SDK logger is off, so `ANTHROPIC_LOG` has no effect on it, and streams are
+  read with the client that carries that setting (the SDK wrote stream data that is not JSON to
+  `console.error`). Event order is still checked.
+- A stream from the deprecated TypeScript `AnthropicProviderAdapter` that is aborted while its body
+  is being read now throws `APIUserAbortError`. Before this, it could end as a complete response
+  with truncated text.
 - Network errors from the Rust chat providers, the cross-encoder, the PII redactor and the HTTP
   filesystem backend no longer include the request URL: like embeddings, they now report a fixed
   message (`provider error: anthropic request failed: no complete response (network error or
