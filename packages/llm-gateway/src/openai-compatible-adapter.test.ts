@@ -274,9 +274,28 @@ describe("OpenAICompatibleProviderAdapter", () => {
     });
 
     it.each([
+      ["a trailing line feed", "sk-fake-AAA\n"],
+      ["a leading line feed", "\nsk-fake-AAA"],
+      ["spaces, a tab and CRLF around it", " \tsk-fake-AAA\r\n "]
+    ])("accepts an API key with %s and sends it trimmed", async (_name, apiKey) => {
+      let sent: unknown;
+      // Read the header as the adapter built it: `Headers` would do the trimming itself.
+      vi.stubGlobal("fetch", async (_url: unknown, init: { headers: Record<string, string> }) => {
+        sent = init.headers.authorization;
+        return new Response(null, { status: 401 });
+      });
+
+      const error: unknown = await OpenAICompatibleProviderAdapter.mistral(apiKey)
+        .complete(baseRequest())
+        .catch((e: unknown) => e);
+
+      expect(error).toBeInstanceOf(LLMProviderError);
+      expect(sent).toBe("Bearer sk-fake-AAA");
+    });
+
+    it.each([
       ["an internal line feed", "sk-fake-AAA\nzzmarkerzz"],
       ["an internal CRLF", "sk-fake-AAA\r\nzzmarkerzz"],
-      ["a trailing line feed", "sk-fake-AAA-zzmarkerzz\n"],
       ["a NUL", "sk-fake-AAA\u0000zzmarkerzz"],
       ["a DEL", "sk-fake-AAA\u007fzzmarkerzz"]
     ])("rejects an API key with %s at construction, without quoting it", (_name, apiKey) => {

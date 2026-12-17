@@ -14,6 +14,12 @@ All notable changes to the Ailu engine are documented here. The project follows
   Its constructor now takes the status alone. Any other error from the Anthropic SDK is replaced by
   `LLM provider request failed.`, except aborts and connection errors, which keep their type
   without their cause.
+- The deprecated TypeScript `AnthropicProviderAdapter` and `OpenAICompatibleProviderAdapter` throw
+  when constructed with an `apiKey` option that has a control character inside it, such as a line
+  break, a tab or DEL. Spaces, tabs and line breaks at either end are trimmed first, so a key read
+  from a file keeps working. Before this, `OpenAICompatibleProviderAdapter` quoted a key with an
+  internal line break in the `TypeError` from `Headers`, `AnthropicProviderAdapter` failed the
+  request without quoting it, and a key with an internal tab or DEL was sent as is.
 
 ### Added
 
@@ -26,10 +32,6 @@ All notable changes to the Ailu engine are documented here. The project follows
   response bodies: the SDK logger is off, so `ANTHROPIC_LOG` has no effect on it, and streams are
   read with the client that carries that setting (the SDK wrote stream data that is not JSON to
   `console.error`). Event order is still checked.
-- The deprecated TypeScript `AnthropicProviderAdapter` and `OpenAICompatibleProviderAdapter` reject
-  an `apiKey` option that contains a control character when they are constructed, including a
-  trailing line feed: trim a key read from a file. Before this, `fetch` quoted the key in its
-  invalid header error. A key the Anthropic SDK reads from the environment is not checked.
 
 ## 2.13.0 — 2026-12-17
 

@@ -8,7 +8,7 @@ import { createRequire } from "node:module";
 import type { LLMProviderAdapter } from "./interfaces.js";
 import type { LLMContentBlock, LLMRequest, LLMResponse, LLMStreamChunk } from "./types.js";
 
-import { assertApiKey, LLMProviderError } from "./errors.js";
+import { LLMProviderError, normalizeApiKey } from "./errors.js";
 import { outputLimit } from "./output-limit.js";
 
 const DEFAULT_MODEL = "claude-opus-4-8";
@@ -68,9 +68,9 @@ export class AnthropicProviderAdapter implements LLMProviderAdapter {
   private readonly defaultModel: string;
 
   public constructor(options: AnthropicAdapterOptions = {}) {
-    assertApiKey(options.apiKey);
+    const apiKey = normalizeApiKey(options.apiKey);
     this.defaultModel = options.defaultModel ?? DEFAULT_MODEL;
-    this.port = options.port ?? createDefaultPort(options.apiKey);
+    this.port = options.port ?? createDefaultPort(apiKey);
   }
 
   public async complete(req: LLMRequest): Promise<LLMResponse> {

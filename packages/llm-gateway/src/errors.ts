@@ -34,7 +34,7 @@ export class LLMProviderError extends Error {
   }
 }
 
-/** An API key with a control character. Fixed message: `Headers` would quote the key in its own. */
+/** An API key with a control character inside it. Fixed message: `Headers` would quote the key in its own. */
 export class LLMInvalidApiKeyError extends Error {
   public constructor() {
     super("LLM API key contains a control character.");
@@ -42,8 +42,11 @@ export class LLMInvalidApiKeyError extends Error {
   }
 }
 
-export const assertApiKey = (apiKey: string | undefined): void => {
-  if (apiKey !== undefined && /\p{Cc}/u.test(apiKey)) {
+/** Trims the whitespace `Headers` trims (space, tab, CR, LF), then rejects a control character. */
+export const normalizeApiKey = (apiKey: string | undefined): string | undefined => {
+  const trimmed = apiKey?.replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, "");
+  if (trimmed !== undefined && /\p{Cc}/u.test(trimmed)) {
     throw new LLMInvalidApiKeyError();
   }
+  return trimmed;
 };
