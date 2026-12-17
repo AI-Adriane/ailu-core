@@ -260,4 +260,43 @@ edges: []
         let result = compile_graph_yaml(yaml);
         assert!(matches!(result, Err(DslError::StructuralValidation(_))));
     }
+
+    #[test]
+    fn rejects_a_cycle_without_a_recursion_limit() {
+        // The DSL pass only warns here; TS `compileGraphFile` still returns the graph.
+        let yaml = r#"
+id: loop
+version: 1.0.0
+name: Loop
+entryNodeId: a
+channels: {}
+nodes:
+  - id: a
+    type: action
+    label: A
+  - id: b
+    type: action
+    label: B
+edges:
+  - id: e1
+    from: a
+    to: b
+    type: default
+  - id: e2
+    from: b
+    to: a
+    type: default
+"#;
+        let result = compile_graph_yaml(yaml);
+        let Err(DslError::StructuralValidation(errors)) = result else {
+            panic!("expected a structural validation error, got {result:?}");
+        };
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(
+            errors[0].code,
+            ailu_graph_core::ValidationErrorCode::CycleDetected
+        );
+        let bounded = yaml.replace("entryNodeId: a", "recursionLimit: 3\nentryNodeId: a");
+        assert!(compile_graph_yaml(&bounded).is_ok());
+    }
 }

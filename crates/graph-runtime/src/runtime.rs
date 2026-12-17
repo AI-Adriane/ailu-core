@@ -5026,7 +5026,7 @@ mod tests {
             "more".to_owned(),
             Box::new(|s| s.channels.get("n").and_then(|v| v.as_i64()).unwrap_or(0) < 2),
         );
-        let def = graph(
+        let mut def = graph(
             vec![node("worker", NodeType::Action)],
             vec![edge(
                 "e1",
@@ -5041,6 +5041,7 @@ mod tests {
                 channel("n", ChannelReducer::Replace),
             ],
         );
+        def.recursion_limit = Some(3);
         let runtime = GraphRuntime::new(def, nodes, conditions);
 
         // Two queued inputs, consumed FIFO across the self-loop.

@@ -24,7 +24,7 @@ const withEngine = (engine: "rust" | "ts") => {
 
 /** A worker that records each injected input and loops until two are processed. */
 const mapReduceGraph = () =>
-  createGraph({ name: "send-fifo" })
+  createGraph({ name: "send-fifo", recursionLimit: 3 })
     .channel("log", { type: "array", reducer: "append", default: [] as unknown[] })
     .channel("n", { type: "number", default: 0 })
     .node("worker", async (_input, state) => ({
