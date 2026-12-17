@@ -353,6 +353,8 @@ export {
   MockLLMProviderAdapter,
   AnthropicProviderAdapter,
   OpenAICompatibleProviderAdapter,
+  LLMProviderError,
+  LLMInvalidApiKeyError,
   InMemoryPromptRegistry,
   ModelPolicy,
   MODEL_TIERS,

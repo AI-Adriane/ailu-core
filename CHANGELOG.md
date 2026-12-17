@@ -32,6 +32,21 @@ All notable changes to the Ailu engine are documented here. The project follows
   Its constructor now takes the status alone. Any other error from the Anthropic SDK is replaced by
   `LLM provider request failed.`, except aborts and connection errors, which keep their type
   without their cause.
+- The deprecated TypeScript `AnthropicProviderAdapter` and `OpenAICompatibleProviderAdapter` throw
+  when constructed with an `apiKey` option that has a control character inside it, such as a line
+  break, a tab or DEL. Spaces, tabs and line breaks at either end are trimmed first, so a key read
+  from a file keeps working. Before this, `OpenAICompatibleProviderAdapter` quoted a key with an
+  internal line break in the `TypeError` from `Headers`, `AnthropicProviderAdapter` failed the
+  request without quoting it, and a key with an internal tab or DEL was sent as is.
+- TypeScript only: the deprecated `AnthropicProviderAdapter` supports `@anthropic-ai/sdk`
+  `>=0.56.0 <1.0.0`, declared by `@ailu-ai/graph-sdk` as an optional peer dependency. Versions
+  below 0.56.0 either lack the stream reader the adapter uses or write stream data that is not
+  JSON to the console. 1.x sends the API key as `Authorization: Bearer` instead of `X-Api-Key`
+  and has not been tried against the API yet. Because of the peer range, npm refuses to add
+  `@ailu-ai/graph-sdk` to a project that already has an `@anthropic-ai/sdk` outside it (`ERESOLVE`),
+  even if the project never uses the adapter; pnpm installs with a warning. A project on SDK 1.x
+  has to stay on 0.x to install `@ailu-ai/graph-sdk` 3.0.0, or use `--legacy-peer-deps` at its own
+  risk.
 
 ### Added
 
@@ -44,6 +59,10 @@ All notable changes to the Ailu engine are documented here. The project follows
   must pass it to its request, or aborting only takes effect once that request settles.
   `embed()` called without a signal still calls the transport with the body alone.
 - `@ailu-ai/graph-sdk` exports `EmbeddingsTransportError`.
+- `@ailu-ai/graph-sdk` exports `LLMProviderError`, so callers of the deprecated TypeScript chat
+  adapters it already exports can test for it with `instanceof`. TypeScript only.
+- `@ailu-ai/graph-sdk` exports `LLMInvalidApiKeyError`, which the same adapters throw when
+  constructed with an API key that has a control character inside it. TypeScript only.
 
 ### Changed
 
@@ -62,6 +81,13 @@ All notable changes to the Ailu engine are documented here. The project follows
   2.14.0; it ships in 3.0.0.
 - In Rust, Python and the N-API `engineEmbed` binding, an embeddings call that fails before a
   response now reports a fixed message without the request URL, as TypeScript does.
+- The deprecated TypeScript `AnthropicProviderAdapter` no longer lets `@anthropic-ai/sdk` log
+  response bodies: the SDK logger is off, so `ANTHROPIC_LOG` has no effect on it, and streams are
+  read with the client that carries that setting (the SDK wrote stream data that is not JSON to
+  `console.error`). Event order is still checked.
+- A stream from the deprecated TypeScript `AnthropicProviderAdapter` that is aborted while its body
+  is being read now throws `APIUserAbortError`. Before this, it could end as a complete response
+  with truncated text.
 
 ## 2.13.0 — 2026-12-17
 

@@ -9,7 +9,7 @@ import type {
   LLMStreamChunk,
   LLMToolCall
 } from "./types.js";
-import { LLMProviderError } from "./errors.js";
+import { LLMProviderError, normalizeApiKey } from "./errors.js";
 
 const MISTRAL_BASE_URL = "https://api.mistral.ai/v1";
 const MISTRAL_DEFAULT_MODEL = "mistral-small-latest";
@@ -107,10 +107,11 @@ export class OpenAICompatibleProviderAdapter implements LLMProviderAdapter {
   private readonly defaultModel: string;
 
   public constructor(options: OpenAICompatibleAdapterOptions) {
+    const apiKey = normalizeApiKey(options.apiKey);
     this.provider = options.provider ?? "mistral";
     this.baseUrl = options.baseUrl;
     this.defaultModel = options.defaultModel;
-    this.port = options.port ?? createDefaultPort(options.baseUrl, options.apiKey);
+    this.port = options.port ?? createDefaultPort(options.baseUrl, apiKey);
   }
 
   /** Mistral cloud: bearer-keyed, hosted at `https://api.mistral.ai/v1`. */
