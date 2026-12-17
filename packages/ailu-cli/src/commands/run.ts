@@ -10,14 +10,15 @@ import {
 } from "../../../graph-runtime/src/index.js";
 import { compileGraphFile } from "../../../graph-ailu/src/compiler/compile-graph-file.js";
 
-const runOnce = async (file: string, input: Record<string, unknown>): Promise<void> => {
+// Returns false when compilation rejects the file, so `ailu run` can exit non-zero.
+const runOnce = async (file: string, input: Record<string, unknown>): Promise<boolean> => {
   const content = await readFile(file, "utf8");
   const compiled = compileGraphFile(content, file);
   if (compiled.result === undefined) {
     for (const diagnostic of compiled.diagnostics) {
       process.stderr.write(`${diagnostic.code}: ${diagnostic.message}\n`);
     }
-    return;
+    return false;
   }
   const graph = compiled.result;
   const registry = new InMemoryNodeRegistry();
@@ -34,6 +35,7 @@ const runOnce = async (file: string, input: Record<string, unknown>): Promise<vo
   for await (const event of runtime.stream(`run:${Date.now()}` as never, input, "debug")) {
     process.stdout.write(`${JSON.stringify(event)}\n`);
   }
+  return true;
 };
 
 export const runCommand = async (file: string, inputJson: string | undefined, watch: boolean): Promise<number> => {
@@ -42,9 +44,9 @@ export const runCommand = async (file: string, inputJson: string | undefined, wa
       ? {}
       : ((JSON.parse(inputJson) as Record<string, unknown>) ?? {});
 
-  await runOnce(file, input);
+  const compiled = await runOnce(file, input);
   if (!watch) {
-    return 0;
+    return compiled ? 0 : 1;
   }
   fsWatch(file, async () => {
     await runOnce(file, input);

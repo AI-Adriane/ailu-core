@@ -22,9 +22,18 @@ All notable changes to the Ailu engine are documented here. The project follows
   The YAML compiler used to return such a graph with the `CycleWithoutRecursionLimit` warning,
   and the two builders accepted it. Without the addon, the TypeScript fallback already rejected
   it. Set `recursionLimit` in the YAML or in `createGraph`, or `recursion_limit` in
-  `create_graph`. SDK gap: TypeScript `compileGraphFile` (exported by `@ailu-ai/graph-ailu` and
-  `@ailu-ai/graph-sdk`, and used by the TypeScript CLI) does not run the structural validation,
-  so it still returns the graph with the warning. No release is scheduled yet to align it.
+  `create_graph`. TypeScript `compileGraphFile` (exported by `@ailu-ai/graph-ailu` and
+  `@ailu-ai/graph-sdk`, and used by the TypeScript CLI) now runs the same structural validation
+  and returns no graph when it fails.
+- In TypeScript `compileGraphFile`, each error from `validateGraph` (`@ailu-ai/graph-core`)
+  becomes an `error` diagnostic. A cyclic graph without `recursionLimit` keeps the
+  `CYCLE_WITHOUT_RECURSION_LIMIT` warning and now also gets a `CYCLE_DETECTED` error, so the
+  TypeScript CLI's `compile`, `validate`, `run` and `diff` reject the file. Duplicate node or edge
+  IDs and a `conditional` edge without `condition` fail the same way, as they already did in Rust
+  `compile_graph_yaml`. Set `recursionLimit` in the YAML for a graph that loops on purpose.
+- The TypeScript CLI's `run` now exits with code 1 when compilation rejects the file, after printing
+  the diagnostics. It used to exit with 0 without running the graph. With `--watch`, a rejected
+  file prints the diagnostics and watching continues.
 - No TypeScript chat error carries the response body anymore. The deprecated
   `OpenAICompatibleProviderAdapter` no longer keeps the response body and `AnthropicProviderAdapter`
   no longer rethrows the SDK error: for a non-2xx response, an error event in a stream or a
@@ -94,6 +103,12 @@ All notable changes to the Ailu engine are documented here. The project follows
   timeout)`). A request that cannot be built (a URL without a scheme, an invalid header value)
   now reports `invalid request (URL or header)` there and in embeddings, and the filesystem
   backend no longer copies any part of an unexpected response body into its errors.
+
+### Fixed
+
+- TypeScript `validateGraph` (`@ailu-ai/graph-core`, re-exported by `@ailu-ai/graph-sdk`) no longer
+  reports a schema error in a channel named `condition` as `INVALID_CONDITION_FORMAT`. Only edge
+  conditions get that code.
 
 ## 2.13.0 — 2026-12-17
 

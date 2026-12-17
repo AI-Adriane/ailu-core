@@ -3,10 +3,10 @@
 //!
 //! Pipeline: `serde_yaml` parse -> [`build_graph_ast`] -> [`validate_graph_ast`]
 //! (DSL diagnostics) -> on no error-severity diagnostic, [`transform_graph`] ->
-//! [`validate_graph`] (structural). The TS compiler stops after the DSL stage;
-//! we additionally fold the structural validation in as a final gate so the
-//! emitted [`GraphDefinition`] is guaranteed sound (it catches duplicate ids and
-//! condition-less conditional edges the DSL pass alone does not).
+//! [`validate_graph`] (structural). Both compilers end with the structural
+//! validation as a final gate, so the emitted [`GraphDefinition`] is guaranteed
+//! sound (it catches duplicate ids and condition-less conditional edges the DSL
+//! pass alone does not).
 
 use ailu_graph_core::{validate_graph, GraphDefinition, ValidationError};
 
@@ -47,8 +47,8 @@ fn format_validation_errors(errors: &[ValidationError]) -> String {
 
 /// Compile graph YAML into a validated [`GraphDefinition`].
 ///
-/// Mirrors the TS `compileGraphFile` contract (parse -> DSL-validate -> transform)
-/// and folds `graph-core`'s structural [`validate_graph`] in as a final gate. The
+/// Mirrors the TS `compileGraphFile` contract: parse -> DSL-validate -> transform,
+/// then `graph-core`'s structural [`validate_graph`] as a final gate. The
 /// file label `"graph.yaml"` is attached to every diagnostic's location, matching
 /// the default the TS callers pass for inline content.
 pub fn compile_graph_yaml(yaml: &str) -> Result<GraphDefinition, DslError> {
@@ -263,7 +263,8 @@ edges: []
 
     #[test]
     fn rejects_a_cycle_without_a_recursion_limit() {
-        // The DSL pass only warns here; TS `compileGraphFile` still returns the graph.
+        // The DSL pass only warns here; the structural validation rejects the graph, as in TS
+        // `compileGraphFile`.
         let yaml = r#"
 id: loop
 version: 1.0.0

@@ -35,7 +35,7 @@ export const validateGraph = (def: GraphDefinition): GraphValidationError[] => {
 
   if (!schemaResult.success) {
     for (const issue of schemaResult.error.issues) {
-      if (issue.path.includes("condition")) {
+      if (issue.path.at(-1) === "condition") {
         errors.push(
           createError(
             GRAPH_VALIDATION_ERROR_CODES.INVALID_CONDITION_FORMAT,
