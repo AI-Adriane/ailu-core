@@ -3,10 +3,10 @@
 //!
 //! Pipeline: `serde_yaml` parse -> [`build_graph_ast`] -> [`validate_graph_ast`]
 //! (DSL diagnostics) -> on no error-severity diagnostic, [`transform_graph`] ->
-//! [`validate_graph`] (structural). The TS compiler stops after the DSL stage;
-//! we additionally fold the structural validation in as a final gate so the
-//! emitted [`GraphDefinition`] is guaranteed sound (it catches duplicate ids and
-//! condition-less conditional edges the DSL pass alone does not).
+//! [`validate_graph`] (structural). Both compilers end with the structural
+//! validation as a final gate, so the emitted [`GraphDefinition`] is guaranteed
+//! sound (it catches duplicate ids and condition-less conditional edges the DSL
+//! pass alone does not).
 
 use ailu_graph_core::{validate_graph, GraphDefinition, ValidationError};
 
