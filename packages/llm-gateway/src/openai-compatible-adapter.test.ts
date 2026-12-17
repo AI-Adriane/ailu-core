@@ -313,6 +313,15 @@ describe("OpenAICompatibleProviderAdapter", () => {
       expect(seen).not.toContain("zzmarkerzz");
     });
 
+    it("checks a key with a long run of inner whitespace in linear time", () => {
+      const apiKey = `sk-fake${"\t".repeat(100_000)}x`;
+      const started = performance.now();
+
+      expect(() => OpenAICompatibleProviderAdapter.mistral(apiKey)).toThrow(LLMInvalidApiKeyError);
+
+      expect(performance.now() - started).toBeLessThan(500);
+    });
+
     it("keeps only the status of a non-2xx response", async () => {
       const marker = "synthetic-upstream-body";
       vi.stubGlobal("fetch", async () => new Response(marker, { status: 401 }));
