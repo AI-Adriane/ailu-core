@@ -11,10 +11,10 @@ All notable changes to the Ailu engine are documented here. The project follows
   ineligible `producer` (`INVALID_REVISION_PRODUCER`). Choose an action or agent outside
   fan-out whose only outgoing edge is a default edge to the gate, or omit `producer` if
   reviewers only need to approve or reject. See [ADR 0062](docs/adr/0062-reviewer-change-requests.md).
-- In Rust and Python, an embeddings call that gets a non-2xx response now fails with the HTTP
-  status only (`malformed embeddings response: status 401`). The error no longer includes the
-  response body, which can echo the API key or the texts sent. TypeScript gets the same change
-  separately.
+- In Rust, Python and the N-API `engineEmbed` binding, an embeddings call that gets a non-2xx
+  response now fails with the HTTP status only (`malformed embeddings response: status 401`).
+  The error no longer includes the response body, which can echo the API key or the texts sent.
+  TypeScript gets the same change separately.
 
 ### Fixed
 
