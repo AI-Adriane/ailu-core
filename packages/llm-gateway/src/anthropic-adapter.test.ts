@@ -252,7 +252,9 @@ describe("AnthropicProviderAdapter default port errors", () => {
     ["complete, 401", complete, 401, json, errorJson],
     ["stream, 401", stream, 401, json, errorJson],
     ["stream, error event", stream, 200, sse, `event: error\ndata: ${errorJson}\n\n`],
-    ["complete, 200 that is not JSON", complete, 200, json, key]
+    ["complete, 200 that is not JSON", complete, 200, json, key],
+    // MessageStream wraps this SyntaxError and keeps it as `cause`.
+    ["stream, data that is not JSON", stream, 200, sse, `event: message_start\ndata: ${key}\n\n`]
   ])("keeps only the status: %s", async (_name, call, status, contentType, body) => {
     const fetchStub = vi.fn(
       async () => new Response(body, { status, headers: { "content-type": contentType } })
