@@ -42,7 +42,11 @@ All notable changes to the Ailu engine are documented here. The project follows
   `>=0.56.0 <1.0.0`, declared by `@ailu-ai/graph-sdk` as an optional peer dependency. Versions
   below 0.56.0 either lack the stream reader the adapter uses or write stream data that is not
   JSON to the console. 1.x sends the API key as `Authorization: Bearer` instead of `X-Api-Key`
-  and has not been tried against the API yet.
+  and has not been tried against the API yet. Because of the peer range, npm refuses to add
+  `@ailu-ai/graph-sdk` to a project that already has an `@anthropic-ai/sdk` outside it (`ERESOLVE`),
+  even if the project never uses the adapter; pnpm installs with a warning. A project on SDK 1.x
+  has to stay on 0.x to install `@ailu-ai/graph-sdk` 3.0.0, or use `--legacy-peer-deps` at its own
+  risk.
 
 ### Added
 
