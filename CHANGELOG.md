@@ -7,6 +7,24 @@ All notable changes to the Ailu engine are documented here. The project follows
 
 ### Breaking
 
+- Rust graph validation now rejects cycles without `recursionLimit`, subgraph nodes without
+  `subgraphId`, `fanOut` references to missing nodes in `parallelTo` or `joinAt`, and empty or
+  whitespace-only conditions on any edge. Graphs that passed validation before may now fail.
+  Error messages have changed to match TypeScript, and one edge can produce multiple errors.
+  Every entry point that validates on the engine applies these rules: `validate_graph`
+  (N-API `validateGraphJson`, Python `ailu.validate_graph`, C ABI `ailu_validate_graph_json`),
+  `compile_graph_yaml` (N-API `compileGraphYamlJson`, Python `ailu.compile_graph_yaml`, C ABI
+  `ailu_compile_graph_yaml_json`, the `sdks/` bindings over the C ABI, and the Rust `ailu` CLI),
+  Python `GraphBuilder.compile()`, and `createGraph(...).compile()` and `safeCompile()` in
+  `@ailu-ai/graph-sdk` when the native addon is loaded.
+- `compile_graph_yaml`, Python `GraphBuilder.compile()`, and TypeScript `createGraph(...).compile()`
+  and `safeCompile()` with the native addon now fail on a cyclic graph without `recursionLimit`.
+  The YAML compiler used to return such a graph with the `CycleWithoutRecursionLimit` warning,
+  and the two builders accepted it. Without the addon, the TypeScript fallback already rejected
+  it. Set `recursionLimit` in the YAML or in `createGraph`, or `recursion_limit` in
+  `create_graph`. SDK gap: TypeScript `compileGraphFile` (exported by `@ailu-ai/graph-ailu` and
+  `@ailu-ai/graph-sdk`, and used by the TypeScript CLI) does not run the structural validation,
+  so it still returns the graph with the warning. No release is scheduled yet to align it.
 - No TypeScript chat error carries the response body anymore. The deprecated
   `OpenAICompatibleProviderAdapter` no longer keeps the response body and `AnthropicProviderAdapter`
   no longer rethrows the SDK error: for a non-2xx response, an error event in a stream or a
@@ -14,6 +32,36 @@ All notable changes to the Ailu engine are documented here. The project follows
   Its constructor now takes the status alone. Any other error from the Anthropic SDK is replaced by
   `LLM provider request failed.`, except aborts and connection errors, which keep their type
   without their cause.
+
+### Added
+
+- The TypeScript client returned by `createEmbeddings()` accepts an optional `AbortSignal` in
+  `embed(texts, signal?)`. Aborting it cancels that request and rejects the promise with
+  `signal.reason`. Python's synchronous `Embeddings.embed(texts)` uses the Rust transport,
+  which has no parameter for cancelling an individual request. Python gets per-call
+  cancellation in 3.1.0.
+- `EmbeddingsTransport` takes the signal as an optional second argument. A custom transport
+  must pass it to its request, or aborting only takes effect once that request settles.
+  `embed()` called without a signal still calls the transport with the body alone.
+- `@ailu-ai/graph-sdk` exports `EmbeddingsTransportError`.
+
+### Changed
+
+- When the default TypeScript embeddings transport fails before a response (DNS, refused
+  connection, TLS or a refused redirect), `embed()` now rejects with `EmbeddingsTransportError`
+  instead of the `TypeError` thrown by `fetch`. The error has a fixed message and no `cause`,
+  so it no longer exposes the URL or the original error, and the failure kind cannot be told
+  apart.
+- The default TypeScript embeddings transport now refuses redirects. If `baseUrl` redirects,
+  even from HTTP to HTTPS, `embed()` rejects with `EmbeddingsTransportError`. Set `baseUrl`
+  to the final URL.
+- For HTTP errors, `EmbeddingsResponseError` now reports only the status code. The response
+  body could contain credentials or input text. A successful response whose body is not valid
+  JSON now fails with `EmbeddingsResponseError` (`invalid JSON`) instead of a `SyntaxError`
+  that could quote the body. This is the TypeScript change the 2.13.0 notes announced for
+  2.14.0; it ships in 3.0.0.
+- In Rust, Python and the N-API `engineEmbed` binding, an embeddings call that fails before a
+  response now reports a fixed message without the request URL, as TypeScript does.
 
 ## 2.13.0 — 2026-12-17
 
