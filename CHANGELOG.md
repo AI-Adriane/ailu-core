@@ -3,6 +3,13 @@
 All notable changes to the Ailu engine are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Breaking
+
+- The deprecated TypeScript `OpenAICompatibleProviderAdapter` no longer keeps the response body:
+  `LLMProviderError` carries the status only.
+
 ## 2.13.0 — 2026-12-17
 
 ### Changed
