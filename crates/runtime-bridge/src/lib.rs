@@ -4145,7 +4145,7 @@ mod tests {
             id: GraphId::from("g"),
             version: "0.0.0".to_owned(),
             name: "g".to_owned(),
-            recursion_limit: None,
+            recursion_limit: Some(10),
             channels: [
                 ("rounds".to_owned(), replace_channel()),
                 ("published".to_owned(), replace_channel()),

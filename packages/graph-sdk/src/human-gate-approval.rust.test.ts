@@ -293,6 +293,7 @@ rustOnly("@ailu-ai/graph-sdk — human-gate approval filing (product ADR 0068, i
       ...gatedGraph,
       id: "top-human-gate-loop",
       name: "top-human-gate-loop",
+      recursionLimit: 10,
       edges: [
         { id: "e1", from: "draft", to: "gate", type: "default" },
         { id: "e2", from: "gate", to: "draft", type: "default" }

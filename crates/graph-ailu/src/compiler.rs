@@ -47,8 +47,8 @@ fn format_validation_errors(errors: &[ValidationError]) -> String {
 
 /// Compile graph YAML into a validated [`GraphDefinition`].
 ///
-/// Mirrors the TS `compileGraphFile` contract (parse -> DSL-validate -> transform)
-/// and folds `graph-core`'s structural [`validate_graph`] in as a final gate. The
+/// Mirrors the TS `compileGraphFile` contract: parse -> DSL-validate -> transform,
+/// then `graph-core`'s structural [`validate_graph`] as a final gate. The
 /// file label `"graph.yaml"` is attached to every diagnostic's location, matching
 /// the default the TS callers pass for inline content.
 pub fn compile_graph_yaml(yaml: &str) -> Result<GraphDefinition, DslError> {
@@ -259,5 +259,45 @@ edges: []
 "#;
         let result = compile_graph_yaml(yaml);
         assert!(matches!(result, Err(DslError::StructuralValidation(_))));
+    }
+
+    #[test]
+    fn rejects_a_cycle_without_a_recursion_limit() {
+        // The DSL pass only warns here; the structural validation rejects the graph, as in TS
+        // `compileGraphFile`.
+        let yaml = r#"
+id: loop
+version: 1.0.0
+name: Loop
+entryNodeId: a
+channels: {}
+nodes:
+  - id: a
+    type: action
+    label: A
+  - id: b
+    type: action
+    label: B
+edges:
+  - id: e1
+    from: a
+    to: b
+    type: default
+  - id: e2
+    from: b
+    to: a
+    type: default
+"#;
+        let result = compile_graph_yaml(yaml);
+        let Err(DslError::StructuralValidation(errors)) = result else {
+            panic!("expected a structural validation error, got {result:?}");
+        };
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(
+            errors[0].code,
+            ailu_graph_core::ValidationErrorCode::CycleDetected
+        );
+        let bounded = yaml.replace("entryNodeId: a", "recursionLimit: 3\nentryNodeId: a");
+        assert!(compile_graph_yaml(&bounded).is_ok());
     }
 }
