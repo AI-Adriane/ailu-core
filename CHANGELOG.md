@@ -92,8 +92,8 @@ All notable changes to the Ailu engine are documented here. The project follows
   filesystem backend no longer include the request URL: like embeddings, they now report a fixed
   message (`provider error: anthropic request failed: no complete response (network error or
   timeout)`). A request that cannot be built (a URL without a scheme, an invalid header value)
-  reports `invalid request (URL or header)`, and the filesystem backend no longer copies any
-  part of an unexpected response body into its errors.
+  now reports `invalid request (URL or header)` there and in embeddings, and the filesystem
+  backend no longer copies any part of an unexpected response body into its errors.
 
 ## 2.13.0 — 2026-12-17
 
