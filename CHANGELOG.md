@@ -12,9 +12,9 @@ All notable changes to the Ailu engine are documented here. The project follows
   fails. That validation is `validateGraph` from `@ailu-ai/graph-core`, as in Rust
   `compile_graph_yaml`; each of its errors becomes an `error` diagnostic. A cyclic graph without
   `recursionLimit` used to compile with the `CYCLE_WITHOUT_RECURSION_LIMIT` warning. It now also
-  gets a `CYCLE_DETECTED` error, and `ailu compile`, `validate`, `run` and `diff` reject the file.
-  Duplicate node or edge IDs fail the same way. Set `recursionLimit` in the YAML for a graph that
-  loops on purpose.
+  gets a `CYCLE_DETECTED` error, and the TypeScript CLI's `compile`, `validate`, `run` and `diff`
+  reject the file. Duplicate node or edge IDs and a `conditional` edge without `condition` fail the
+  same way. Set `recursionLimit` in the YAML for a graph that loops on purpose.
 
 ## 2.13.0 — 2026-12-17
 
