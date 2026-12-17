@@ -1,9 +1,35 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
-import { createGraph, DuplicateNodeError, GraphCompileError, MissingHandlerError } from "./index.js";
+import {
+  createGraph,
+  DuplicateNodeError,
+  GraphCompileError,
+  LLMProviderError,
+  MissingHandlerError,
+  OpenAICompatibleProviderAdapter
+} from "./index.js";
 import type { GraphState, RunEvent } from "./index.js";
 
 describe("@ailu-ai/graph-sdk", () => {
+  it("exports the LLMProviderError thrown by the re-exported chat adapters", async () => {
+    vi.stubGlobal("fetch", async () => new Response(null, { status: 401 }));
+    try {
+      const error: unknown = await OpenAICompatibleProviderAdapter.mistral("synthetic-key")
+        .complete({
+          provider: "mistral",
+          model: "mistral-small-latest",
+          messages: [{ role: "user", content: "Hi" }]
+        })
+        .catch((e: unknown) => e);
+
+      expect(LLMProviderError).toBeTypeOf("function");
+      expect(error).toBeInstanceOf(LLMProviderError);
+      expect(error).toHaveProperty("status", 401);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("compiles and runs a single-node graph", async () => {
     const app = createGraph({ name: "greeter" })
       .node("hello", async (_input, state) => ({

@@ -15,6 +15,11 @@ All notable changes to the Ailu engine are documented here. The project follows
   `LLM provider request failed.`, except aborts and connection errors, which keep their type
   without their cause.
 
+### Added
+
+- `@ailu-ai/graph-sdk` exports `LLMProviderError`, so callers of the deprecated TypeScript chat
+  adapters it already exports can test for it with `instanceof`. TypeScript only.
+
 ## 2.13.0 — 2026-12-17
 
 ### Changed
