@@ -50,6 +50,15 @@ All notable changes to the Ailu engine are documented here. The project follows
 
 ### Added
 
+- The TypeScript client returned by `createEmbeddings()` accepts an optional `AbortSignal` in
+  `embed(texts, signal?)`. Aborting it cancels that request and rejects the promise with
+  `signal.reason`. Python's synchronous `Embeddings.embed(texts)` uses the Rust transport,
+  which has no parameter for cancelling an individual request. Python gets per-call
+  cancellation in 3.1.0.
+- `EmbeddingsTransport` takes the signal as an optional second argument. A custom transport
+  must pass it to its request, or aborting only takes effect once that request settles.
+  `embed()` called without a signal still calls the transport with the body alone.
+- `@ailu-ai/graph-sdk` exports `EmbeddingsTransportError`.
 - `@ailu-ai/graph-sdk` exports `LLMProviderError`, so callers of the deprecated TypeScript chat
   adapters it already exports can test for it with `instanceof`. TypeScript only.
 - `@ailu-ai/graph-sdk` exports `LLMInvalidApiKeyError`, which the same adapters throw when
@@ -57,6 +66,21 @@ All notable changes to the Ailu engine are documented here. The project follows
 
 ### Changed
 
+- When the default TypeScript embeddings transport fails before a response (DNS, refused
+  connection, TLS or a refused redirect), `embed()` now rejects with `EmbeddingsTransportError`
+  instead of the `TypeError` thrown by `fetch`. The error has a fixed message and no `cause`,
+  so it no longer exposes the URL or the original error, and the failure kind cannot be told
+  apart.
+- The default TypeScript embeddings transport now refuses redirects. If `baseUrl` redirects,
+  even from HTTP to HTTPS, `embed()` rejects with `EmbeddingsTransportError`. Set `baseUrl`
+  to the final URL.
+- For HTTP errors, `EmbeddingsResponseError` now reports only the status code. The response
+  body could contain credentials or input text. A successful response whose body is not valid
+  JSON now fails with `EmbeddingsResponseError` (`invalid JSON`) instead of a `SyntaxError`
+  that could quote the body. This is the TypeScript change the 2.13.0 notes announced for
+  2.14.0; it ships in 3.0.0.
+- In Rust, Python and the N-API `engineEmbed` binding, an embeddings call that fails before a
+  response now reports a fixed message without the request URL, as TypeScript does.
 - The deprecated TypeScript `AnthropicProviderAdapter` no longer lets `@anthropic-ai/sdk` log
   response bodies: the SDK logger is off, so `ANTHROPIC_LOG` has no effect on it, and streams are
   read with the client that carries that setting (the SDK wrote stream data that is not JSON to

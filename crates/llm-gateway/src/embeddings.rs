@@ -139,6 +139,11 @@ pub fn parse_embeddings_response(response: &Value) -> Result<Vec<Vec<f64>>, Embe
         .collect()
 }
 
+/// A failed transport, as a fixed message: the reqwest error names the request URL.
+fn transport_error() -> EmbeddingsError {
+    EmbeddingsError::Transport("no complete response (network error or timeout)".to_owned())
+}
+
 /// Embed `texts` through the provider's API. No texts: no call, no vectors.
 ///
 /// # Errors
@@ -174,12 +179,9 @@ pub async fn embed(
         .json(&embeddings_body(options, texts))
         .send()
         .await
-        .map_err(|error| EmbeddingsError::Transport(error.to_string()))?;
+        .map_err(|_| transport_error())?;
     let status = response.status();
-    let text = response
-        .text()
-        .await
-        .map_err(|error| EmbeddingsError::Transport(error.to_string()))?;
+    let text = response.text().await.map_err(|_| transport_error())?;
     // The status only: the body may echo the key or the texts.
     if !status.is_success() {
         return Err(EmbeddingsError::Response(format!(
@@ -296,5 +298,66 @@ mod tests {
             .to_string();
         server.join().expect("server");
         assert_eq!(error, "malformed embeddings response: status 401");
+    }
+
+    /// The error a failed transport must give: a fixed message, nothing of the URL or of the
+    /// reqwest error, in `Display`, `Debug` or `source`.
+    fn assert_fixed_transport_error(error: &EmbeddingsError, port: u16) {
+        use std::error::Error as _;
+        assert_eq!(
+            error.to_string(),
+            "embeddings request failed: no complete response (network error or timeout)"
+        );
+        let debug = format!("{error:?}");
+        assert!(!debug.contains("url-marker"), "{debug}");
+        assert!(!debug.contains(&port.to_string()), "{debug}");
+        assert!(error.source().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_refused_connection_fails_without_the_url() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("bind")
+            .local_addr()
+            .expect("addr")
+            .port();
+        let options = EmbeddingsOptions {
+            api_key: Some("sk-test".to_owned()),
+            base_url: Some(format!("http://127.0.0.1:{port}/url-marker")),
+            ..EmbeddingsOptions::default()
+        };
+        let error = embed(&options, &["x".to_owned()]).await.unwrap_err();
+        assert_fixed_transport_error(&error, port);
+    }
+
+    #[tokio::test]
+    async fn a_body_cut_short_fails_without_the_url() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            // Read the whole request (its JSON body ends with `}`), then announce more body than
+            // is sent and close.
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            while !request.ends_with(b"}") {
+                let read = stream.read(&mut buffer).expect("read");
+                assert!(read > 0, "request cut short");
+                request.extend_from_slice(&buffer[..read]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n{\"data\"")
+                .expect("write");
+        });
+        let options = EmbeddingsOptions {
+            api_key: Some("sk-test".to_owned()),
+            base_url: Some(format!("http://127.0.0.1:{port}/url-marker")),
+            ..EmbeddingsOptions::default()
+        };
+        let error = embed(&options, &["x".to_owned()]).await.unwrap_err();
+        server.join().expect("server");
+        assert_fixed_transport_error(&error, port);
     }
 }

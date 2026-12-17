@@ -2131,6 +2131,24 @@ def test_an_embeddings_http_error_holds_the_status_and_not_the_response_body():
         thread.join()
 
 
+def test_an_embeddings_transport_error_has_a_fixed_message_without_the_url():
+    import socket
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    embeddings = ailu.create_embeddings(
+        api_key="sk-test", base_url=f"http://127.0.0.1:{port}/url-marker"
+    )
+    try:
+        embeddings.embed(["x"])
+        raise AssertionError("expected a transport error")
+    except ailu.RunError as error:
+        message = "embeddings request failed: no complete response (network error or timeout)"
+        assert str(error) == message, str(error)
+        assert str(error.__cause__) == message, str(error.__cause__)
+
+
 def test_an_embeddings_option_error_names_the_field_and_not_the_value():
     # A key passed in the wrong option must not come back in the error.
     for transport in [None, lambda body: {"data": []}]:
