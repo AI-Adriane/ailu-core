@@ -3,6 +3,13 @@
 All notable changes to the Ailu engine are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Changed
+
+- In Rust, Python and the N-API `engineEmbed` binding, an embeddings call that fails before a
+  response now reports a fixed message without the request URL, as TypeScript does.
+
 ## 2.13.0 — 2026-12-17
 
 ### Changed
