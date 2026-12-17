@@ -3,7 +3,43 @@
 All notable changes to the Ailu engine are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## 3.0.0 — 2026-12-17
+
+### Migrating from 2.x
+
+- Set `recursionLimit` (YAML or `createGraph`) or `recursion_limit` (Python `create_graph`) on
+  every graph that loops on purpose. Rust validation, `compile_graph_yaml`, Python
+  `GraphBuilder.compile()`, TypeScript `createGraph(...).compile()` and `safeCompile()` with the
+  native addon, and TypeScript `compileGraphFile` now reject a cycle without it. See the Breaking
+  entries on Rust graph validation, on cyclic graphs without `recursionLimit`, and on
+  `compileGraphFile` diagnostics.
+- Validate your existing graphs with 3.0.0 before you deploy. Rust validation also rejects
+  subgraph nodes without `subgraphId`, `fanOut` references to missing nodes and empty edge
+  conditions, through every entry point it lists. TypeScript `compileGraphFile` now rejects
+  duplicate node or edge IDs and a `conditional` edge without `condition`, and returns no graph.
+  If your code matches validation error messages, update it to the new text. See the Breaking
+  entries on Rust graph validation and on `compileGraphFile` diagnostics.
+- If a script calls the TypeScript CLI's `run`, expect exit code 1 when the file is rejected. See
+  the Breaking entry on the CLI's `run`.
+- Stop reading `LLMProviderError.body`: the field is gone, so use `status`. Build the error with
+  `new LLMProviderError(status)`. Code that caught Anthropic SDK errors from
+  `AnthropicProviderAdapter` now gets `LLMProviderError` or `LLM provider request failed.`; aborts
+  and connection errors keep their type. The 2.13.0 notes said no release was planned to remove
+  the body from `OpenAICompatibleProviderAdapter` errors; 3.0.0 removes it. See the Breaking
+  entry on TypeScript chat errors.
+- Remove control characters (line breaks, tabs, DEL and the like) from inside an API key passed
+  to the deprecated TypeScript adapters, or catch `LLMInvalidApiKeyError`. Spaces, tabs and line
+  breaks at either end are trimmed. See the Breaking entry on the `apiKey` option.
+- If your project has `@anthropic-ai/sdk`, keep it at `>=0.56.0 <1.0.0` to install
+  `@ailu-ai/graph-sdk`. The peer dependency is optional, so a project without it is not affected.
+  npm fails with `ERESOLVE` when the project has a version outside that range, such as 1.x. See
+  the Breaking entry on `@anthropic-ai/sdk`.
+- Network errors from the Rust engine (Rust, Python and N-API) and from the default TypeScript
+  embeddings transport no longer contain the request URL. Do not parse it from the message. The
+  deprecated TypeScript `OpenAICompatibleProviderAdapter` is not covered. In TypeScript, `embed()`
+  now rejects with `EmbeddingsTransportError` instead of `TypeError` and refuses redirects, so set
+  `baseUrl` to the final URL. See the Changed entries on the embeddings transport and on network
+  errors.
 
 ### Breaking
 
