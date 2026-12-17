@@ -642,15 +642,14 @@ describe.skipIf(!NATIVE)("verifyCapsule", () => {
 
   it("detects an altered change request digest after approval", async () => {
     const approvalEngine = new InMemoryApprovalEngine();
-    const runId = "verify-gate-revised" as RunId;
     const first = await record(() =>
       runCatalogGraph(GATED_DRAFT, {
-        runId,
         initialData: { body: "The draft.", docType: "memo" },
         approvalEngine
       })
     );
     expect(first.status).toBe("suspended");
+    const { runId } = first.state;
     const [original] = await approvalEngine.getPending(runId);
     const changes = await approvalEngine.requestChanges(original!.id, "member", "shorter");
     const revised = await record(() =>
