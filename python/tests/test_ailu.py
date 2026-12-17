@@ -2062,6 +2062,41 @@ def test_embeddings_without_a_key_name_the_variable_and_no_texts_make_no_call():
             os.environ["MISTRAL_API_KEY"] = key
 
 
+def test_an_embeddings_http_error_holds_the_status_and_not_the_response_body():
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    # The provider may echo the key or the texts in its error body.
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("content-length", "0")))
+            body = b'{"error": "invalid key sk-fake-echoed", "input": ["secret text"]}'
+            self.send_response(401)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    embeddings = ailu.create_embeddings(
+        api_key="sk-fake-echoed", base_url=f"http://127.0.0.1:{server.server_port}/v1"
+    )
+    try:
+        embeddings.embed(["secret text"])
+        raise AssertionError("expected an HTTP error")
+    except ailu.RunError as error:
+        assert str(error) == "malformed embeddings response: status 401", str(error)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
 def test_the_api_key_env_allowlist_matches_exact_names_and_trailing_star_prefixes():
     allowed = ailu._api_key_env_allowed
     assert allowed(" GATEWAY_KEY , ,AILU_ENDPOINT_* ,", "GATEWAY_KEY")

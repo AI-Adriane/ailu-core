@@ -180,9 +180,10 @@ pub async fn embed(
         .text()
         .await
         .map_err(|error| EmbeddingsError::Transport(error.to_string()))?;
+    // The status only: the body may echo the key or the texts.
     if !status.is_success() {
         return Err(EmbeddingsError::Response(format!(
-            "status {}: {text}",
+            "status {}",
             status.as_u16()
         )));
     }
@@ -255,8 +256,11 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_call_posts_the_body_with_the_key_and_reads_the_vectors() {
+    /// Answer one request on a local port with `status` and `body`; the thread returns the request.
+    fn serve_once(
+        status: &'static str,
+        body: &'static str,
+    ) -> (String, std::thread::JoinHandle<String>) {
         use std::io::{Read, Write};
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -273,17 +277,22 @@ mod tests {
                 }
                 request.extend_from_slice(&buffer[..read]);
             }
-            let body = r#"{"data":[{"embedding":[0.25,-1]}]}"#;
             let _ = write!(
                 stream,
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                 body.len()
             );
             String::from_utf8_lossy(&request).into_owned()
         });
+        (format!("http://{address}/v1"), server)
+    }
+
+    #[tokio::test]
+    async fn a_call_posts_the_body_with_the_key_and_reads_the_vectors() {
+        let (base_url, server) = serve_once("200 OK", r#"{"data":[{"embedding":[0.25,-1]}]}"#);
         let options = EmbeddingsOptions {
             api_key: Some("sk-test".to_owned()),
-            base_url: Some(format!("http://{address}/v1")),
+            base_url: Some(base_url),
             ..EmbeddingsOptions::default()
         };
         let vectors = embed(&options, &["hi".to_owned()]).await.expect("embeds");
@@ -297,5 +306,25 @@ mod tests {
             "{request}"
         );
         assert!(request.contains(r#""model":"mistral-embed""#), "{request}");
+    }
+
+    #[tokio::test]
+    async fn a_non_2xx_error_holds_the_status_and_not_the_response_body() {
+        // The provider may echo the key or the texts in its error body.
+        let (base_url, server) = serve_once(
+            "401 Unauthorized",
+            r#"{"error":"invalid key sk-fake-echoed","input":["secret text"]}"#,
+        );
+        let options = EmbeddingsOptions {
+            api_key: Some("sk-fake-echoed".to_owned()),
+            base_url: Some(base_url),
+            ..EmbeddingsOptions::default()
+        };
+        let error = embed(&options, &["secret text".to_owned()])
+            .await
+            .unwrap_err()
+            .to_string();
+        server.join().expect("server");
+        assert_eq!(error, "malformed embeddings response: status 401");
     }
 }
