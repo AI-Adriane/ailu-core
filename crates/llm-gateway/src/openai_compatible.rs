@@ -893,7 +893,7 @@ fn parse_arguments(raw: &str) -> Value {
 /// Real [`OpenAiCompatiblePort`] over `POST {base_url}/chat/completions`. Sends
 /// `Authorization: Bearer <key>` when a key is present + `content-type:
 /// application/json`. A non-2xx response surfaces as [`LlmError::Provider`] with
-/// the status and body. Never exercised in tests.
+/// the status only.
 pub struct HttpPort {
     client: reqwest::Client,
     base_url: String,
@@ -930,9 +930,9 @@ impl OpenAiCompatiblePort for HttpPort {
         })?;
         let status = response.status();
         if !status.is_success() {
-            let text = response.text().await.unwrap_or_default();
+            // The status only: the body may echo the key or the prompt.
             return Err(LlmError::Provider(format!(
-                "mistral conversations returned {status}: {text}"
+                "mistral conversations returned {status}"
             )));
         }
         response.json::<Value>().await.map_err(|err| {
@@ -960,9 +960,9 @@ impl OpenAiCompatiblePort for HttpPort {
 
         let status = response.status();
         if !status.is_success() {
-            let text = response.text().await.unwrap_or_default();
+            // The status only: the body may echo the key or the prompt.
             return Err(LlmError::Provider(format!(
-                "openai-compatible returned {status}: {text}"
+                "openai-compatible returned {status}"
             )));
         }
 
@@ -993,9 +993,9 @@ impl OpenAiCompatiblePort for HttpPort {
 
         let status = response.status();
         if !status.is_success() {
-            let text = response.text().await.unwrap_or_default();
+            // The status only: the body may echo the key or the prompt.
             return Err(LlmError::Provider(format!(
-                "openai-compatible returned {status}: {text}"
+                "openai-compatible returned {status}"
             )));
         }
 
@@ -2035,5 +2035,27 @@ mod tests {
             outcome.sources[0].title,
             "UEFA Euro Winners List from 1960 to today - MARCA in English"
         );
+    }
+
+    #[tokio::test]
+    async fn a_non_2xx_error_holds_the_status_and_not_the_response_body() {
+        use crate::http::{serve_once, ECHOED_KEY_BODY};
+
+        for call in ["send", "send_stream", "send_conversation"] {
+            let (base_url, server) = serve_once("401 Unauthorized", ECHOED_KEY_BODY);
+            let port = HttpPort::new(base_url, Some("sk-fake-echoed".to_owned()));
+            let result = match call {
+                "send" => port.send(json!({})).await,
+                "send_stream" => port.send_stream(json!({}), &|_| {}).await,
+                _ => port.send_conversation(json!({})).await,
+            };
+            server.join().expect("server");
+            let expected = if call == "send_conversation" {
+                "provider error: mistral conversations returned 401 Unauthorized"
+            } else {
+                "provider error: openai-compatible returned 401 Unauthorized"
+            };
+            assert_eq!(result.unwrap_err().to_string(), expected, "{call}");
+        }
     }
 }

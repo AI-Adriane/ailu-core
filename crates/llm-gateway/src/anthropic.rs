@@ -799,9 +799,9 @@ impl LlmProviderAdapter for AnthropicAdapter {
 // HTTP port (the only code that touches the network)
 // ---------------------------------------------------------------------------
 
-/// Real [`AnthropicPort`] over `POST /v1/messages`. Never exercised in tests —
-/// the pure [`build_request_body`] carries the wire-shape logic and is
-/// unit-tested instead.
+/// Real [`AnthropicPort`] over `POST /v1/messages`. Tests exercise only its non-2xx
+/// path, against a local server; the pure [`build_request_body`] carries the
+/// wire-shape logic and is unit-tested instead.
 pub struct HttpAnthropicPort {
     client: reqwest::Client,
     api_key: String,
@@ -959,10 +959,8 @@ impl AnthropicPort for HttpAnthropicPort {
 
         let status = response.status();
         if !status.is_success() {
-            let text = response.text().await.unwrap_or_default();
-            return Err(LlmError::Provider(format!(
-                "anthropic returned {status}: {text}"
-            )));
+            // The status only: the body may echo the key or the prompt.
+            return Err(LlmError::Provider(format!("anthropic returned {status}")));
         }
 
         response
@@ -998,10 +996,8 @@ impl AnthropicPort for HttpAnthropicPort {
 
         let status = response.status();
         if !status.is_success() {
-            let text = response.text().await.unwrap_or_default();
-            return Err(LlmError::Provider(format!(
-                "anthropic returned {status}: {text}"
-            )));
+            // The status only: the body may echo the key or the prompt.
+            return Err(LlmError::Provider(format!("anthropic returned {status}")));
         }
 
         let mut decoder = SseDecoder::default();
@@ -1862,5 +1858,29 @@ mod tests {
         assert_eq!(response.web_search, None);
         // Every text block, as before.
         assert!(response.content.starts_with("I'll search for"));
+    }
+
+    #[tokio::test]
+    async fn a_non_2xx_error_holds_the_status_and_not_the_response_body() {
+        use crate::http::{serve_once, ECHOED_KEY_BODY};
+
+        let params: AnthropicCreateParams =
+            serde_json::from_value(json!({ "model": "m", "maxTokens": 1, "messages": [] }))
+                .expect("params");
+        for stream in [false, true] {
+            let (base_url, server) = serve_once("401 Unauthorized", ECHOED_KEY_BODY);
+            let port = HttpAnthropicPort::with_base_url("sk-fake-echoed", base_url);
+            let result = if stream {
+                port.create_stream(params.clone(), &|_| {}).await
+            } else {
+                port.create(params.clone()).await
+            };
+            server.join().expect("server");
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "provider error: anthropic returned 401 Unauthorized",
+                "stream: {stream}"
+            );
+        }
     }
 }

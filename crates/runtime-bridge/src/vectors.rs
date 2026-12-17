@@ -111,6 +111,40 @@ pub fn cosine_similarity_json(a_json: &str, b_json: &str) -> Result<f64, String>
     Ok(cosine_similarity(&a, &b))
 }
 
+/// Read the embeddings options. serde quotes the value it refused, which may be a key passed in
+/// the wrong field or under the wrong type: on such an error keep the field and the expected type.
+fn parse_options(options_json: &str) -> Result<EmbeddingsOptions, String> {
+    serde_json::from_str(options_json).map_err(|error| {
+        if !error.is_data() {
+            // Syntax and end-of-input errors carry only a position.
+            return format!("invalid embeddings options JSON: {error}");
+        }
+        // The first field that fails on its own, with its own error.
+        let field = serde_json::from_str::<Map<String, Value>>(options_json)
+            .ok()
+            .and_then(|fields| {
+                fields.into_iter().find_map(|(name, value)| {
+                    let alone = Value::Object(Map::from_iter([(name.clone(), value)]));
+                    serde_json::from_value::<EmbeddingsOptions>(alone)
+                        .err()
+                        .map(|error| (name, error))
+                })
+            });
+        let (prefix, error) = match field {
+            Some((name, error)) => (format!("field `{name}`: "), error),
+            None => (String::new(), error),
+        };
+        // serde writes `<what it got>, expected <type>[ at line L column C]`; the type comes last.
+        let message = error.to_string();
+        let position = format!(" at line {} column {}", error.line(), error.column());
+        let head = message.strip_suffix(&position).unwrap_or(&message);
+        let expected = head
+            .rsplit_once(", expected ")
+            .map_or("another value", |(_, expected)| expected);
+        format!("invalid embeddings options JSON: {prefix}expected {expected}")
+    })
+}
+
 /// Embed texts through the provider's API, for the bindings: `{ provider?, apiKey?, model?,
 /// baseUrl?, dimensions? }` and a JSON array of texts in, the vectors as JSON out.
 ///
@@ -118,8 +152,7 @@ pub fn cosine_similarity_json(a_json: &str, b_json: &str) -> Result<f64, String>
 ///
 /// Invalid JSON, a missing key, a failed request or a malformed response.
 pub async fn embed_json(options_json: &str, texts_json: &str) -> Result<String, String> {
-    let options: EmbeddingsOptions = serde_json::from_str(options_json)
-        .map_err(|error| format!("invalid embeddings options JSON: {error}"))?;
+    let options = parse_options(options_json)?;
     let texts: Vec<String> =
         serde_json::from_str(texts_json).map_err(|error| format!("invalid texts JSON: {error}"))?;
     let vectors = embed(&options, &texts)
@@ -135,8 +168,7 @@ pub async fn embed_json(options_json: &str, texts_json: &str) -> Result<String, 
 ///
 /// Invalid options or texts JSON.
 pub fn embeddings_body_json(options_json: &str, texts_json: &str) -> Result<String, String> {
-    let options: EmbeddingsOptions = serde_json::from_str(options_json)
-        .map_err(|error| format!("invalid embeddings options JSON: {error}"))?;
+    let options = parse_options(options_json)?;
     let texts: Vec<String> =
         serde_json::from_str(texts_json).map_err(|error| format!("invalid texts JSON: {error}"))?;
     Ok(ailu_llm_gateway::embeddings::embeddings_body(&options, &texts).to_string())
@@ -198,6 +230,34 @@ mod tests {
         assert_eq!(
             parse_embeddings_response_json(r#"{"data":[{"embedding":[1]}]}"#).unwrap(),
             "[[1.0]]"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_options_error_names_the_field_and_not_the_value_it_received() {
+        // A key passed in the wrong field, or under the wrong type, must not come back.
+        for (options, field) in [
+            (r#"{"dimensions":"sk-fake-misplaced"}"#, "dimensions"),
+            (r#"{"apiKey":["sk-fake-misplaced"]}"#, "apiKey"),
+            (r#"{"provider":"sk-fake-misplaced"}"#, "provider"),
+            // A value that imitates serde's wording must not shift what is kept.
+            (
+                r#"{"dimensions":"x, expected sk-fake at line 1 column 1"}"#,
+                "dimensions",
+            ),
+            (r#"{"apiKey":1,"dimensions":"sk-fake-misplaced"}"#, "apiKey"),
+        ] {
+            for error in [
+                embeddings_body_json(options, r#"["hi"]"#).unwrap_err(),
+                embed_json(options, r#"["hi"]"#).await.unwrap_err(),
+            ] {
+                assert!(error.contains(&format!("`{field}`")), "{error}");
+                assert!(!error.contains("sk-fake"), "{error}");
+            }
+        }
+        assert_eq!(
+            embeddings_body_json(r#"{"dimensions":"sk-fake-misplaced"}"#, "[]").unwrap_err(),
+            "invalid embeddings options JSON: field `dimensions`: expected u32"
         );
     }
 }

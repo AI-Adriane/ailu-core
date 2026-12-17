@@ -2097,6 +2097,58 @@ def test_an_embeddings_http_error_holds_the_status_and_not_the_response_body():
         thread.join()
 
 
+def test_an_embeddings_option_error_names_the_field_and_not_the_value():
+    # A key passed in the wrong option must not come back in the error.
+    for transport in [None, lambda body: {"data": []}]:
+        embeddings = ailu.create_embeddings(dimensions="sk-fake-misplaced", transport=transport)
+        try:
+            embeddings.embed(["hi"])
+            raise AssertionError("expected an options error")
+        except ailu.RunError as error:
+            assert str(error) == "invalid embeddings options JSON: field `dimensions`: expected u32", str(error)
+
+
+def test_an_llm_http_error_holds_the_status_and_not_the_response_body():
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    # The provider may echo the key or the prompt in its error body.
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("content-length", "0")))
+            body = b'{"error": "invalid key sk-fake-echoed", "prompt": "secret text"}'
+            self.send_response(401)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_port}/v1"
+    saved = os.environ.get("AILU_MODEL_ENDPOINT_ALLOWLIST")
+    os.environ["AILU_MODEL_ENDPOINT_ALLOWLIST"] = base
+    try:
+        ailu.llm_complete("secret text", base_url=base, model="llama-3")
+        raise AssertionError("expected an HTTP error")
+    except ailu.RunError as error:
+        assert "401" in str(error), str(error)
+        assert "sk-fake-echoed" not in str(error), str(error)
+        assert "secret text" not in str(error), str(error)
+    finally:
+        if saved is None:
+            os.environ.pop("AILU_MODEL_ENDPOINT_ALLOWLIST", None)
+        else:
+            os.environ["AILU_MODEL_ENDPOINT_ALLOWLIST"] = saved
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
 def test_the_api_key_env_allowlist_matches_exact_names_and_trailing_star_prefixes():
     allowed = ailu._api_key_env_allowed
     assert allowed(" GATEWAY_KEY , ,AILU_ENDPOINT_* ,", "GATEWAY_KEY")

@@ -15,6 +15,15 @@ All notable changes to the Ailu engine are documented here. The project follows
   response now fails with the HTTP status only (`malformed embeddings response: status 401`).
   The error no longer includes the response body, which can echo the API key or the texts sent.
   TypeScript gets the same change separately.
+- The Rust chat adapters (Anthropic, Gemini, OpenAI-compatible and Mistral conversations,
+  streamed or not) now fail a non-2xx response with the provider and the HTTP status only
+  (`provider error: anthropic returned 401 Unauthorized`). The error no longer includes the
+  response body, which can echo the API key or the prompt. Graph runs, the Python `llm_complete`
+  and the N-API `llmComplete` binding all get the shorter message.
+- Invalid embeddings options (Python `create_embeddings`, the N-API `engineEmbed` and
+  `engineEmbeddingsBody` bindings) now fail with the field name and the expected type
+  (``invalid embeddings options JSON: field `dimensions`: expected u32``), without the value
+  received, which could be an API key passed in the wrong field.
 
 ### Fixed
 
