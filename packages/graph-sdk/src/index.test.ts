@@ -4,6 +4,7 @@ import {
   createGraph,
   DuplicateNodeError,
   GraphCompileError,
+  LLMInvalidApiKeyError,
   LLMProviderError,
   MissingHandlerError,
   OpenAICompatibleProviderAdapter
@@ -28,6 +29,18 @@ describe("@ailu-ai/graph-sdk", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it("exports the LLMInvalidApiKeyError thrown by the re-exported chat adapters", () => {
+    let error: unknown;
+    try {
+      OpenAICompatibleProviderAdapter.mistral("sk-fake\nsynthetic");
+    } catch (e) {
+      error = e;
+    }
+
+    expect(LLMInvalidApiKeyError).toBeTypeOf("function");
+    expect(error).toBeInstanceOf(LLMInvalidApiKeyError);
   });
 
   it("compiles and runs a single-node graph", async () => {

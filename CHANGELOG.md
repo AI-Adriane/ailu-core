@@ -25,6 +25,8 @@ All notable changes to the Ailu engine are documented here. The project follows
 
 - `@ailu-ai/graph-sdk` exports `LLMProviderError`, so callers of the deprecated TypeScript chat
   adapters it already exports can test for it with `instanceof`. TypeScript only.
+- `@ailu-ai/graph-sdk` exports `LLMInvalidApiKeyError`, which the same adapters throw when
+  constructed with an API key that has a control character inside it. TypeScript only.
 
 ### Changed
 
