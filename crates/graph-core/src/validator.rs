@@ -316,22 +316,31 @@ mod tests {
 
     #[test]
     fn detects_a_back_edge_in_a_deep_graph_without_recursing() {
-        let nodes = (0..10_000)
-            .map(|i| node(&i.to_string(), NodeType::Action))
-            .collect();
-        let edges = (1..10_000)
-            .map(|i| {
-                let id = i.to_string();
-                edge(&id, &(i - 1).to_string(), &id, EdgeType::Default, None)
+        // A recursive DFS needs one stack frame per node: 100,000 of them overflow this
+        // 256 KiB stack and abort the test binary.
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let nodes = (0..100_000)
+                    .map(|i| node(&i.to_string(), NodeType::Action))
+                    .collect();
+                let edges = (1..100_000)
+                    .map(|i| {
+                        let id = i.to_string();
+                        edge(&id, &(i - 1).to_string(), &id, EdgeType::Default, None)
+                    })
+                    .collect();
+                let mut def = graph(nodes, edges, "0");
+                assert!(validate_graph(&def).is_empty());
+                def.edges
+                    .push(edge("back", "99999", "1", EdgeType::Error, None));
+                let errors = validate_graph(&def);
+                assert_eq!(errors.len(), 1, "{errors:?}");
+                assert_eq!(errors[0].code, ValidationErrorCode::CycleDetected);
             })
-            .collect();
-        let mut def = graph(nodes, edges, "0");
-        assert!(validate_graph(&def).is_empty());
-        def.edges
-            .push(edge("back", "9999", "1", EdgeType::Error, None));
-        let errors = validate_graph(&def);
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        assert_eq!(errors[0].code, ValidationErrorCode::CycleDetected);
+            .expect("spawn the validation thread")
+            .join()
+            .expect("validation on a small stack");
     }
 
     #[test]
