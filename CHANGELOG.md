@@ -19,11 +19,16 @@ All notable changes to the Ailu engine are documented here. The project follows
   streamed or not) now fail a non-2xx response with the provider and the HTTP status only
   (`provider error: anthropic returned 401 Unauthorized`). The error no longer includes the
   response body, which can echo the API key or the prompt. Graph runs, the Python `llm_complete`
-  and the N-API `llmComplete` binding all get the shorter message.
-- Invalid embeddings options (Python `create_embeddings`, the N-API `engineEmbed` and
-  `engineEmbeddingsBody` bindings) now fail with the field name and the expected type
-  (``invalid embeddings options JSON: field `dimensions`: expected u32``), without the value
-  received, which could be an API key passed in the wrong field.
+  and the N-API `llmComplete` binding all get the shorter message. TypeScript gets the same
+  change separately: the deprecated `OpenAICompatibleProviderAdapter` still keeps the body in
+  `LLMProviderError.body`.
+- Input that does not match the expected JSON now fails with the field name and the expected
+  type, without the value received, which could be a prompt, a text or an API key passed in the
+  wrong place. This covers the LLM request and provider keys of Python `llm_complete` and the
+  N-API `llmComplete` binding (``invalid LLM request JSON: field `messages`: expected struct
+  LlmMessage``), and the embeddings options and texts of Python `create_embeddings` and the N-API
+  `engineEmbed` and `engineEmbeddingsBody` bindings (``invalid embeddings options JSON: field
+  `dimensions`: expected u32``).
 
 ### Fixed
 

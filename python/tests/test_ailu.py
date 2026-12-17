@@ -2108,6 +2108,15 @@ def test_an_embeddings_option_error_names_the_field_and_not_the_value():
             assert str(error) == "invalid embeddings options JSON: field `dimensions`: expected u32", str(error)
 
 
+def test_an_llm_request_error_names_the_field_and_not_the_prompt():
+    # A list of strings instead of messages must not echo the prompt.
+    try:
+        ailu.llm_complete(["secret text"], provider="anthropic")
+        raise AssertionError("expected a request error")
+    except ailu.RunError as error:
+        assert str(error) == "invalid LLM request JSON: field `messages`: expected struct LlmMessage", str(error)
+
+
 def test_an_llm_http_error_holds_the_status_and_not_the_response_body():
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Thread
