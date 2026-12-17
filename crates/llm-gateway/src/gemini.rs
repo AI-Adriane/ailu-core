@@ -541,8 +541,8 @@ impl LlmProviderAdapter for GeminiAdapter {
 // ---------------------------------------------------------------------------
 
 /// Real [`GeminiPort`] over `POST {base}/models/{model}:generateContent`, sending the
-/// key as `x-goog-api-key`. Never exercised in tests — the pure [`build_request_body`]
-/// carries the wire-shape logic and is unit-tested instead.
+/// key as `x-goog-api-key`. Tests exercise only its non-2xx path, against a local server;
+/// the pure [`build_request_body`] carries the wire-shape logic and is unit-tested instead.
 pub struct HttpGeminiPort {
     client: reqwest::Client,
     api_key: String,
@@ -583,10 +583,8 @@ impl GeminiPort for HttpGeminiPort {
 
         let status = response.status();
         if !status.is_success() {
-            let text = response.text().await.unwrap_or_default();
-            return Err(LlmError::Provider(format!(
-                "gemini returned {status}: {text}"
-            )));
+            // The status only: the body may echo the key or the prompt.
+            return Err(LlmError::Provider(format!("gemini returned {status}")));
         }
 
         response
@@ -621,10 +619,8 @@ impl GeminiPort for HttpGeminiPort {
 
         let status = response.status();
         if !status.is_success() {
-            let text = response.text().await.unwrap_or_default();
-            return Err(LlmError::Provider(format!(
-                "gemini returned {status}: {text}"
-            )));
+            // The status only: the body may echo the key or the prompt.
+            return Err(LlmError::Provider(format!("gemini returned {status}")));
         }
 
         let mut decoder = SseDecoder::default();
@@ -1162,5 +1158,27 @@ mod tests {
             "{error:?}"
         );
         assert!(calls.lock().unwrap().is_empty(), "nothing is sent");
+    }
+
+    #[tokio::test]
+    async fn a_non_2xx_error_holds_the_status_and_not_the_response_body() {
+        use crate::http::{serve_once, ECHOED_KEY_BODY};
+
+        for stream in [false, true] {
+            let (base_url, server) = serve_once("401 Unauthorized", ECHOED_KEY_BODY);
+            let port = HttpGeminiPort::with_base_url("sk-fake-echoed", base_url);
+            let result = if stream {
+                port.generate_stream("m".to_owned(), json!({}), &|_| {})
+                    .await
+            } else {
+                port.generate("m".to_owned(), json!({})).await
+            };
+            server.join().expect("server");
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "provider error: gemini returned 401 Unauthorized",
+                "stream: {stream}"
+            );
+        }
     }
 }

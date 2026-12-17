@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import {
   ApprovalChangesUnsupportedError,
   ApprovalInvalidChangeRequestError,
+  ApprovalNotFoundError,
   InMemoryApprovalEngine,
   requestChanges,
   runCatalogGraph,
@@ -39,11 +40,16 @@ const opaqueApprovalStore = (): ApprovalEngine => {
   const store = new InMemoryApprovalEngine();
   const publicIds = new Map<ApprovalId, ApprovalId>();
   const storeIds = new Map<ApprovalId, ApprovalId>();
+  const mappedId = (ids: ReadonlyMap<ApprovalId, ApprovalId>, id: ApprovalId) => {
+    const mapped = ids.get(id);
+    if (mapped === undefined) throw new ApprovalNotFoundError(id);
+    return mapped;
+  };
   const expose = (request: ApprovalRequest) => ({
     ...request,
-    id: publicIds.get(request.id)!,
+    id: mappedId(publicIds, request.id),
     supersedesApprovalId: request.supersedesApprovalId
-      ? publicIds.get(request.supersedesApprovalId)
+      ? mappedId(publicIds, request.supersedesApprovalId)
       : undefined
   });
   return {
@@ -51,7 +57,7 @@ const opaqueApprovalStore = (): ApprovalEngine => {
       const request = await store.request({
         ...params,
         supersedesApprovalId: params.supersedesApprovalId
-          ? storeIds.get(params.supersedesApprovalId)
+          ? mappedId(storeIds, params.supersedesApprovalId)
           : undefined
       });
       if (!publicIds.has(request.id)) {
@@ -67,10 +73,11 @@ const opaqueApprovalStore = (): ApprovalEngine => {
       return request && expose(request);
     },
     getPending: async (runId) => (await store.getPending(runId)).map(expose),
-    approve: async (id, by) => expose(await store.approve(storeIds.get(id)!, by)),
-    reject: async (id, by, reason) => expose(await store.reject(storeIds.get(id)!, by, reason)),
+    approve: async (id, by) => expose(await store.approve(mappedId(storeIds, id), by)),
+    reject: async (id, by, reason) =>
+      expose(await store.reject(mappedId(storeIds, id), by, reason)),
     requestChanges: async (id, by, comment) =>
-      expose(await store.requestChanges(storeIds.get(id)!, by, comment))
+      expose(await store.requestChanges(mappedId(storeIds, id), by, comment))
   };
 };
 

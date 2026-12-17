@@ -46,6 +46,7 @@ use serde_json::{json, Value};
 pub mod api_key_env;
 pub mod catalog;
 pub mod catalog_approvals;
+mod json_input;
 pub mod model_endpoint;
 pub mod node_journal;
 mod protected_persistence;
@@ -2160,10 +2161,9 @@ pub async fn llm_complete_json(
     request_json: &str,
     provider_keys_json: &str,
 ) -> BridgeResult<String> {
-    let request: ailu_llm_gateway::LlmRequest = serde_json::from_str(request_json)
-        .map_err(|error| format!("invalid LLM request JSON: {error}"))?;
-    let keys: BTreeMap<String, String> = serde_json::from_str(provider_keys_json)
-        .map_err(|error| format!("invalid provider keys JSON: {error}"))?;
+    let request: ailu_llm_gateway::LlmRequest =
+        json_input::parse_struct("LLM request", request_json)?;
+    let keys: BTreeMap<String, String> = json_input::parse("provider keys", provider_keys_json)?;
     let model = if request.model.is_empty() {
         None
     } else {
@@ -3153,18 +3153,37 @@ mod tests {
 
     #[tokio::test]
     async fn a_revising_agent_keeps_feedback_in_its_checkpoint_while_awaiting_tool_approval() {
+        async fn resume(spec: &Value) -> (GraphRuntime, GraphState, Vec<RecordedCall>) {
+            let spec: EngineSpec = serde_json::from_value(spec.clone()).unwrap();
+            let mode = record_mode();
+            let runtime = build_runtime(&spec, NodeHost::answering(Ok("{}")), &mode).unwrap();
+            let state = drive(&runtime, &spec, Entry::Resume).await.unwrap();
+            let ReplayMode::Record { journal, .. } = mode else {
+                unreachable!()
+            };
+            let calls = journal.lock().unwrap().clone();
+            (runtime, state, calls)
+        }
+
         let comment = "Check the subtotal";
-        let spec: EngineSpec = serde_json::from_value(json!({
+        let draft = json!({ "provider": "mock", "visibleChannels": ["question"],
+            "toolNames": ["lookup"], "approvalToolNames": ["lookup"], "suspendForApproval": true });
+        let send = json!({ "provider": "mock", "visibleChannels": ["agentResult"],
+            "outputChannel": "sent" });
+        let mut spec = json!({
             "graph": { "id": "g", "version": "0.0.0", "name": "g", "entryNodeId": "draft",
-                "channels": { "agentResult": { "type": "json", "reducer": "replace" } },
+                "channels": { "agentResult": { "type": "json", "reducer": "replace" },
+                    "sent": { "type": "json", "reducer": "replace" } },
                 "nodes": [
-                    { "id": "draft", "type": "agent", "label": "Draft" },
-                    { "id": "review", "type": "human-gate", "label": "Review", "producer": "draft" }
+                    { "id": "draft", "type": "agent", "label": "Draft", "metadata": { "agent": draft } },
+                    { "id": "review", "type": "human-gate", "label": "Review", "producer": "draft" },
+                    { "id": "send", "type": "agent", "label": "Send", "metadata": { "agent": send } }
                 ],
-                "edges": [{ "id": "e", "from": "draft", "to": "review", "type": "default" }] },
-            "agents": { "draft": { "provider": "mock", "visibleChannels": ["question"],
-                "toolNames": ["lookup"],
-                "approvalToolNames": ["lookup"], "suspendForApproval": true } },
+                "edges": [
+                    { "id": "e", "from": "draft", "to": "review", "type": "default" },
+                    { "id": "f", "from": "review", "to": "send", "type": "default" }
+                ] },
+            "agents": { "draft": draft, "send": send },
             "state": { "runId": "r", "graphId": "g", "currentNodeId": "review",
                 "status": "suspended", "channels": { "__approvalIds": ["a"],
                     "question": "Draft a quote", "internal": "hidden" },
@@ -3172,47 +3191,80 @@ mod tests {
             "approvalRecords": { "a": { "runId": "r", "nodeId": "review", "producer": "draft",
                 "subject": { "description": "gate:review" }, "requestedBy": "review",
                 "resolvedBy": "reviewer", "status": "changes_requested", "changeRequest": comment } }
-        }))
-        .unwrap();
-        let mode = record_mode();
-        let runtime = build_runtime(&spec, NodeHost::answering(Ok("{}")), &mode).unwrap();
-        let waiting = drive(&runtime, &spec, Entry::Resume).await.unwrap();
+        });
+        let mut host = GovernedHost {
+            graph: spec["graph"].clone(),
+            subgraphs: vec![],
+            records: spec["approvalRecords"].as_object().unwrap().clone(),
+        };
+        let mut approve = |spec: &mut Value, state| {
+            let previous = serde_json::from_value(spec["state"].take()).unwrap();
+            let filed = host.file(Some(&previous), state);
+            host.approve(
+                filed.channels["__approvalIds"][0].as_str().unwrap(),
+                "reviewer",
+            );
+            spec["state"] = json!(filed);
+            spec["approvalRecords"] = json!(host.records);
+        };
+
+        let (runtime, waiting, before_approval) = resume(&spec).await;
+        assert_eq!(before_approval.len(), 1);
         assert_eq!(waiting.status, GraphStatus::Suspended);
         assert_eq!(waiting.current_node_id.as_str(), "draft");
         assert_eq!(waiting.channels["humanFeedback"], comment);
         let checkpoint = runtime.checkpointer().load(&waiting.run_id).unwrap();
         assert_eq!(checkpoint.graph_state, waiting);
+        let mut events = runtime.events().events();
         assert!(matches!(
-            runtime.events().events().as_slice(),
+            events.as_slice(),
             [
-                RunEvent::ApprovalChangesRequested { .. },
-                RunEvent::RunResumed { .. },
-                RunEvent::NodeStarted { .. },
-                RunEvent::RunSuspended { reason, .. }
-            ] if reason == ailu_agents_core::AGENT_APPROVAL_INTERRUPT
+                RunEvent::ApprovalChangesRequested { node_id: gate, producer, .. },
+                RunEvent::RunResumed { node_id: resumed, .. },
+                RunEvent::NodeStarted { node_id: started, .. },
+                RunEvent::RunSuspended { node_id: paused, reason, .. }
+            ] if gate.as_str() == "review" && producer.as_str() == "draft"
+                && resumed == producer && started == producer && paused == producer
+                && reason == ailu_agents_core::AGENT_APPROVAL_INTERRUPT
         ));
 
-        runtime
-            .update_state(
-                &waiting.run_id,
-                [(APPROVED_TOOLS_CHANNEL.into(), json!(["lookup"]))].into(),
-            )
-            .unwrap();
-        let revised = runtime.resume(&waiting.run_id).await.unwrap();
+        approve(&mut spec, waiting);
+        spec["approvedTools"] =
+            json!([{ "name": "lookup", "requestedBy": "draft", "resolvedBy": "reviewer" }]);
+        let (runtime, revised, after_approval) = resume(&spec).await;
+        // The fresh mock requests lookup again, then returns the revised draft.
+        assert_eq!(after_approval.len(), 2);
         assert_eq!(revised.status, GraphStatus::Suspended);
         assert_eq!(revised.current_node_id.as_str(), "review");
         assert!(!revised.channels.contains_key("humanFeedback"));
-        let events = serde_json::to_string(&runtime.events().events()).unwrap();
+        let checkpoint = runtime.checkpointer().load(&revised.run_id).unwrap();
+        assert!(!checkpoint
+            .graph_state
+            .channels
+            .contains_key("humanFeedback"));
+        assert_eq!(checkpoint.graph_state, revised);
+        assert!(!serde_json::to_string(&checkpoint)
+            .unwrap()
+            .contains(comment));
+        let resumed_events = runtime.events().events();
+        assert!(matches!(
+            resumed_events.as_slice(),
+            [
+                RunEvent::RunResumed { node_id: resumed, .. },
+                RunEvent::NodeStarted { node_id: started, .. },
+                RunEvent::NodeCompleted { node_id: completed, .. },
+                RunEvent::NodeStarted { node_id: gate, .. },
+                RunEvent::RunSuspended { node_id: paused, reason, .. }
+            ] if resumed.as_str() == "draft" && started == resumed && completed == resumed
+                && gate.as_str() == "review" && paused == gate && reason == "human-gate"
+        ));
+        events.extend(resumed_events);
+        let events = serde_json::to_string(&events).unwrap();
         assert!(!events.contains("humanFeedback"));
         assert!(!events.contains(comment));
 
         // The producer sees the reviewer's comment on both sides of the tool approval.
-        let ReplayMode::Record { journal, .. } = mode else {
-            unreachable!()
-        };
-        let calls = journal.lock().unwrap();
-        assert_eq!(calls.len(), 2);
-        for call in calls.iter() {
+        for call in before_approval.iter().chain(&after_approval) {
             let seed = &call.request.messages[0];
             assert_eq!(seed.role, "user");
             let (_, state) = seed.content.split_once("\nState: ").unwrap();
@@ -3223,6 +3275,43 @@ mod tests {
             );
             assert_eq!(state["question"], "Draft a quote");
             assert!(state.get("internal").is_none());
+        }
+
+        // Only the approved draft goes to the downstream agent.
+        approve(&mut spec, revised);
+        spec["approvedTools"] = json!([]);
+        let (runtime, done, downstream) = resume(&spec).await;
+        assert_eq!(downstream.len(), 1);
+        assert_eq!(done.status, GraphStatus::Completed);
+        assert_eq!(done.current_node_id.as_str(), "send");
+        assert!(!done.channels.contains_key("humanFeedback"));
+        let checkpoint = runtime.checkpointer().load(&done.run_id).unwrap();
+        assert_eq!(checkpoint.graph_state, done);
+        assert!(!checkpoint
+            .graph_state
+            .channels
+            .contains_key("humanFeedback"));
+        assert!(!serde_json::to_string(&checkpoint)
+            .unwrap()
+            .contains(comment));
+        let events = runtime.events().events();
+        assert!(matches!(
+            events.as_slice(),
+            [
+                RunEvent::RunResumed { node_id: resumed, .. },
+                RunEvent::NodeStarted { node_id: started, .. },
+                RunEvent::NodeCompleted { node_id: completed, .. },
+                RunEvent::RunCompleted { .. }
+            ] if resumed.as_str() == "send" && started == resumed && completed == resumed
+        ));
+        let events = serde_json::to_string(&events).unwrap();
+        assert!(!events.contains("humanFeedback"));
+        assert!(!events.contains(comment));
+        for call in downstream {
+            let prompt = serde_json::to_string(&call.request).unwrap();
+            assert!(prompt.contains("agentResult"));
+            assert!(!prompt.contains("humanFeedback"));
+            assert!(!prompt.contains(comment));
         }
     }
 
@@ -3421,12 +3510,9 @@ mod tests {
                 let mut ids = Vec::new();
                 for request in plan.requests {
                     let id = format!("id-{}", self.records.len());
-                    self.records.insert(
-                        id.clone(),
-                        json!({ "status": "pending", "subject": request.subject,
-                                "runId": request.run_id, "nodeId": request.node_id,
-                                "requestedBy": request.requested_by }),
-                    );
+                    let mut record = json!(request);
+                    record["status"] = json!("pending");
+                    self.records.insert(id.clone(), record);
                     ids.push(id);
                 }
                 state
@@ -7385,5 +7471,27 @@ mod tests {
             error.contains("replay journal has no recorded response"),
             "{result}"
         );
+    }
+
+    #[tokio::test]
+    async fn an_llm_request_error_names_the_field_and_not_the_value_it_received() {
+        // A prompt (or a key) under the wrong type must not come back in the error.
+        let error = llm_complete_json(
+            r#"{"provider":"anthropic","model":"","messages":["secret text"]}"#,
+            "{}",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "invalid LLM request JSON: field `messages`: expected struct LlmMessage"
+        );
+        let error = llm_complete_json(
+            r#"{"provider":"anthropic","model":"","messages":[]}"#,
+            r#""sk-fake-misplaced""#,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, "invalid provider keys JSON: expected a map");
     }
 }
