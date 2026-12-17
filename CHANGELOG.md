@@ -11,6 +11,18 @@ All notable changes to the Ailu engine are documented here. The project follows
   `subgraphId`, `fanOut` references to missing nodes in `parallelTo` or `joinAt`, and empty or
   whitespace-only conditions on any edge. Graphs that passed validation before may now fail.
   Error messages have changed to match TypeScript, and one edge can produce multiple errors.
+  Every entry point that validates on the engine applies these rules: `validate_graph`
+  (N-API `validateGraphJson`, Python `ailu.validate_graph`, C ABI `ailu_validate_graph_json`),
+  `compile_graph_yaml` (N-API `compileGraphYamlJson`, Python `ailu.compile_graph_yaml`, C ABI
+  `ailu_compile_graph_yaml_json`, the `sdks/` bindings over the C ABI, and the Rust `ailu` CLI),
+  and Python `GraphBuilder.compile()`.
+- `compile_graph_yaml` and Python `GraphBuilder.compile()` now fail on a cyclic graph without
+  `recursionLimit`. The YAML compiler used to return such a graph with the
+  `CycleWithoutRecursionLimit` warning, and `GraphBuilder.compile()` accepted it. Set
+  `recursionLimit` in the YAML, or `recursion_limit` in `create_graph`. SDK gap: TypeScript
+  `compileGraphFile` (exported by `@ailu-ai/graph-ailu` and `@ailu-ai/graph-sdk`, and used by
+  the TypeScript CLI) does not run the structural validation, so it still returns the graph with
+  the warning. No release is scheduled yet to align it.
 
 ### Changed
 
