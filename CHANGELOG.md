@@ -32,6 +32,9 @@ All notable changes to the Ailu engine are documented here. The project follows
   response bodies: the SDK logger is off, so `ANTHROPIC_LOG` has no effect on it, and streams are
   read with the client that carries that setting (the SDK wrote stream data that is not JSON to
   `console.error`). Event order is still checked.
+- A stream from the deprecated TypeScript `AnthropicProviderAdapter` that is aborted while its body
+  is being read now throws `APIUserAbortError`. Before this, it could end as a complete response
+  with truncated text.
 
 ## 2.13.0 — 2026-12-17
 
