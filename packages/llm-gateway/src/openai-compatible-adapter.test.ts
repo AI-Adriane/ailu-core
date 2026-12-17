@@ -300,6 +300,22 @@ describe("OpenAICompatibleProviderAdapter", () => {
       }
     });
 
+    it("keeps only the status of a 2xx response that is not JSON", async () => {
+      const marker = "synthetic-upstream-body";
+      vi.stubGlobal("fetch", async () => new Response(marker, { status: 200 }));
+      const adapter = new OpenAICompatibleProviderAdapter({
+        baseUrl: "https://provider.invalid/v1",
+        defaultModel: "mistral-small-latest"
+      });
+
+      const error: unknown = await adapter.complete(baseRequest()).catch((e: unknown) => e);
+
+      // A JSON.parse error quotes only the first characters of the body.
+      expect(inspect(error, { showHidden: true, depth: null })).not.toContain(marker.slice(0, 9));
+      expect(error).toBeInstanceOf(LLMProviderError);
+      expect(error).toHaveProperty("status", 200);
+    });
+
     it("cancels the unread body of a non-2xx response", async () => {
       let cancelled = false;
       const body = new ReadableStream({

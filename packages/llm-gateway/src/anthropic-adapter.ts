@@ -8,6 +8,7 @@ import { createRequire } from "node:module";
 import type { LLMProviderAdapter } from "./interfaces.js";
 import type { LLMContentBlock, LLMRequest, LLMResponse, LLMStreamChunk } from "./types.js";
 
+import { LLMProviderError } from "./errors.js";
 import { outputLimit } from "./output-limit.js";
 
 const DEFAULT_MODEL = "claude-opus-4-8";
@@ -192,6 +193,23 @@ const anthropicCtor = (): AnthropicCtor => {
   return cachedAnthropicCtor;
 };
 
+/** SDK and JSON parse errors quote the response body: replace them with the status only. */
+const withoutBody = (error: unknown): unknown => {
+  if (!(error instanceof Error)) return error;
+  if ("status" in error && typeof error.status === "number") {
+    return new LLMProviderError(error.status);
+  }
+  // An `error` event in a stream has a body and no status; it arrives on a 200, like invalid JSON.
+  if (
+    ("error" in error && error.error !== undefined) ||
+    error instanceof SyntaxError ||
+    error.cause instanceof SyntaxError
+  ) {
+    return new LLMProviderError(200);
+  }
+  return error;
+};
+
 /** Wraps a real Anthropic client. This is the only code that touches the SDK (lazily). */
 const createDefaultPort = (apiKey?: string): AnthropicClientPort => {
   const Ctor = anthropicCtor();
@@ -247,14 +265,22 @@ const createDefaultPort = (apiKey?: string): AnthropicClientPort => {
 
   return {
     async create(params) {
-      return client.messages.create(toSdkParams(params));
+      try {
+        return await client.messages.create(toSdkParams(params));
+      } catch (error) {
+        throw withoutBody(error);
+      }
     },
     async *stream(params) {
-      const live = client.messages.stream({ ...toSdkParams(params), stream: true });
-      for await (const event of live) {
-        if (event.type === "content_block_delta" && event.delta.type === "text_delta") {
-          yield { delta: event.delta.text, done: false };
+      try {
+        const live = client.messages.stream({ ...toSdkParams(params), stream: true });
+        for await (const event of live) {
+          if (event.type === "content_block_delta" && event.delta.type === "text_delta") {
+            yield { delta: event.delta.text, done: false };
+          }
         }
+      } catch (error) {
+        throw withoutBody(error);
       }
       yield { delta: "", done: true };
     }

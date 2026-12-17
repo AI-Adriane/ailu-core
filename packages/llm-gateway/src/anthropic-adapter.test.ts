@@ -1,4 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { inspect } from "node:util";
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { LLMProviderError } from "./errors.js";
 
 import {
   AnthropicProviderAdapter,
@@ -217,5 +221,63 @@ describe("AnthropicProviderAdapter", () => {
     expect(chunks.map((c) => c.delta).join("")).toBe("hello");
     expect(chunks.at(-1)?.done).toBe(true);
     expect(calls[0]?.maxTokens).toBe(16000);
+  });
+});
+
+describe("AnthropicProviderAdapter default port errors", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const key = "synthetic-echoed-key-marker";
+  const prompt = "synthetic-echoed-prompt-marker";
+  const errorJson = JSON.stringify({
+    type: "error",
+    error: { type: "authentication_error", message: `bad key ${key}, prompt ${prompt}` }
+  });
+  const req: LLMRequest = {
+    provider: "anthropic",
+    model: "claude-opus-4-8",
+    messages: [{ role: "user", content: "Hi" }]
+  };
+  const complete = (adapter: AnthropicProviderAdapter): Promise<unknown> => adapter.complete(req);
+  const stream = async (adapter: AnthropicProviderAdapter): Promise<unknown> => {
+    for await (const chunk of adapter.stream(req)) void chunk;
+    return undefined;
+  };
+  const json = "application/json";
+  const sse = "text/event-stream";
+
+  it.each([
+    ["complete, 401", complete, 401, json, errorJson],
+    ["stream, 401", stream, 401, json, errorJson],
+    ["stream, error event", stream, 200, sse, `event: error\ndata: ${errorJson}\n\n`],
+    ["complete, 200 that is not JSON", complete, 200, json, key]
+  ])("keeps only the status: %s", async (_name, call, status, contentType, body) => {
+    const fetchStub = vi.fn(
+      async () => new Response(body, { status, headers: { "content-type": contentType } })
+    );
+    vi.stubGlobal("fetch", fetchStub);
+    const adapter = new AnthropicProviderAdapter({ apiKey: "synthetic-key" });
+
+    const error: unknown = await call(adapter).catch((e: unknown) => e);
+
+    expect(fetchStub).toHaveBeenCalled();
+    const deep = { showHidden: true, depth: null };
+    const e = error as Error;
+    const surfaces = [
+      String(e),
+      e.message,
+      inspect(e.cause, deep),
+      inspect(Reflect.get(e, "error"), deep),
+      ...Object.getOwnPropertyNames(e).map((name) => inspect(Reflect.get(e, name), deep))
+    ];
+    for (const surface of surfaces) {
+      // A JSON.parse error quotes only the first characters of the body.
+      expect(surface).not.toContain(key.slice(0, 9));
+      expect(surface).not.toContain(prompt);
+    }
+    expect(error).toBeInstanceOf(LLMProviderError);
+    expect(error).toHaveProperty("status", status);
   });
 });

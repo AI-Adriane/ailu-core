@@ -344,7 +344,10 @@ const createDefaultPort = (baseUrl: string, apiKey?: string): OpenAICompatibleTr
         await res.body?.cancel().catch(() => {});
         throw new LLMProviderError(res.status);
       }
-      return (await res.json()) as OpenAIChatResponse;
+      return (await res.json().catch((error: unknown) => {
+        // A JSON parse error quotes the response body.
+        throw error instanceof SyntaxError ? new LLMProviderError(res.status) : error;
+      })) as OpenAIChatResponse;
     }
   };
 };

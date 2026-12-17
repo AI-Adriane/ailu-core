@@ -7,8 +7,11 @@ All notable changes to the Ailu engine are documented here. The project follows
 
 ### Breaking
 
-- The deprecated TypeScript `OpenAICompatibleProviderAdapter` no longer keeps the response body:
-  `LLMProviderError` carries the status only.
+- No TypeScript chat error carries the response body anymore. The deprecated
+  `OpenAICompatibleProviderAdapter` no longer keeps the response body and `AnthropicProviderAdapter`
+  no longer rethrows the SDK error: for a non-2xx response, an error event in a stream or a
+  response that is not valid JSON, both throw `LLMProviderError`, which carries the status only.
+  Its constructor now takes the status alone.
 
 ## 2.13.0 — 2026-12-17
 
