@@ -67,15 +67,21 @@ impl HttpFilesystemBackend {
         if let Some(token) = &self.token {
             builder = builder.bearer_auth(token);
         }
-        let unavailable = |reason: String| FsError::ServiceUnavailable { reason };
+        // The status only, or a fixed reason: reqwest's error text names the service URL.
         let response = builder
             .send()
             .await
-            .map_err(|error| unavailable(error.to_string()))?
-            .error_for_status()
-            .map_err(|error| unavailable(error.to_string()))?;
-        let value: Value = response.json().await.map_err(|error| FsError::Backend {
-            reason: error.to_string(),
+            .map_err(|_| FsError::ServiceUnavailable {
+                reason: "no complete response (network error or timeout)".to_owned(),
+            })?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(FsError::ServiceUnavailable {
+                reason: format!("fs service returned {status}"),
+            });
+        }
+        let value: Value = response.json().await.map_err(|_| FsError::Backend {
+            reason: "no complete JSON response".to_owned(),
         })?;
         // A service-reported semantic error (NotFound, PermissionDenied, …) rides a 200
         // with an `error` envelope; surface it verbatim.
@@ -224,5 +230,53 @@ mod tests {
             matches!(err, FsError::ServiceUnavailable { .. }),
             "got: {err:?}"
         );
+    }
+
+    /// A refused connection, a non-2xx and a body cut short each give a fixed reason, without
+    /// the request URL that reqwest's error text names.
+    #[tokio::test]
+    async fn a_failed_service_reports_a_fixed_reason_without_the_url() {
+        let assert_no_url = |err: &FsError| {
+            let debug = format!("{err:?}");
+            assert!(!debug.contains("url-marker"), "{debug}");
+            assert!(!debug.contains("127.0.0.1"), "{debug}");
+        };
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let backend = backend_at(format!("http://127.0.0.1:{port}/url-marker"));
+        let err = backend.read("x", None).await.expect_err("refused");
+        assert_eq!(
+            err.to_string(),
+            "filesystem backend unavailable: no complete response (network error or timeout)"
+        );
+        assert_no_url(&err);
+
+        for (head, expected) in [
+            (
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
+                "filesystem backend unavailable: fs service returned 503 Service Unavailable",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"path\"",
+                "backend error: no complete JSON response",
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                stream.write_all(head.as_bytes()).unwrap();
+            });
+            let backend = backend_at(format!("http://{addr}/url-marker"));
+            let err = backend.read("x", None).await.expect_err("fails");
+            server.join().unwrap();
+            assert_eq!(err.to_string(), expected);
+            assert_no_url(&err);
+        }
     }
 }

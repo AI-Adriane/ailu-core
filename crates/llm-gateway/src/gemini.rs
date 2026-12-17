@@ -33,6 +33,7 @@ use serde_json::{json, Map, Value};
 
 use crate::error::LlmError;
 use crate::gateway::{LlmProviderAdapter, TokenSink};
+use crate::http::{NO_JSON_RESPONSE, NO_RESPONSE};
 use crate::sse::SseDecoder;
 use crate::types::{
     ContentBlock, LlmProvider, LlmRequest, LlmResponse, LlmToolCall, LlmUsage, MediaSource,
@@ -579,7 +580,7 @@ impl GeminiPort for HttpGeminiPort {
             .json(&body)
             .send()
             .await
-            .map_err(|err| LlmError::Provider(format!("gemini request failed: {err}")))?;
+            .map_err(|_| LlmError::Provider(format!("gemini request failed: {NO_RESPONSE}")))?;
 
         let status = response.status();
         if !status.is_success() {
@@ -587,10 +588,9 @@ impl GeminiPort for HttpGeminiPort {
             return Err(LlmError::Provider(format!("gemini returned {status}")));
         }
 
-        response
-            .json::<GeminiRawResponse>()
-            .await
-            .map_err(|err| LlmError::Provider(format!("gemini response decode failed: {err}")))
+        response.json::<GeminiRawResponse>().await.map_err(|_| {
+            LlmError::Provider(format!("gemini response decode failed: {NO_JSON_RESPONSE}"))
+        })
     }
 
     /// Real SSE over `POST {base}/models/{model}:streamGenerateContent?alt=sse`. Frames the
@@ -615,7 +615,9 @@ impl GeminiPort for HttpGeminiPort {
             .json(&body)
             .send()
             .await
-            .map_err(|err| LlmError::Provider(format!("gemini stream request failed: {err}")))?;
+            .map_err(|_| {
+                LlmError::Provider(format!("gemini stream request failed: {NO_RESPONSE}"))
+            })?;
 
         let status = response.status();
         if !status.is_success() {
@@ -627,8 +629,9 @@ impl GeminiPort for HttpGeminiPort {
         let mut accumulator = GeminiStreamAccumulator::default();
         let mut stream = response.bytes_stream();
         while let Some(chunk) = stream.next().await {
-            let bytes = chunk
-                .map_err(|err| LlmError::Provider(format!("gemini stream read failed: {err}")))?;
+            let bytes = chunk.map_err(|_| {
+                LlmError::Provider(format!("gemini stream read failed: {NO_RESPONSE}"))
+            })?;
             for payload in decoder.push_bytes(&bytes) {
                 if let Some(delta) = accumulator.push_event(&payload) {
                     on_delta(&delta);
@@ -1180,5 +1183,36 @@ mod tests {
                 "stream: {stream}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_failed_transport_reports_a_fixed_message_without_the_url() {
+        use crate::http::{assert_fixed_error, refused_base_url, serve_cut_short};
+
+        let refused = HttpGeminiPort::with_base_url("sk-test", refused_base_url());
+        let error = refused
+            .generate("m".to_owned(), json!({}))
+            .await
+            .unwrap_err();
+        assert_fixed_error(&error, "provider error: gemini request failed: no complete response (network error or timeout)");
+        let error = refused
+            .generate_stream("m".to_owned(), json!({}), &|_| {})
+            .await
+            .unwrap_err();
+        assert_fixed_error(&error, "provider error: gemini stream request failed: no complete response (network error or timeout)");
+
+        let (base_url, server) = serve_cut_short(2);
+        let cut = HttpGeminiPort::with_base_url("sk-test", base_url);
+        let error = cut.generate("m".to_owned(), json!({})).await.unwrap_err();
+        assert_fixed_error(
+            &error,
+            "provider error: gemini response decode failed: no complete JSON response",
+        );
+        let error = cut
+            .generate_stream("m".to_owned(), json!({}), &|_| {})
+            .await
+            .unwrap_err();
+        assert_fixed_error(&error, "provider error: gemini stream read failed: no complete response (network error or timeout)");
+        server.join().expect("server");
     }
 }

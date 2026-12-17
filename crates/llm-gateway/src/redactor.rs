@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::LlmError;
 use crate::gateway::LlmGateway;
+use crate::http::{NO_JSON_RESPONSE, NO_RESPONSE};
 use crate::types::{ContentBlock, LlmRequest, LlmResponse};
 
 /// Scrubs PII from an outbound request before it reaches a provider.
@@ -209,7 +210,13 @@ impl PiiRedactor for HttpPiiRedactor {
                     response.texts.len()
                 )
             }
-            Err(error) => error.to_string(),
+            // The status only, or a fixed reason: reqwest's error text names the service URL.
+            Err(error) => match error.status() {
+                Some(status) => format!("redaction service returned {status}"),
+                // reqwest reports a body cut short as a decode error too.
+                None if error.is_decode() => NO_JSON_RESPONSE.to_owned(),
+                None => NO_RESPONSE.to_owned(),
+            },
         };
         if self.fail_closed {
             return Err(LlmError::PiiBlocked(format!(
@@ -513,6 +520,38 @@ mod tests {
         assert_eq!(
             server.join().unwrap(),
             serde_json::json!({ "texts": ["hi"] })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_redaction_service_reports_a_fixed_message_without_the_url() {
+        use crate::http::{assert_fixed_error, refused_base_url, serve_cut_short, serve_once};
+
+        let blocked = "blocked by PII policy: PII redaction unavailable and \
+                       AILU_PII_REDACTOR_FAIL_CLOSED is set";
+        let request = || request_with(vec![LlmMessage::text("user", "hi")], None);
+
+        let refused = HttpPiiRedactor::new(refused_base_url(), None).with_fail_closed(true);
+        let error = refused.redact_request(request()).await.unwrap_err();
+        assert_fixed_error(
+            &error,
+            &format!("{blocked}: no complete response (network error or timeout)"),
+        );
+
+        let (base_url, server) = serve_cut_short(1);
+        let cut = HttpPiiRedactor::new(base_url, None).with_fail_closed(true);
+        let error = cut.redact_request(request()).await.unwrap_err();
+        server.join().expect("server");
+        assert_fixed_error(&error, &format!("{blocked}: no complete JSON response"));
+
+        let (base_url, server) = serve_once("500 Internal Server Error", "{}");
+        let failing =
+            HttpPiiRedactor::new(format!("{base_url}/url-marker"), None).with_fail_closed(true);
+        let error = failing.redact_request(request()).await.unwrap_err();
+        server.join().expect("server");
+        assert_fixed_error(
+            &error,
+            &format!("{blocked}: redaction service returned 500 Internal Server Error"),
         );
     }
 }

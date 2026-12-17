@@ -3,6 +3,15 @@
 All notable changes to the Ailu engine are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Changed
+
+- Network errors from the Rust chat providers, the cross-encoder, the PII redactor and the HTTP
+  filesystem backend no longer include the request URL: like embeddings, they now report a fixed
+  message (`provider error: anthropic request failed: no complete response (network error or
+  timeout)`).
+
 ## 2.13.0 — 2026-12-17
 
 ### Changed
