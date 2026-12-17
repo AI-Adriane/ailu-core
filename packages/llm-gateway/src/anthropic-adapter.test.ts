@@ -3,7 +3,7 @@ import { inspect } from "node:util";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { LLMProviderError } from "./errors.js";
+import { LLMInvalidApiKeyError, LLMProviderError } from "./errors.js";
 
 import {
   AnthropicProviderAdapter,
@@ -228,6 +228,27 @@ describe("AnthropicProviderAdapter", () => {
 describe("AnthropicProviderAdapter default port errors", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it.each([
+    ["an internal line feed", "sk-fake-AAA\nzzmarkerzz"],
+    ["an internal CRLF", "sk-fake-AAA\r\nzzmarkerzz"],
+    ["a trailing line feed", "sk-fake-AAA-zzmarkerzz\n"],
+    ["a NUL", "sk-fake-AAA\u0000zzmarkerzz"],
+    ["a DEL", "sk-fake-AAA\u007fzzmarkerzz"]
+  ])("rejects an API key with %s at construction, without quoting it", (_name, apiKey) => {
+    let error: unknown;
+    try {
+      new AnthropicProviderAdapter({ apiKey });
+    } catch (e) {
+      error = e;
+    }
+
+    expect(error).toBeInstanceOf(LLMInvalidApiKeyError);
+    expect((error as Error).message).toBe("LLM API key contains a control character.");
+    const seen = String(error) + inspect(error, { showHidden: true, depth: null });
+    expect(seen).not.toContain("sk-fake");
+    expect(seen).not.toContain("zzmarkerzz");
   });
 
   const key = "synthetic-echoed-key-marker";

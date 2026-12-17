@@ -10,7 +10,7 @@ import {
   type OpenAICompatibleTransportPort
 } from "./openai-compatible-adapter.js";
 import { DefaultLLMGateway } from "./gateway.js";
-import { LLMProviderError } from "./errors.js";
+import { LLMInvalidApiKeyError, LLMProviderError } from "./errors.js";
 import type { LLMRequest } from "./types.js";
 
 const baseRequest = (over?: Partial<LLMRequest>): LLMRequest => ({
@@ -271,6 +271,27 @@ describe("OpenAICompatibleProviderAdapter", () => {
   describe("default fetch port", () => {
     afterEach(() => {
       vi.unstubAllGlobals();
+    });
+
+    it.each([
+      ["an internal line feed", "sk-fake-AAA\nzzmarkerzz"],
+      ["an internal CRLF", "sk-fake-AAA\r\nzzmarkerzz"],
+      ["a trailing line feed", "sk-fake-AAA-zzmarkerzz\n"],
+      ["a NUL", "sk-fake-AAA\u0000zzmarkerzz"],
+      ["a DEL", "sk-fake-AAA\u007fzzmarkerzz"]
+    ])("rejects an API key with %s at construction, without quoting it", (_name, apiKey) => {
+      let error: unknown;
+      try {
+        OpenAICompatibleProviderAdapter.mistral(apiKey);
+      } catch (e) {
+        error = e;
+      }
+
+      expect(error).toBeInstanceOf(LLMInvalidApiKeyError);
+      expect((error as Error).message).toBe("LLM API key contains a control character.");
+      const seen = String(error) + inspect(error, { showHidden: true, depth: null });
+      expect(seen).not.toContain("sk-fake");
+      expect(seen).not.toContain("zzmarkerzz");
     });
 
     it("keeps only the status of a non-2xx response", async () => {

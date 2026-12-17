@@ -20,6 +20,13 @@ All notable changes to the Ailu engine are documented here. The project follows
 - `@ailu-ai/graph-sdk` exports `LLMProviderError`, so callers of the deprecated TypeScript chat
   adapters it already exports can test for it with `instanceof`. TypeScript only.
 
+### Changed
+
+- The deprecated TypeScript `AnthropicProviderAdapter` and `OpenAICompatibleProviderAdapter` reject
+  an `apiKey` option that contains a control character when they are constructed, including a
+  trailing line feed: trim a key read from a file. Before this, `fetch` quoted the key in its
+  invalid header error. A key the Anthropic SDK reads from the environment is not checked.
+
 ## 2.13.0 — 2026-12-17
 
 ### Changed

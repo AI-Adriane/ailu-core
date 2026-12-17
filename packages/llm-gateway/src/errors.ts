@@ -33,3 +33,17 @@ export class LLMProviderError extends Error {
     this.status = status;
   }
 }
+
+/** An API key with a control character. Fixed message: `Headers` would quote the key in its own. */
+export class LLMInvalidApiKeyError extends Error {
+  public constructor() {
+    super("LLM API key contains a control character.");
+    this.name = "LLMInvalidApiKeyError";
+  }
+}
+
+export const assertApiKey = (apiKey: string | undefined): void => {
+  if (apiKey !== undefined && /\p{Cc}/u.test(apiKey)) {
+    throw new LLMInvalidApiKeyError();
+  }
+};

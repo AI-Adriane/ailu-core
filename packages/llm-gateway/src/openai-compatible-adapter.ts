@@ -9,7 +9,7 @@ import type {
   LLMStreamChunk,
   LLMToolCall
 } from "./types.js";
-import { LLMProviderError } from "./errors.js";
+import { assertApiKey, LLMProviderError } from "./errors.js";
 
 const MISTRAL_BASE_URL = "https://api.mistral.ai/v1";
 const MISTRAL_DEFAULT_MODEL = "mistral-small-latest";
@@ -107,6 +107,7 @@ export class OpenAICompatibleProviderAdapter implements LLMProviderAdapter {
   private readonly defaultModel: string;
 
   public constructor(options: OpenAICompatibleAdapterOptions) {
+    assertApiKey(options.apiKey);
     this.provider = options.provider ?? "mistral";
     this.baseUrl = options.baseUrl;
     this.defaultModel = options.defaultModel;
