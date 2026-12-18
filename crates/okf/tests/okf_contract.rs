@@ -188,6 +188,7 @@ fn a_dash_without_a_following_space_is_not_a_list_item() {
     assert_eq!(doc.frontmatter, Some(map(&[("other", json!("y"))])));
 }
 
+// Subset limitation, same as the TypeScript implementation.
 #[test]
 fn a_blank_line_ends_a_block_list() {
     let doc = parse_okf_document("---\ntags:\n  - a\n\n  - b\n---\nbody");
@@ -272,7 +273,7 @@ fn the_body_is_trimmed_on_both_sides() {
 }
 
 #[test]
-fn a_blank_line_between_the_fences_is_an_empty_frontmatter() {
+fn a_blank_line_between_the_fences_adds_no_fields() {
     let doc = parse_okf_document("---\n\n---\nbody");
     assert_eq!(doc.doc_type, "document");
     assert_eq!(doc.body, "body");
@@ -362,14 +363,19 @@ fn extract_links_matches_a_label_then_a_target_and_trims_it() {
     assert_eq!(extract_links(""), Vec::<String>::new());
     assert_eq!(extract_links("[a](b)"), strings(&["b"]));
     assert_eq!(extract_links("[a]( ./x.md )"), strings(&["./x.md"]));
+    // Images are links too, as in the TypeScript implementation.
     assert_eq!(extract_links("![img](pic.png)"), strings(&["pic.png"]));
+    // A label may contain an opening bracket.
+    assert_eq!(extract_links("[a [b](c)"), strings(&["c"]));
     assert_eq!(extract_links("[a](z) [b](y)"), strings(&["z", "y"]));
     assert_eq!(extract_links("é[é](ü.md)é"), strings(&["ü.md"]));
 }
 
 #[test]
 fn extract_links_ignores_incomplete_syntax() {
-    for body in ["[a]", "see [a]", "[a](b", "[a]()", "[a](   )", "[a] (b)"] {
+    for body in [
+        "[", "[abc", "[a]", "see [a]", "[a](b", "[a]()", "[a](   )", "[a] (b)",
+    ] {
         assert_eq!(extract_links(body), Vec::<String>::new(), "{body:?}");
     }
 }
@@ -378,7 +384,6 @@ fn extract_links_ignores_incomplete_syntax() {
 fn extract_links_resumes_after_a_failed_label() {
     assert_eq!(extract_links("[x] [a](b)"), strings(&["b"]));
     assert_eq!(extract_links("[a][b](c)"), strings(&["c"]));
-    assert_eq!(extract_links("[a [b](c)"), strings(&["c"]));
 }
 
 #[test]
@@ -549,7 +554,7 @@ fn an_index_lists_one_line_per_entry_with_fallbacks() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn the_json_wire_omits_absent_fields_and_uses_camel_case_keys() {
+fn the_json_wire_omits_absent_fields_and_names_the_type_key() {
     assert_eq!(
         serde_json::to_value(parse_okf_document("")).unwrap(),
         json!({"type": "document", "body": ""})
