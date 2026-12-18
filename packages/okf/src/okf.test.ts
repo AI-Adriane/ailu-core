@@ -460,8 +460,8 @@ describe("@ailu-ai/okf — serialize frontmatter values", () => {
         flag: true,
         list: ["a: b", "c", 1, null, { x: 1 }],
         meta: { k: 1 },
-        nothing: null,
         note: "x: y",
+        nothing: null,
         word: "plain"
       },
       body: "b"
@@ -475,8 +475,8 @@ describe("@ailu-ai/okf — serialize frontmatter values", () => {
         "flag: true",
         'list: ["a: b", c, 1, null, {"x":1}]',
         'meta: {"k":1}',
-        "nothing: null",
         'note: "x: y"',
+        "nothing: null",
         "word: plain",
         "---",
         "b",
