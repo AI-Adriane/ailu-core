@@ -405,6 +405,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_empty_batch_leaves_the_parent_budget_intact() {
+        with_fan_out_scope(async {
+            drop(FanOutBatch::new(0, true));
+            exhaust_admission();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn the_remainder_of_an_uneven_split_goes_to_the_first_branches() {
+        with_fan_out_scope(async {
+            admit_items(1).unwrap();
+            // 511 items left: the first of two branches gets 256, the second 255.
+            let batch = FanOutBatch::new(2, true);
+            let first = batch
+                .run(0, async { (admit_items(128), admit_items(128)) })
+                .await;
+            assert_eq!(first, (Ok(()), Ok(())));
+            assert!(batch
+                .run(1, async { admit_items(128).and(admit_items(128)) })
+                .await
+                .is_err());
+        })
+        .await;
+    }
+
+    fn nested_batches(
+        levels: usize,
+        dynamic: bool,
+        count: usize,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), String>>>> {
+        Box::pin(async move {
+            if levels == 0 {
+                return admit_items(count);
+            }
+            let batch = FanOutBatch::new(1, dynamic);
+            batch
+                .run(0, nested_batches(levels - 1, dynamic, count))
+                .await
+        })
+    }
+
+    #[tokio::test]
+    async fn dynamic_nesting_stops_admitting_items_at_the_depth_limit() {
+        with_fan_out_scope(async {
+            nested_batches(MAX_FAN_OUT_DEPTH - 1, true, 1)
+                .await
+                .unwrap();
+            assert_eq!(
+                nested_batches(MAX_FAN_OUT_DEPTH, true, 1).await,
+                Err(format!(
+                    "fan-out nesting limit of {MAX_FAN_OUT_DEPTH} exceeded"
+                ))
+            );
+            // An empty map admits nothing, so it never trips the depth limit.
+            nested_batches(MAX_FAN_OUT_DEPTH, true, 0).await.unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn static_branches_do_not_count_toward_the_depth_limit() {
+        with_fan_out_scope(async {
+            nested_batches(MAX_FAN_OUT_DEPTH + 1, false, 1)
+                .await
+                .unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn nested_scopes_share_admission_and_rejection_does_not_consume_budget() {
         with_fan_out_scope(async {
             assert!(admit_items(DEFAULT_FAN_OUT_ITEMS + 1).is_err());
