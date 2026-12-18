@@ -436,6 +436,189 @@ mod tests {
         assert_eq!(got.body, "# new body");
     }
 
+    const NS: &str = "skill:t:org";
+
+    fn refs(skills: &[Skill]) -> Vec<String> {
+        skills.iter().map(Skill::reference).collect()
+    }
+
+    #[tokio::test]
+    async fn register_keeps_distinct_namespace_name_and_version_apart() {
+        let store = InMemorySkillStore::new();
+        let mut other_ns = skill("a", "1.0.0", "other namespace", None);
+        other_ns.namespace = "skill:other:org".to_owned();
+        for s in [
+            skill("a", "1.0.0", "base", None),
+            skill("a", "2.0.0", "other version", None),
+            skill("b", "1.0.0", "other name", None),
+            other_ns,
+        ] {
+            store.register(s).await.unwrap();
+        }
+        for (ns, name, version, expected) in [
+            (NS, "a", "1.0.0", "base"),
+            (NS, "a", "2.0.0", "other version"),
+            (NS, "b", "1.0.0", "other name"),
+            ("skill:other:org", "a", "1.0.0", "other namespace"),
+        ] {
+            let got = store.get(ns, name, version).await.unwrap().unwrap();
+            assert_eq!(got.description, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn get_resolves_only_the_exact_namespace_name_and_version() {
+        let store = InMemorySkillStore::from_skills(vec![skill("a", "1.0.0", "x", None)]);
+        assert!(store.get(NS, "a", "1.0.0").await.unwrap().is_some());
+        assert!(store
+            .get("skill:other:org", "a", "1.0.0")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(store.get(NS, "a", "2.0.0").await.unwrap().is_none());
+        assert!(store.get(NS, "b", "1.0.0").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn from_skills_prepopulates_the_store() {
+        let store = InMemorySkillStore::from_skills(vec![
+            skill("a", "1.0.0", "x", Some(vec![1.0, 0.0])),
+            skill("b", "1.0.0", "y", Some(vec![0.0, 1.0])),
+        ]);
+        let got = store
+            .select(NS, &["b@1.0.0".to_owned()], Some(&[1.0, 0.0]), 1)
+            .await
+            .unwrap();
+        assert_eq!(refs(&got), ["b@1.0.0", "a@1.0.0"]);
+    }
+
+    #[tokio::test]
+    async fn select_pins_by_exact_name_and_version() {
+        let store = InMemorySkillStore::from_skills(vec![
+            skill("a", "1.0.0", "a1", None),
+            skill("a", "2.0.0", "a2", None),
+            skill("b", "2.0.0", "b2", None),
+        ]);
+        let got = store
+            .select(NS, &["a@2.0.0".to_owned()], None, 0)
+            .await
+            .unwrap();
+        assert_eq!(refs(&got), ["a@2.0.0"]);
+        // Neither a matching name with another version nor a matching version with another name.
+        let got = store
+            .select(NS, &["a@3.0.0".to_owned(), "c@2.0.0".to_owned()], None, 0)
+            .await
+            .unwrap();
+        assert!(got.is_empty());
+    }
+
+    #[tokio::test]
+    async fn select_pin_splits_on_the_last_at_sign() {
+        let store = InMemorySkillStore::from_skills(vec![skill("team@policy", "1.0.0", "x", None)]);
+        let got = store
+            .select(NS, &["team@policy@1.0.0".to_owned()], None, 0)
+            .await
+            .unwrap();
+        assert_eq!(refs(&got), ["team@policy@1.0.0"]);
+    }
+
+    #[tokio::test]
+    async fn select_never_pins_a_foreign_namespace_or_tombstoned_skill() {
+        let mut foreign = skill("foreign", "1.0.0", "x", None);
+        foreign.namespace = "skill:other:org".to_owned();
+        let mut dead = skill("dead", "1.0.0", "x", None);
+        dead.tombstoned = true;
+        let store = InMemorySkillStore::from_skills(vec![foreign, dead]);
+        let got = store
+            .select(
+                NS,
+                &["foreign@1.0.0".to_owned(), "dead@1.0.0".to_owned()],
+                None,
+                0,
+            )
+            .await
+            .unwrap();
+        assert!(got.is_empty());
+    }
+
+    #[tokio::test]
+    async fn select_returns_pinned_skills_in_declared_order() {
+        let store = InMemorySkillStore::from_skills(vec![
+            skill("first", "1.0.0", "x", None),
+            skill("second", "1.0.0", "y", None),
+        ]);
+        let got = store
+            .select(
+                NS,
+                &["second@1.0.0".to_owned(), "first@1.0.0".to_owned()],
+                None,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(refs(&got), ["second@1.0.0", "first@1.0.0"]);
+    }
+
+    #[tokio::test]
+    async fn select_with_k_zero_yields_the_pinned_set_only() {
+        let store = InMemorySkillStore::from_skills(vec![
+            skill("a", "1.0.0", "x", Some(vec![1.0, 0.0])),
+            skill("b", "1.0.0", "y", Some(vec![1.0, 0.0])),
+        ]);
+        let got = store
+            .select(NS, &["a@1.0.0".to_owned()], Some(&[1.0, 0.0]), 0)
+            .await
+            .unwrap();
+        assert_eq!(refs(&got), ["a@1.0.0"]);
+        // Without a query there is no advisory pass either, whatever `k` is.
+        let got = store.select(NS, &[], None, 5).await.unwrap();
+        assert!(got.is_empty());
+    }
+
+    #[tokio::test]
+    async fn select_advisory_skips_embeddingless_skills() {
+        let store = InMemorySkillStore::from_skills(vec![
+            skill("pin-only", "1.0.0", "never vector-ranked", None),
+            skill("ranked", "1.0.0", "x", Some(vec![0.0, 1.0])),
+        ]);
+        // `ranked` is orthogonal to the query (score 0): still selectable. `pin-only` is not.
+        let got = store.select(NS, &[], Some(&[1.0, 0.0]), 5).await.unwrap();
+        assert_eq!(refs(&got), ["ranked@1.0.0"]);
+    }
+
+    #[tokio::test]
+    async fn select_advisory_breaks_score_ties_by_insertion_order() {
+        let store = InMemorySkillStore::from_skills(vec![
+            skill("early", "1.0.0", "x", Some(vec![1.0, 0.0])),
+            skill("late", "1.0.0", "y", Some(vec![2.0, 0.0])),
+            skill("best", "1.0.0", "z", Some(vec![1.0, 0.0])),
+        ]);
+        let got = store.select(NS, &[], Some(&[1.0, 0.0]), 2).await.unwrap();
+        assert_eq!(refs(&got), ["early@1.0.0", "late@1.0.0"]);
+    }
+
+    #[tokio::test]
+    async fn tombstone_targets_only_the_exact_namespace_name_and_version() {
+        let mut other_ns = skill("a", "1.0.0", "x", None);
+        other_ns.namespace = "skill:other:org".to_owned();
+        // `tombstone` hits the first match, so the decoys come before the target.
+        let store = InMemorySkillStore::from_skills(vec![
+            other_ns,
+            skill("a", "2.0.0", "x", None),
+            skill("b", "1.0.0", "x", None),
+            skill("a", "1.0.0", "x", None),
+        ]);
+        store.tombstone(NS, "a", "1.0.0").await.unwrap();
+        assert!(store.get(NS, "a", "1.0.0").await.unwrap().is_none());
+        assert!(store.get(NS, "a", "2.0.0").await.unwrap().is_some());
+        assert!(store.get(NS, "b", "1.0.0").await.unwrap().is_some());
+        assert!(store
+            .get("skill:other:org", "a", "1.0.0")
+            .await
+            .unwrap()
+            .is_some());
+    }
+
     #[test]
     fn parse_skill_md_splits_frontmatter_and_body() {
         let md = "---\nname: refund-policy\nversion: 1.2.0\ndescription: how to issue refunds\nrequires: [refund, lookup_order]\n---\n# Refund policy\n\nAlways verify the order first.\n";
@@ -471,5 +654,99 @@ mod tests {
     fn parse_skill_md_rejects_missing_frontmatter() {
         assert!(parse_skill_md("no frontmatter here").is_err());
         assert!(parse_skill_md("---\ndescription: x\n---\nbody").is_err()); // no name/version
+    }
+
+    #[test]
+    fn parse_skill_md_tolerates_leading_whitespace_and_crlf() {
+        let md = "\n  \r\n---\r\nname: s\r\nversion: 1.0.0\r\n---\r\n# Title\r\nbody\r\n";
+        let parsed = parse_skill_md(md).unwrap();
+        assert_eq!(parsed.name, "s");
+        assert_eq!(parsed.version, "1.0.0");
+        assert!(parsed.body.starts_with("# Title"));
+    }
+
+    #[test]
+    fn parse_skill_md_closes_frontmatter_at_a_dashes_line_only() {
+        let md = "---\nname: s\nversion: 1.0.0\ndescription: pros --- cons\n---\nbody\n";
+        let parsed = parse_skill_md(md).unwrap();
+        assert_eq!(parsed.description, "pros --- cons");
+        assert_eq!(parsed.body, "body\n");
+    }
+
+    #[test]
+    fn parse_skill_md_requires_both_name_and_version() {
+        for md in ["---\nname: s\n---\nbody", "---\nversion: 1.0.0\n---\nbody"] {
+            let err = parse_skill_md(md).err().expect("missing field must fail");
+            assert_eq!(
+                err.to_string(),
+                "skill store error: SKILL.md frontmatter needs `name` and `version`"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_skill_md_reports_each_malformed_frontmatter() {
+        let msg = |md: &str| {
+            parse_skill_md(md)
+                .err()
+                .expect("malformed frontmatter must fail")
+                .to_string()
+        };
+        assert_eq!(
+            msg("name: s"),
+            "skill store error: SKILL.md must start with a `---` frontmatter block"
+        );
+        assert_eq!(
+            msg("---\nname: s\nversion: 1"),
+            "skill store error: SKILL.md frontmatter is not closed with `---`"
+        );
+        assert!(msg("---\nname: [oops\n---\nbody")
+            .starts_with("skill store error: SKILL.md frontmatter is not valid YAML: "));
+    }
+
+    #[test]
+    fn skill_serializes_camel_case_and_omits_empty_fields() {
+        let mut full = skill("s", "1.0.0", "d", Some(vec![1.0]));
+        full.allowed_tools = vec!["t".to_owned()];
+        full.resources = vec![SkillResource {
+            kind: "kb".to_owned(),
+            reference: "doc-1".to_owned(),
+        }];
+        full.provenance.attestation_id = Some("att-1".to_owned());
+        full.tombstoned = true;
+        let json = serde_json::to_value(&full).unwrap();
+        assert_eq!(json["allowedTools"], serde_json::json!(["t"]));
+        assert_eq!(json["embeddingModel"], "mock-v1");
+        assert_eq!(json["resources"][0]["ref"], "doc-1");
+        assert_eq!(json["provenance"]["attestationId"], "att-1");
+        assert_eq!(json["provenance"]["registeredAt"], "2026-06-24T00:00:00Z");
+        assert_eq!(json["tombstoned"], true);
+        assert_eq!(serde_json::from_value::<Skill>(json).unwrap(), full);
+
+        let mut bare = skill("s", "1.0.0", "d", None);
+        bare.body = String::new();
+        bare.embedding_model = None;
+        bare.provenance = SkillProvenance::default();
+        let json = serde_json::to_value(&bare).unwrap();
+        let mut keys: Vec<&str> = json
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["description", "name", "namespace", "provenance", "version"]
+        );
+        assert_eq!(json["provenance"], serde_json::json!({}));
+    }
+
+    #[test]
+    fn store_error_display_carries_the_message() {
+        assert_eq!(
+            SkillError::Store("boom".to_owned()).to_string(),
+            "skill store error: boom"
+        );
     }
 }
