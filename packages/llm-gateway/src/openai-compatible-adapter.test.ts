@@ -483,3 +483,429 @@ describe("OpenAICompatibleProviderAdapter", () => {
     expect(calls[0]?.model).toBe("mistral");
   });
 });
+
+describe("buildRequestBody message mapping", () => {
+  const build = (over?: Partial<LLMRequest>) =>
+    buildRequestBody(baseRequest(over), "mistral-small-latest");
+
+  it("emits no system message and no tools key for an empty system and an empty tool list", () => {
+    const body = build({ system: "", tools: [] });
+
+    expect(body.messages).toEqual([{ role: "user", content: "Hi" }]);
+    expect(body).not.toHaveProperty("tools");
+  });
+
+  it("omits the description key of a tool that has none", () => {
+    const body = build({ tools: [{ name: "ping", inputSchema: {} }] });
+
+    expect(body.tools).toStrictEqual([
+      { type: "function", function: { name: "ping", parameters: {} } }
+    ]);
+  });
+
+  it("keeps a temperature of zero", () => {
+    expect(build({ temperature: 0 }).temperature).toBe(0);
+  });
+
+  it.each(["mock", "mock-model", ""])(
+    "routes the placeholder model %j onto the default",
+    (model) => {
+      expect(build({ model }).model).toBe("mistral-small-latest");
+    }
+  );
+
+  it.each(["o3x", "o", "omni-moderation", "gpt-o3"])(
+    "treats %s as a regular model for the OpenAI budget parameter",
+    (model) => {
+      const body = buildRequestBody(baseRequest({ provider: "openai", model }), "gpt-4o");
+
+      expect(body.max_tokens).toBe(16000);
+      expect(body).not.toHaveProperty("max_completion_tokens");
+    }
+  );
+
+  it("keeps the role and joins the text blocks of a text-only block message", () => {
+    const body = build({
+      messages: [
+        {
+          role: "assistant",
+          content: [
+            { type: "text", text: "Hel" },
+            { type: "text", text: "lo" }
+          ]
+        }
+      ]
+    });
+
+    expect(body.messages).toEqual([{ role: "assistant", content: "Hello" }]);
+  });
+
+  it("keeps the assistant text beside its tool calls and defaults a missing input to {}", () => {
+    const body = build({
+      messages: [
+        {
+          role: "assistant",
+          content: [
+            { type: "text", text: "Je " },
+            { type: "text", text: "regarde." },
+            { type: "tool_use", id: "t1", name: "weather", input: undefined },
+            { type: "tool_use", id: "t2", name: "time", input: { tz: "UTC" } }
+          ]
+        }
+      ]
+    });
+
+    expect(body.messages).toEqual([
+      {
+        role: "assistant",
+        content: "Je regarde.",
+        tool_calls: [
+          { id: "t1", type: "function", function: { name: "weather", arguments: "{}" } },
+          { id: "t2", type: "function", function: { name: "time", arguments: '{"tz":"UTC"}' } }
+        ]
+      }
+    ]);
+  });
+
+  it("turns tool results alone into one tool message each, with no extra message", () => {
+    const body = build({
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "tool_result", toolUseId: "t1", content: "r1" },
+            { type: "tool_result", toolUseId: "t2", content: "r2", isError: true }
+          ]
+        }
+      ]
+    });
+
+    expect(body.messages).toEqual([
+      { role: "tool", content: "r1", tool_call_id: "t1" },
+      { role: "tool", content: "r2", tool_call_id: "t2" }
+    ]);
+  });
+
+  it("keeps the text that comes with tool results, after the tool messages, under its own role", () => {
+    const body = build({
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "Merci." },
+            { type: "tool_result", toolUseId: "t1", content: "r1" }
+          ]
+        }
+      ]
+    });
+
+    expect(body.messages).toEqual([
+      { role: "tool", content: "r1", tool_call_id: "t1" },
+      { role: "user", content: "Merci." }
+    ]);
+  });
+
+  it("emits tool results before the assistant message when a turn has both", () => {
+    const body = build({
+      messages: [
+        {
+          role: "assistant",
+          content: [
+            { type: "tool_result", toolUseId: "t1", content: "r1" },
+            { type: "tool_use", id: "t2", name: "next", input: {} }
+          ]
+        }
+      ]
+    });
+
+    expect(body.messages.map((m) => m.role)).toEqual(["tool", "assistant"]);
+  });
+});
+
+describe("OpenAICompatibleProviderAdapter response mapping", () => {
+  const adapterWith = (response: OpenAIChatResponse) =>
+    new OpenAICompatibleProviderAdapter({
+      baseUrl: "http://unused",
+      defaultModel: "mistral-small-latest",
+      port: recordingPort(response).port
+    });
+
+  it("returns an empty answer without tool calls or stop reason when there are no choices", async () => {
+    const result = await adapterWith({ choices: [] }).complete(baseRequest());
+
+    expect(result).toStrictEqual({
+      content: "",
+      usage: { promptTokens: 0, completionTokens: 0 },
+      model: "mistral-small-latest",
+      provider: "mistral"
+    });
+  });
+
+  it("omits the stop reason when the provider sends null", async () => {
+    const result = await adapterWith(
+      textCompletion({ choices: [{ message: { content: "x" }, finish_reason: null }] })
+    ).complete(baseRequest());
+
+    expect(result).not.toHaveProperty("stopReason");
+  });
+
+  it("reports the model it resolved and the provider of the request", async () => {
+    const result = await adapterWith(textCompletion()).complete(
+      baseRequest({ provider: "google", model: "react-agent" })
+    );
+
+    expect(result.model).toBe("mistral-small-latest");
+    expect(result.provider).toBe("google");
+  });
+
+  it.each([
+    ["an empty string", ""],
+    ["text that is not JSON", "not json"],
+    ["a truncated object", '{"query":']
+  ])("falls back to an empty input for tool arguments that are %s", async (_name, args) => {
+    const result = await adapterWith(
+      textCompletion({
+        choices: [
+          {
+            message: {
+              tool_calls: [{ id: "c1", function: { name: "search", arguments: args } }]
+            }
+          }
+        ]
+      })
+    ).complete(baseRequest());
+
+    expect(result.toolCalls).toEqual([{ id: "c1", name: "search", input: {} }]);
+  });
+
+  it("streams only the terminal chunk when the answer has no text", async () => {
+    const adapter = adapterWith(textCompletion({ choices: [{ message: { content: null } }] }));
+
+    const chunks = [];
+    for await (const chunk of adapter.stream(baseRequest())) chunks.push(chunk);
+
+    expect(chunks).toEqual([{ delta: "", done: true }]);
+  });
+});
+
+describe("OpenAICompatibleProviderAdapter default fetch port wiring", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  type Sent = { url: string; init: RequestInit };
+
+  const completion = () =>
+    new Response(JSON.stringify(textCompletion()), {
+      headers: { "content-type": "application/json" }
+    });
+
+  /** Stubs `fetch`; returns what the adapter sent. */
+  const stubFetch = (response: () => Response = completion) => {
+    const sent: Sent[] = [];
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+      sent.push({ url, init });
+      return response();
+    });
+    return sent;
+  };
+  const headersOf = (call: Sent | undefined) =>
+    (call?.init.headers ?? {}) as Record<string, string>;
+  const bodyOf = (call: Sent | undefined) =>
+    JSON.parse(String(call?.init.body)) as OpenAIChatRequestBody;
+
+  it.each([
+    [
+      "mistral",
+      () => OpenAICompatibleProviderAdapter.mistral("k-1"),
+      "https://api.mistral.ai/v1/chat/completions",
+      "mistral-small-latest",
+      "Bearer k-1"
+    ],
+    [
+      "google",
+      () => OpenAICompatibleProviderAdapter.google("k-2"),
+      "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+      "gemini-2.5-flash",
+      "Bearer k-2"
+    ],
+    [
+      "ollama",
+      () => OpenAICompatibleProviderAdapter.ollama(),
+      "http://localhost:11434/v1/chat/completions",
+      "mistral",
+      undefined
+    ]
+  ])(
+    ".%s() posts to its endpoint with its default model and its key",
+    async (_name, build, url, model, authorization) => {
+      const sent = stubFetch();
+
+      await build().complete(baseRequest({ model: "react-agent" }));
+
+      expect(sent).toHaveLength(1);
+      expect(sent[0]?.url).toBe(url);
+      expect(sent[0]?.init.method).toBe("POST");
+      expect(headersOf(sent[0])["content-type"]).toBe("application/json");
+      expect(headersOf(sent[0]).authorization).toBe(authorization);
+      expect(bodyOf(sent[0]).model).toBe(model);
+    }
+  );
+
+  // The default model of `.openai()` is not pinned: this adapter says gpt-4o and the Rust
+  // OPENAI_DEFAULT_MODEL says gpt-4o-mini, so a test on it would freeze the gap.
+  it(".openai() posts to the OpenAI endpoint with its key", async () => {
+    const sent = stubFetch();
+
+    await OpenAICompatibleProviderAdapter.openai("k-3").complete(baseRequest());
+
+    expect(sent[0]?.url).toBe("https://api.openai.com/v1/chat/completions");
+    expect(sent[0]?.init.method).toBe("POST");
+    expect(headersOf(sent[0]).authorization).toBe("Bearer k-3");
+  });
+
+  it.each([
+    [
+      "mistral",
+      () => OpenAICompatibleProviderAdapter.mistral("k", "custom-m"),
+      "https://api.mistral.ai/v1/chat/completions"
+    ],
+    [
+      "google",
+      () => OpenAICompatibleProviderAdapter.google("k", "custom-m"),
+      "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+    ],
+    [
+      "openai",
+      () => OpenAICompatibleProviderAdapter.openai("k", "custom-m"),
+      "https://api.openai.com/v1/chat/completions"
+    ]
+  ])(".%s() uses the model it is given in place of its default", async (_name, build, url) => {
+    const sent = stubFetch();
+
+    await build().complete(baseRequest({ model: "react-agent" }));
+
+    expect(sent[0]?.url).toBe(url);
+    expect(bodyOf(sent[0]).model).toBe("custom-m");
+  });
+
+  it(".ollama() takes a model and a base URL, and strips one trailing slash", async () => {
+    const sent = stubFetch();
+
+    await OpenAICompatibleProviderAdapter.ollama("llama3", "http://gpu-host:9/v1/").complete(
+      baseRequest({ model: "react-agent" })
+    );
+
+    expect(sent[0]?.url).toBe("http://gpu-host:9/v1/chat/completions");
+    expect(bodyOf(sent[0]).model).toBe("llama3");
+    expect(headersOf(sent[0])).not.toHaveProperty("authorization");
+  });
+
+  it("strips a single trailing slash from the base URL of a constructed adapter", async () => {
+    const sent = stubFetch();
+
+    for (const baseUrl of ["http://h/v1", "http://h/v1/"]) {
+      await new OpenAICompatibleProviderAdapter({ baseUrl, defaultModel: "m" }).complete(
+        baseRequest()
+      );
+    }
+
+    expect(sent.map((call) => call.url)).toEqual([
+      "http://h/v1/chat/completions",
+      "http://h/v1/chat/completions"
+    ]);
+  });
+
+  it("sends the request body the pure mapping builds", async () => {
+    const sent = stubFetch();
+    const req = baseRequest({ system: "S", temperature: 0.2, maxTokens: 77 });
+
+    await new OpenAICompatibleProviderAdapter({ baseUrl: "http://h", defaultModel: "m" }).complete(
+      req
+    );
+
+    expect(bodyOf(sent[0])).toEqual(buildRequestBody(req, "m"));
+  });
+
+  it.each([
+    ["no key", undefined],
+    ["an empty key", ""],
+    ["a key that is only whitespace", " \t\r\n "]
+  ])("sends no authorization header with %s", async (_name, apiKey) => {
+    const sent = stubFetch();
+
+    await OpenAICompatibleProviderAdapter.mistral(apiKey).complete(baseRequest());
+
+    expect(headersOf(sent[0])).toEqual({ "content-type": "application/json" });
+  });
+
+  /** Nothing the caller can read on the error may echo the API key or the request URL. */
+  const expectNoKeyOrUrl = (error: unknown, key: string) => {
+    const e = error as Error;
+    const surfaces = [
+      String(e),
+      e.message,
+      inspect(e, { showHidden: true, depth: null }),
+      ...Object.getOwnPropertyNames(e).map((name) =>
+        inspect(Reflect.get(e, name), { showHidden: true, depth: null })
+      )
+    ];
+    for (const surface of surfaces) {
+      expect(surface).not.toContain(key);
+      expect(surface).not.toContain("api.mistral.ai");
+    }
+  };
+
+  it.each([400, 401, 404, 429, 500, 503])(
+    "rejects a %i even when the body is a valid completion",
+    async (status) => {
+      stubFetch(
+        () =>
+          new Response(JSON.stringify(textCompletion()), {
+            status,
+            headers: { "content-type": "application/json" }
+          })
+      );
+
+      const error: unknown = await OpenAICompatibleProviderAdapter.mistral("sk-fake-status-key")
+        .complete(baseRequest())
+        .catch((e: unknown) => e);
+
+      expect(error).toBeInstanceOf(LLMProviderError);
+      expect(error).toHaveProperty("status", status);
+      expectNoKeyOrUrl(error, "sk-fake-status-key");
+    }
+  );
+
+  it("rejects a 3xx that fetch did not follow instead of reading it as a completion", async () => {
+    stubFetch(
+      () =>
+        new Response(JSON.stringify(textCompletion()), {
+          status: 302,
+          headers: { "content-type": "application/json" }
+        })
+    );
+
+    const error: unknown = await OpenAICompatibleProviderAdapter.mistral("sk-fake-status-key")
+      .complete(baseRequest())
+      .catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(LLMProviderError);
+    expect(error).toHaveProperty("status", 302);
+    expectNoKeyOrUrl(error, "sk-fake-status-key");
+  });
+
+  it("accepts any 2xx with a JSON body", async () => {
+    stubFetch(
+      () =>
+        new Response(JSON.stringify(textCompletion()), {
+          status: 201,
+          headers: { "content-type": "application/json" }
+        })
+    );
+
+    const result = await OpenAICompatibleProviderAdapter.mistral("k").complete(baseRequest());
+
+    expect(result.content).toBe("Bonjour.");
+  });
+});
