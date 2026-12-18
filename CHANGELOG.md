@@ -20,6 +20,14 @@ All notable changes to the Ailu engine are documented here. The project follows
   `u32`. Both sides accept `5`; `0` is accepted by Rust but not by the TypeScript schema. Aligned in
   4.0.0, with the removal of the deprecated TypeScript fallbacks (ADR 0045, M5).
 
+### Fixed
+
+- `import { verifyCapsule } from "@ailu-ai/verify"`, the library use shown in the package README,
+  now works. The package declared only the `ailu-verify` bin, so Node failed to resolve the
+  package name with `ERR_MODULE_NOT_FOUND`. It now sets `main` and `exports` to `dist/index.js`.
+  `@ailu-ai/verify/dist/index.js` and `@ailu-ai/verify/package.json`, which already worked, still
+  resolve. The library API still ships without TypeScript types.
+
 ## 3.0.0 — 2026-12-17
 
 ### Migrating from 2.x
