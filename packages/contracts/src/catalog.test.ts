@@ -1,6 +1,24 @@
 import { describe, expect, it } from "vitest";
+import type { ZodTypeAny } from "zod/v3";
 
-import { CatalogDtoSchema, type CatalogDto } from "./catalog.js";
+import {
+  CatalogDtoSchema,
+  type CatalogDto,
+  ComponentCatalogEntryDtoSchema,
+  ComponentCategoryDtoSchema,
+  ComponentParamDtoSchema,
+  ModelTierDtoSchema,
+  ModelTierInfoDtoSchema,
+  PrebuiltAgentCatalogEntryDtoSchema
+} from "./catalog.js";
+
+/** `path:code` of every issue a parse raised, so a test names the rule that refused the value. */
+const issues = (schema: ZodTypeAny, value: unknown): string[] => {
+  const result = schema.safeParse(value);
+  return result.success
+    ? ["accepted"]
+    : result.error.issues.map((issue) => `${issue.path.join(".")}:${issue.code}`);
+};
 
 /**
  * The catalog contract is the API↔Studio boundary for the building-block library.
@@ -99,5 +117,63 @@ describe("@ailu-ai/contracts — catalog", () => {
   it("rejects an unknown component category", () => {
     const bad = { ...sample, components: [{ ...sample.components[0], category: "magic" }] };
     expect(CatalogDtoSchema.safeParse(bad).success).toBe(false);
+  });
+});
+
+describe("@ailu-ai/contracts — catalog vocabularies and required flags", () => {
+  it("names the four model tiers the engine's ModelTier serializes", () => {
+    expect(ModelTierDtoSchema.options).toEqual(["frontier", "balanced", "fast", "creative"]);
+  });
+
+  it("names the twelve component categories, wave two included", () => {
+    expect(ComponentCategoryDtoSchema.options).toEqual([
+      "prompt",
+      "validation",
+      "parsing",
+      "routing",
+      "retrieval",
+      "text",
+      "data",
+      "integration",
+      "splitter",
+      "generation",
+      "evaluation",
+      "writer"
+    ]);
+  });
+
+  it("makes every entry say whether it is an integration and every param whether it is required", () => {
+    const entry = { kind: "k", title: "t", category: "text", description: "d", params: [] };
+    expect(issues(ComponentCatalogEntryDtoSchema, entry)).toEqual(["integration:invalid_type"]);
+    expect(issues(ComponentParamDtoSchema, { name: "n", type: "string", description: "d" })).toEqual([
+      "required:invalid_type"
+    ]);
+  });
+
+  it("recommends one model name per provider", () => {
+    expect(issues(ModelTierInfoDtoSchema, { tier: "fast", description: "d", models: { a: 1 } })).toEqual([
+      "models.a:invalid_type"
+    ]);
+  });
+});
+
+describe("@ailu-ai/contracts — prebuilt agent entries", () => {
+  const prebuilt = {
+    name: "summarizer",
+    title: "Summarizer",
+    description: "d",
+    tier: "fast",
+    tools: [],
+    suspendForApproval: false,
+    outputChannel: "summary"
+  };
+
+  it("names the channel it writes and every tool it may call", () => {
+    expect(issues(PrebuiltAgentCatalogEntryDtoSchema, { ...prebuilt, outputChannel: "" })).toEqual([
+      "outputChannel:too_small"
+    ]);
+    expect(issues(PrebuiltAgentCatalogEntryDtoSchema, { ...prebuilt, tools: [""] })).toEqual([
+      "tools.0:too_small"
+    ]);
   });
 });

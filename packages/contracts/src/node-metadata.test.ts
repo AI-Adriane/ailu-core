@@ -1,11 +1,23 @@
 import { describe, expect, it } from "vitest";
+import type { ZodTypeAny } from "zod/v3";
 
 import {
   AgentNodeMetadataSchema,
+  CatalogNodeMetadataSchema,
+  ComponentNodeMetadataSchema,
   MapAgentNodeMetadataSchema,
   readAgentMetadata,
+  readComponentMetadata,
   readMapAgentMetadata
 } from "./node-metadata.js";
+
+/** `path:code` of every issue a parse raised, so a test names the rule that refused the value. */
+const issues = (schema: ZodTypeAny, value: unknown): string[] => {
+  const result = schema.safeParse(value);
+  return result.success
+    ? ["accepted"]
+    : result.error.issues.map((issue) => `${issue.path.join(".")}:${issue.code}`);
+};
 
 /**
  * The agent carrier is the API↔Studio boundary for a persisted agent node. The
@@ -176,5 +188,133 @@ describe("@ailu-ai/contracts — MapAgentNodeMetadataSchema", () => {
     expect(meta?.overChannel).toBe("items");
     expect(readMapAgentMetadata({ agent: { provider: "anthropic" } })).toBeUndefined();
     expect(readMapAgentMetadata(undefined)).toBeUndefined();
+  });
+});
+
+describe("@ailu-ai/contracts — agent carrier vocabularies and bounds", () => {
+  it("accepts a memory recall of vector, graph or both, and nothing else", () => {
+    for (const recall of ["vector", "graph", "both"]) {
+      expect(AgentNodeMetadataSchema.parse({ memory: { namespace: "n", recall } }).memory?.recall).toBe(
+        recall
+      );
+    }
+    expect(issues(AgentNodeMetadataSchema, { memory: { namespace: "n", recall: "none" } })).toEqual([
+      "memory.recall:invalid_enum_value"
+    ]);
+  });
+
+  it("accepts an approval scope of tool or call, and nothing else", () => {
+    for (const approvalScope of ["tool", "call"]) {
+      expect(AgentNodeMetadataSchema.parse({ approvalScope }).approvalScope).toBe(approvalScope);
+    }
+    expect(issues(AgentNodeMetadataSchema, { approvalScope: "run" })).toEqual([
+      "approvalScope:invalid_enum_value"
+    ]);
+  });
+
+  it("accepts an advisory skill cap of 0 and refuses a negative one", () => {
+    expect(AgentNodeMetadataSchema.parse({ skills: { namespace: "n", advisoryK: 0 } }).skills).toEqual(
+      { namespace: "n", advisoryK: 0 }
+    );
+    expect(issues(AgentNodeMetadataSchema, { skills: { namespace: "n", advisoryK: -1 } })).toEqual([
+      "skills.advisoryK:too_small"
+    ]);
+  });
+
+  it("accepts a reflection threshold at both ends of 0 to 1 and refuses one below 0", () => {
+    const withThreshold = (threshold: number) => ({
+      resolvedMiddleware: [{ kind: "reflection", params: { threshold } }]
+    });
+    expect(AgentNodeMetadataSchema.safeParse(withThreshold(0)).success).toBe(true);
+    expect(AgentNodeMetadataSchema.safeParse(withThreshold(1)).success).toBe(true);
+    expect(issues(AgentNodeMetadataSchema, withThreshold(-0.1))).toEqual([
+      "resolvedMiddleware.0.params.threshold:too_small"
+    ]);
+  });
+
+  it("keeps a structured-output middleware, a retry cap of 0, and its lenient mode", () => {
+    const structured = {
+      kind: "structuredOutput",
+      params: { schema: { type: "object" }, mode: "lenient", retryCap: 0 }
+    };
+    expect(AgentNodeMetadataSchema.parse({ resolvedMiddleware: [structured] }).resolvedMiddleware).toEqual([
+      structured
+    ]);
+    const withRequired = { ...structured, params: { ...structured.params, mode: "required" } };
+    expect(AgentNodeMetadataSchema.safeParse({ resolvedMiddleware: [withRequired] }).success).toBe(true);
+    expect(
+      issues(AgentNodeMetadataSchema, {
+        resolvedMiddleware: [{ ...structured, params: { ...structured.params, mode: "strict" } }]
+      })
+    ).toEqual(["resolvedMiddleware.0.params.mode:invalid_enum_value"]);
+    expect(
+      issues(AgentNodeMetadataSchema, {
+        resolvedMiddleware: [{ ...structured, params: { ...structured.params, retryCap: -1 } }]
+      })
+    ).toEqual(["resolvedMiddleware.0.params.retryCap:too_small"]);
+  });
+
+  it("refuses a gated tool that lists no condition, as the engine does when it builds the agent", () => {
+    expect(issues(AgentNodeMetadataSchema, { approvalWhen: { refund: [] } })).toEqual([
+      "approvalWhen.refund:too_small"
+    ]);
+  });
+
+  it("accepts a negative approval threshold and refuses an infinite one", () => {
+    const withAbove = (above: number) => ({
+      approvalWhen: { refund: [{ argument: "amount", above }] }
+    });
+    expect(AgentNodeMetadataSchema.safeParse(withAbove(-5)).success).toBe(true);
+    expect(issues(AgentNodeMetadataSchema, withAbove(Infinity))).toEqual([
+      "approvalWhen.refund.0.above:not_finite"
+    ]);
+  });
+});
+
+describe("@ailu-ai/contracts — carrier readers and the catalog slice", () => {
+  const component = { kind: "promptBuilder", params: { into: "prompt" } };
+
+  it("reads a component carrier off a metadata bag", () => {
+    expect(readComponentMetadata({ component })).toEqual(component);
+  });
+
+  it("reads no component from an absent bag, an absent key or an invalid carrier", () => {
+    expect(readComponentMetadata(undefined)).toBeUndefined();
+    expect(readComponentMetadata({ agent: { provider: "anthropic" } })).toBeUndefined();
+    expect(readComponentMetadata({ component: { kind: "", params: {} } })).toBeUndefined();
+  });
+
+  it("requires the parameter bag of a component, even an empty one", () => {
+    expect(ComponentNodeMetadataSchema.parse({ kind: "k", params: {} })).toEqual({
+      kind: "k",
+      params: {}
+    });
+    expect(issues(ComponentNodeMetadataSchema, { kind: "k" })).toEqual(["params:invalid_type"]);
+  });
+
+  it("leaves the metadata keys it does not own untouched", () => {
+    const parsed = CatalogNodeMetadataSchema.parse({
+      agent: { provider: "anthropic" },
+      owner: "studio",
+      layout: { x: 1, y: 2 }
+    });
+    expect(parsed).toEqual({
+      agent: { provider: "anthropic" },
+      owner: "studio",
+      layout: { x: 1, y: 2 }
+    });
+  });
+
+  it("leaves a map-agents carrier's suspend flag unset when it is omitted", () => {
+    const parsed = MapAgentNodeMetadataSchema.parse({ overChannel: "i", joinAt: "r", subAgent: {} });
+    expect(parsed.suspendForApproval).toBeUndefined();
+  });
+});
+
+describe("@ailu-ai/contracts — agent tool specs", () => {
+  it("names every tool it describes", () => {
+    expect(issues(AgentNodeMetadataSchema, { toolSpecs: [{ name: "" }] })).toEqual([
+      "toolSpecs.0.name:too_small"
+    ]);
   });
 });
