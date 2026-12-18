@@ -563,8 +563,110 @@ mod tests {
             "a",
         );
         let errors = validate_graph(&def);
-        assert!(errors
-            .iter()
-            .any(|e| e.code == ValidationErrorCode::MultipleErrorEdges));
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].code, ValidationErrorCode::MultipleErrorEdges);
+        assert_eq!(errors[0].path, ["a"]);
+    }
+
+    #[test]
+    fn counts_only_error_edges_toward_the_error_edge_limit() {
+        let def = graph(
+            vec![node("a", NodeType::Action), node("b", NodeType::Action)],
+            vec![
+                edge("e1", "a", "b", EdgeType::Error, None),
+                edge("e2", "a", "b", EdgeType::Conditional, Some("ready")),
+            ],
+            "a",
+        );
+        assert!(validate_graph(&def).is_empty());
+    }
+
+    #[test]
+    fn blank_conditions_match_javascript_trim() {
+        // String.trim strips the BOM and keeps NEXT LINE; an empty string is blank.
+        for (condition, blank) in [("", true), ("\u{feff}", true), ("\u{85}", false)] {
+            let def = graph(
+                vec![node("a", NodeType::Action), node("b", NodeType::Action)],
+                vec![edge("e1", "a", "b", EdgeType::Default, Some(condition))],
+                "a",
+            );
+            let errors = validate_graph(&def);
+            assert_eq!(errors.len(), if blank { 2 } else { 0 }, "{condition:?}");
+        }
+    }
+
+    #[test]
+    fn a_conditional_edge_without_a_condition_gets_the_schema_and_structural_errors() {
+        let def = graph(
+            vec![node("a", NodeType::Action), node("b", NodeType::Action)],
+            vec![edge("e1", "a", "b", EdgeType::Conditional, None)],
+            "a",
+        );
+        let messages: Vec<_> = validate_graph(&def)
+            .into_iter()
+            .map(|e| {
+                assert_eq!(e.code, ValidationErrorCode::InvalidConditionFormat);
+                assert_eq!(e.path, ["e1"]);
+                e.message
+            })
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                "Conditional edges require a named condition string.",
+                "Conditional edge 'e1' must declare a non-empty named condition.",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_duplicate_node_reports_only_the_duplicate() {
+        let mut first = node("child", NodeType::Subgraph);
+        first.subgraph_id = Some("nested".into());
+        let def = graph(
+            vec![first, node("child", NodeType::Subgraph)],
+            vec![],
+            "child",
+        );
+        let errors = validate_graph(&def);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].code, ValidationErrorCode::DuplicateNodeId);
+        assert_eq!(errors[0].path, ["child"]);
+    }
+
+    #[test]
+    fn ignores_a_producer_on_a_node_that_is_not_a_gate() {
+        let mut def = review_graph();
+        def.nodes[2].producer = Some("draft".into());
+        assert!(validate_graph(&def).is_empty());
+    }
+
+    #[test]
+    fn flags_a_duplicate_edge_id() {
+        let def = graph(
+            vec![node("a", NodeType::Action), node("b", NodeType::Action)],
+            vec![
+                edge("e1", "a", "b", EdgeType::Default, None),
+                edge("e1", "a", "b", EdgeType::Error, None),
+            ],
+            "a",
+        );
+        let errors = validate_graph(&def);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].code, ValidationErrorCode::DuplicateEdgeId);
+        assert_eq!(errors[0].path, ["e1"]);
+    }
+
+    #[test]
+    fn flags_an_edge_from_an_unknown_source() {
+        let def = graph(
+            vec![node("a", NodeType::Action)],
+            vec![edge("e1", "ghost", "a", EdgeType::Default, None)],
+            "a",
+        );
+        let errors = validate_graph(&def);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].code, ValidationErrorCode::InvalidEdgeReference);
+        assert_eq!(errors[0].path, ["e1"]);
     }
 }
