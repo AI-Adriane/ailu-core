@@ -200,7 +200,7 @@ pub async fn embed(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::http::serve_once;
+    use crate::http::{serve_once, ECHOED_KEY_BODY};
 
     #[test]
     fn the_body_takes_the_provider_defaults_and_the_dimensions_only_when_set() {
@@ -232,6 +232,17 @@ mod tests {
         assert_eq!(
             wrong.to_string(),
             "malformed embeddings response: `data[0].embedding` is not a number[]"
+        );
+        // The other refusals do not quote the response either: it may echo the texts.
+        let wrong = parse_embeddings_response(&json!(["secret text"])).unwrap_err();
+        assert_eq!(
+            wrong.to_string(),
+            "malformed embeddings response: response is not an object"
+        );
+        let wrong = parse_embeddings_response(&json!({ "data": "secret text" })).unwrap_err();
+        assert_eq!(
+            wrong.to_string(),
+            "malformed embeddings response: `data` is not an array"
         );
     }
 
@@ -285,11 +296,34 @@ mod tests {
 
     #[tokio::test]
     async fn a_non_2xx_error_holds_the_status_and_not_the_response_body() {
-        // The provider may echo the key or the texts in its error body.
-        let (base_url, server) = serve_once(
-            "401 Unauthorized",
-            r#"{"error":"invalid key sk-fake-echoed","input":["secret text"]}"#,
-        );
+        // The provider may echo the key or the texts in its error body. A server error or a
+        // redirect (never followed) is refused the same way as a client error.
+        for (status, code) in [
+            ("401 Unauthorized", 401),
+            ("500 Internal Server Error", 500),
+            ("302 Found", 302),
+        ] {
+            let (base_url, server) = serve_once(status, ECHOED_KEY_BODY);
+            let options = EmbeddingsOptions {
+                api_key: Some("sk-fake-echoed".to_owned()),
+                base_url: Some(format!("{base_url}/v1")),
+                ..EmbeddingsOptions::default()
+            };
+            let error = embed(&options, &["secret text".to_owned()])
+                .await
+                .unwrap_err()
+                .to_string();
+            server.join().expect("server");
+            assert_eq!(
+                error,
+                format!("malformed embeddings response: status {code}")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_success_that_is_not_json_does_not_quote_the_body() {
+        let (base_url, server) = serve_once("200 OK", "invalid key sk-fake-echoed: secret text");
         let options = EmbeddingsOptions {
             api_key: Some("sk-fake-echoed".to_owned()),
             base_url: Some(format!("{base_url}/v1")),
@@ -300,7 +334,14 @@ mod tests {
             .unwrap_err()
             .to_string();
         server.join().expect("server");
-        assert_eq!(error, "malformed embeddings response: status 401");
+        assert!(
+            error.starts_with("malformed embeddings response: not JSON: "),
+            "{error}"
+        );
+        assert!(!error.contains("sk-fake-echoed"), "{error}");
+        assert!(!error.contains("secret text"), "{error}");
+        assert!(!error.contains(&base_url), "{error}");
+        assert!(!error.contains("127.0.0.1"), "{error}");
     }
 
     /// The error a failed transport must give: a fixed message, nothing of the URL or of the

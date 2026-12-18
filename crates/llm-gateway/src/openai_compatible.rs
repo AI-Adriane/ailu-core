@@ -2055,21 +2055,24 @@ mod tests {
     async fn a_non_2xx_error_holds_the_status_and_not_the_response_body() {
         use crate::http::{serve_once, ECHOED_KEY_BODY};
 
-        for call in ["send", "send_stream", "send_conversation"] {
-            let (base_url, server) = serve_once("401 Unauthorized", ECHOED_KEY_BODY);
-            let port = HttpPort::new(base_url, Some("sk-fake-echoed".to_owned()));
-            let result = match call {
-                "send" => port.send(json!({})).await,
-                "send_stream" => port.send_stream(json!({}), &|_| {}).await,
-                _ => port.send_conversation(json!({})).await,
-            };
-            server.join().expect("server");
-            let expected = if call == "send_conversation" {
-                "provider error: mistral conversations returned 401 Unauthorized"
-            } else {
-                "provider error: openai-compatible returned 401 Unauthorized"
-            };
-            assert_eq!(result.unwrap_err().to_string(), expected, "{call}");
+        // A server error or a redirect (never followed) is refused like a client error.
+        for status in ["401 Unauthorized", "500 Internal Server Error", "302 Found"] {
+            for call in ["send", "send_stream", "send_conversation"] {
+                let (base_url, server) = serve_once(status, ECHOED_KEY_BODY);
+                let port = HttpPort::new(base_url, Some("sk-fake-echoed".to_owned()));
+                let result = match call {
+                    "send" => port.send(json!({})).await,
+                    "send_stream" => port.send_stream(json!({}), &|_| {}).await,
+                    _ => port.send_conversation(json!({})).await,
+                };
+                server.join().expect("server");
+                let expected = if call == "send_conversation" {
+                    format!("provider error: mistral conversations returned {status}")
+                } else {
+                    format!("provider error: openai-compatible returned {status}")
+                };
+                assert_eq!(result.unwrap_err().to_string(), expected, "{call}");
+            }
         }
     }
 

@@ -263,6 +263,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_non_2xx_rerank_error_holds_the_status_only() {
+        use crate::http::{assert_fixed_error, serve_once, ECHOED_KEY_BODY, URL_MARKER};
+
+        let (base_url, server) = serve_once("500 Internal Server Error", ECHOED_KEY_BODY);
+        let error = HttpRerankTransport::new()
+            .score(&format!("{base_url}/{URL_MARKER}"), "q", &["x".to_owned()])
+            .await
+            .unwrap_err();
+        server.join().expect("server");
+        assert_fixed_error(
+            &error,
+            "provider error: rerank endpoint returned 500 Internal Server Error",
+        );
+    }
+
+    #[tokio::test]
     async fn an_invalid_request_reports_a_fixed_message_without_the_url() {
         use crate::http::{assert_fixed_error, URL_MARKER};
 

@@ -3207,6 +3207,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failing_fan_out_branch_is_attempted_exactly_max_attempts_times() {
+        // No policy means one attempt; a policy of 3 means three. Each failure is
+        // reported once, numbered from 1, with the default `Unknown` category.
+        for (policy, expected) in [(None, vec![1]), (Some(3), vec![1, 2, 3])] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let counter = calls.clone();
+            let nodes = fan_out_nodes(Some(sync_handler(move |_s| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                NodeOutput::failure("upstream 500")
+            })));
+            let runtime = GraphRuntime::new(
+                fan_out_graph(policy),
+                nodes,
+                InMemoryConditionRegistry::new(),
+            );
+
+            let state = runtime
+                .start(RunId::from("run-fan-exhausted"), BTreeMap::new())
+                .await
+                .unwrap();
+
+            assert_eq!(state.status, GraphStatus::Failed);
+            assert_eq!(calls.load(Ordering::SeqCst), expected.len(), "{policy:?}");
+            let failures: Vec<(u32, FailureCategory)> = runtime
+                .events()
+                .events()
+                .iter()
+                .filter_map(|event| match event {
+                    RunEvent::NodeFailed {
+                        node_id,
+                        attempt,
+                        category,
+                        ..
+                    } if node_id.as_str() == "flaky" => Some((*attempt, *category)),
+                    _ => None,
+                })
+                .collect();
+            let unknown: Vec<(u32, FailureCategory)> = expected
+                .iter()
+                .map(|attempt| (*attempt, FailureCategory::Unknown))
+                .collect();
+            assert_eq!(failures, unknown, "{policy:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_fan_out_branch_cannot_suspend_or_be_missing() {
         let nodes = fan_out_nodes(Some(sync_handler(|_s| {
             NodeOutput::wait_for_signal("approval")
@@ -3626,6 +3672,162 @@ mod tests {
         assert_eq!(state.status, GraphStatus::Failed);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(failed_attempts(&runtime), vec![1]);
+    }
+
+    #[tokio::test]
+    async fn a_retry_policy_of_one_attempt_runs_the_node_once() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_in_handler = Arc::clone(&calls);
+        let mut nodes = InMemoryNodeRegistry::new();
+        nodes.register(
+            NodeId::from("once"),
+            sync_handler(move |_s| {
+                calls_in_handler.fetch_add(1, Ordering::SeqCst);
+                NodeOutput::failure("boom")
+            }),
+        );
+        let once = NodeDefinition {
+            retry_policy: Some(RetryPolicy {
+                max_attempts: 1,
+                backoff_ms: 0,
+            }),
+            ..node("once", NodeType::Action)
+        };
+        let def = graph(vec![once], vec![], "once", vec![]);
+        let runtime = GraphRuntime::new(def, nodes, InMemoryConditionRegistry::new());
+
+        let state = runtime
+            .start(RunId::from("run-once"), BTreeMap::new())
+            .await
+            .unwrap();
+
+        assert_eq!(state.status, GraphStatus::Failed);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(failed_attempts(&runtime), vec![1]);
+    }
+
+    /// Each event as `type` or `type:nodeId`, in emission order.
+    fn event_trace(runtime: &GraphRuntime) -> Vec<String> {
+        runtime
+            .events()
+            .events()
+            .iter()
+            .map(|event| {
+                let value = serde_json::to_value(event).expect("event serializes");
+                let kind = value["type"].as_str().expect("event type").to_owned();
+                match value.get("nodeId").and_then(Value::as_str) {
+                    Some(node_id) => format!("{kind}:{node_id}"),
+                    None => kind,
+                }
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn failed_attempts_write_no_checkpoint_and_the_failure_writes_one() {
+        let mut nodes = InMemoryNodeRegistry::new();
+        nodes.register(
+            NodeId::from("doomed"),
+            sync_handler(|_s| NodeOutput::failure("boom")),
+        );
+        let doomed = NodeDefinition {
+            retry_policy: Some(RetryPolicy {
+                max_attempts: 3,
+                backoff_ms: 0,
+            }),
+            ..node("doomed", NodeType::Action)
+        };
+        let def = graph(vec![doomed], vec![], "doomed", vec![]);
+        let runtime = GraphRuntime::new(def, nodes, InMemoryConditionRegistry::new());
+        let run_id = RunId::from("run-exhausted-trace");
+
+        runtime
+            .start(run_id.clone(), BTreeMap::new())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            event_trace(&runtime),
+            vec![
+                "node_started:doomed",
+                "node_failed:doomed",
+                "node_failed:doomed",
+                "node_failed:doomed",
+                "run_failed",
+            ]
+        );
+        assert_eq!(failed_attempts(&runtime), vec![1, 2, 3]);
+        // The entry checkpoint, then one for the terminal failure under a new version.
+        let checkpoints: Vec<(u64, GraphStatus)> = runtime
+            .checkpoints(&run_id)
+            .iter()
+            .map(|cp| (cp.graph_state.version, cp.graph_state.status))
+            .collect();
+        assert_eq!(
+            checkpoints,
+            vec![(0, GraphStatus::Running), (1, GraphStatus::Failed)]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_error_edge_reroute_records_the_final_failure_and_is_checkpointed() {
+        let mut nodes = InMemoryNodeRegistry::new();
+        nodes.register(
+            NodeId::from("doomed"),
+            sync_handler(|_s| NodeOutput::failure("boom")),
+        );
+        nodes.register(
+            NodeId::from("handler"),
+            sync_handler(|_s| NodeOutput::update(upd(&[("handled", json!(true))]))),
+        );
+        let doomed = NodeDefinition {
+            retry_policy: Some(RetryPolicy {
+                max_attempts: 2,
+                backoff_ms: 0,
+            }),
+            ..node("doomed", NodeType::Action)
+        };
+        let def = graph(
+            vec![doomed, node("handler", NodeType::Action)],
+            vec![edge("e-error", "doomed", "handler", EdgeType::Error, None)],
+            "doomed",
+            vec![channel("handled", ChannelReducer::Replace)],
+        );
+        let runtime = GraphRuntime::new(def, nodes, InMemoryConditionRegistry::new());
+        let run_id = RunId::from("run-error-edge-trace");
+
+        let state = runtime
+            .start(run_id.clone(), BTreeMap::new())
+            .await
+            .unwrap();
+
+        let expected_error = json!({
+            "nodeId": "doomed",
+            "message": "boom",
+            "category": "unknown",
+            "attempt": 2
+        });
+        assert_eq!(state.channels.get("__lastError"), Some(&expected_error));
+        assert_eq!(
+            event_trace(&runtime),
+            vec![
+                "node_started:doomed",
+                "node_failed:doomed",
+                "node_failed:doomed",
+                "node_error_routed:doomed",
+                "node_started:handler",
+                "node_completed:handler",
+                "run_completed",
+            ]
+        );
+        // The reroute is checkpointed under a new version before the error handler runs.
+        let checkpoints = runtime.checkpoints(&run_id);
+        let rerouted = &checkpoints[1].graph_state;
+        assert_eq!(rerouted.current_node_id, NodeId::from("handler"));
+        assert_eq!(rerouted.status, GraphStatus::Running);
+        assert_eq!(rerouted.channels.get("__lastError"), Some(&expected_error));
+        assert_eq!(rerouted.channels.get("handled"), Some(&Value::Null));
+        assert!(rerouted.version > checkpoints[0].graph_state.version);
     }
 
     fn counter_graph_runtime() -> GraphRuntime {
