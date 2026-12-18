@@ -132,7 +132,7 @@ describe("@ailu-ai/knowledge — graph contracts", () => {
 
   it("buildGraph omits the title of an untitled document and keeps each node type", () => {
     const graph = buildGraph([doc("a", "kb", "note"), doc("b", "kb", "runbook", "Beta")], []);
-    expect(graph.nodes).toEqual([
+    expect(graph.nodes).toStrictEqual([
       { id: "a", type: "note" },
       { id: "b", type: "runbook", title: "Beta" }
     ]);
@@ -158,7 +158,11 @@ describe("@ailu-ai/knowledge — graph contracts", () => {
     expect(neighbors(graph, "a", 1).edges).toEqual([{ from: "a", to: "b", type: "r" }]);
   });
 
-  it("neighbors with an unbounded depth returns the reachable cycle and terminates", () => {
+  // neighbors must stop as soon as a level adds no node, and must not revisit a reached node.
+  // A finite depth cannot show either: the result is the same. So the depth is huge, the healthy
+  // code returns at once, and a regression loops for seconds, which the explicit timeout turns
+  // into a quick failure. The depth stays finite because a synchronous loop cannot be interrupted.
+  it("neighbors does not requeue a node it already reached, even for a huge depth", () => {
     const graph = {
       nodes: ["a", "b", "c"].map((id) => ({ id, type: "n" })),
       edges: [
@@ -166,9 +170,33 @@ describe("@ailu-ai/knowledge — graph contracts", () => {
         { from: "b", to: "a", type: "r" }
       ]
     };
-    const sub = neighbors(graph, "a", Number.POSITIVE_INFINITY);
+    const sub = neighbors(graph, "a", 100_000_000);
     expect(sub.nodes.map((n) => n.id)).toEqual(["a", "b"]);
     expect(sub.edges).toHaveLength(2);
+  }, 1000);
+
+  it("neighbors stops once a level adds no node, even for a huge depth", () => {
+    const graph = {
+      nodes: ["a", "b"].map((id) => ({ id, type: "n" })),
+      edges: [{ from: "a", to: "b", type: "r" }]
+    };
+    const sub = neighbors(graph, "a", 2_000_000_000);
+    expect(sub.nodes.map((n) => n.id)).toEqual(["a", "b"]);
+    expect(sub.edges).toHaveLength(1);
+  }, 1000);
+
+  it("neighbors follows every outgoing edge of a node", () => {
+    const graph = {
+      nodes: ["a", "b", "c", "d"].map((id) => ({ id, type: "n" })),
+      edges: [
+        { from: "a", to: "b", type: "r" },
+        { from: "a", to: "c", type: "r" },
+        { from: "a", to: "d", type: "r" }
+      ]
+    };
+    const sub = neighbors(graph, "a", 1);
+    expect(sub.nodes.map((n) => n.id)).toEqual(["a", "b", "c", "d"]);
+    expect(sub.edges).toHaveLength(3);
   });
 });
 
@@ -266,18 +294,28 @@ describe("@ailu-ai/knowledge — InMemoryKnowledgeStore search and traversal", (
     await store.putDocument(doc("c", "kb", "note"), [0, 1]);
 
     const one = await store.search("kb", [1, 0], 1);
-    expect(one).toEqual([
+    expect(one).toStrictEqual([
       { id: "a", content: "content of a", score: 1, type: "note", title: "Alpha" }
     ]);
 
     const two = await store.search("kb", [1, 0], 2);
     expect(two).toHaveLength(2);
-    expect(two[1]).toEqual({
+    expect(two[1]).toStrictEqual({
       id: "b",
       content: "content of b",
       score: expect.closeTo(Math.SQRT1_2),
       type: "runbook"
     });
+  });
+
+  it("ranks hits best first whatever the insertion order", async () => {
+    const store = new InMemoryKnowledgeStore();
+    await store.putDocument(doc("far", "kb", "note"), [0, 1]);
+    await store.putDocument(doc("mid", "kb", "note"), [1, 1]);
+    await store.putDocument(doc("near", "kb", "note"), [1, 0]);
+    const hits = await store.search("kb", [1, 0], 3);
+    expect(hits.map((h) => h.id)).toEqual(["near", "mid", "far"]);
+    expect(hits.map((h) => h.score)).toEqual([1, expect.closeTo(Math.SQRT1_2), 0]);
   });
 
   it("keeps insertion order between hits with the same score", async () => {
