@@ -1876,20 +1876,23 @@ mod tests {
         let params: AnthropicCreateParams =
             serde_json::from_value(json!({ "model": "m", "maxTokens": 1, "messages": [] }))
                 .expect("params");
-        for stream in [false, true] {
-            let (base_url, server) = serve_once("401 Unauthorized", ECHOED_KEY_BODY);
-            let port = HttpAnthropicPort::with_base_url("sk-fake-echoed", base_url);
-            let result = if stream {
-                port.create_stream(params.clone(), &|_| {}).await
-            } else {
-                port.create(params.clone()).await
-            };
-            server.join().expect("server");
-            assert_eq!(
-                result.unwrap_err().to_string(),
-                "provider error: anthropic returned 401 Unauthorized",
-                "stream: {stream}"
-            );
+        // A server error or a redirect (never followed) is refused like a client error.
+        for status in ["401 Unauthorized", "500 Internal Server Error", "302 Found"] {
+            for stream in [false, true] {
+                let (base_url, server) = serve_once(status, ECHOED_KEY_BODY);
+                let port = HttpAnthropicPort::with_base_url("sk-fake-echoed", base_url);
+                let result = if stream {
+                    port.create_stream(params.clone(), &|_| {}).await
+                } else {
+                    port.create(params.clone()).await
+                };
+                server.join().expect("server");
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    format!("provider error: anthropic returned {status}"),
+                    "stream: {stream}"
+                );
+            }
         }
     }
 

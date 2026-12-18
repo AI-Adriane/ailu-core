@@ -1172,21 +1172,24 @@ mod tests {
     async fn a_non_2xx_error_holds_the_status_and_not_the_response_body() {
         use crate::http::{serve_once, ECHOED_KEY_BODY};
 
-        for stream in [false, true] {
-            let (base_url, server) = serve_once("401 Unauthorized", ECHOED_KEY_BODY);
-            let port = HttpGeminiPort::with_base_url("sk-fake-echoed", base_url);
-            let result = if stream {
-                port.generate_stream("m".to_owned(), json!({}), &|_| {})
-                    .await
-            } else {
-                port.generate("m".to_owned(), json!({})).await
-            };
-            server.join().expect("server");
-            assert_eq!(
-                result.unwrap_err().to_string(),
-                "provider error: gemini returned 401 Unauthorized",
-                "stream: {stream}"
-            );
+        // A server error or a redirect (never followed) is refused like a client error.
+        for status in ["401 Unauthorized", "500 Internal Server Error", "302 Found"] {
+            for stream in [false, true] {
+                let (base_url, server) = serve_once(status, ECHOED_KEY_BODY);
+                let port = HttpGeminiPort::with_base_url("sk-fake-echoed", base_url);
+                let result = if stream {
+                    port.generate_stream("m".to_owned(), json!({}), &|_| {})
+                        .await
+                } else {
+                    port.generate("m".to_owned(), json!({})).await
+                };
+                server.join().expect("server");
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    format!("provider error: gemini returned {status}"),
+                    "stream: {stream}"
+                );
+            }
         }
     }
 
