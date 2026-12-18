@@ -71,6 +71,7 @@ describe("InMemoryMetricCollector", () => {
     for (const value of [3, 1, 2]) {
       collector.record({ name: "m", value, unit: "ms", tags: {} });
     }
+    collector.record({ name: "m.sub", value: 9, unit: "ms", tags: {} });
 
     expect(collector.query("m").map((metric) => metric.value)).toEqual([3, 1, 2]);
     expect(collector.query("unknown")).toEqual([]);
@@ -87,10 +88,12 @@ describe("InMemoryMetricCollector", () => {
     const both = collector.query("m", { runId: "run-1", nodeId: "A" });
     const oneWrong = collector.query("m", { runId: "run-1", nodeId: "Z" });
     const missingKey = collector.query("m", { region: "eu" });
+    const otherCase = collector.query("m", { runId: "RUN-1" });
 
     expect(both.map((metric) => metric.value)).toEqual([1]);
     expect(oneWrong).toEqual([]);
     expect(missingKey).toEqual([]);
+    expect(otherCase).toEqual([]);
     expect(collector.query("m", {}).map((metric) => metric.value)).toEqual([1, 2, 3]);
   });
 });

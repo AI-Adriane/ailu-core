@@ -91,6 +91,8 @@ describe("InMemoryTracer", () => {
     const orphan = tracer.startSpan("orphan", {}, ghost);
 
     expect(orphan.parentSpanId).toBe(ghost);
+    expect(orphan.traceId).toMatch(/^trace-/);
+    expect(orphan.traceId).not.toBe(ghost);
     expect(tracer.getTrace(orphan.traceId)).toEqual([orphan]);
   });
 
@@ -152,6 +154,8 @@ describe("InMemoryTracer", () => {
     tracer.endSpan(root.id, "ok");
 
     expect(tracer.getTrace(root.traceId).map((span) => span.name)).toEqual(["root", "child"]);
+    expect(tracer.getSpan(child.id)?.endedAt).toBeUndefined();
+    expect(tracer.getSpan(other.id)?.endedAt).toBeUndefined();
     expect(tracer.getTrace(other.traceId).map((span) => span.id)).toEqual([other.id]);
     expect(tracer.getTrace(child.traceId)).toHaveLength(2);
   });
