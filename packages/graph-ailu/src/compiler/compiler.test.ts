@@ -104,6 +104,22 @@ ${edges}
     );
   });
 
+  it("returns no graph for duplicate edge ids", () => {
+    const compiled = compileGraphFile(
+      graphWith(
+        "",
+        nodesAB,
+        `  - { id: e1, from: a, to: b, type: default }
+  - { id: e1, from: a, to: b, type: default }`
+      ),
+      "graph.yaml"
+    );
+    expect(compiled.result).toBeUndefined();
+    expect(compiled.diagnostics).toContainEqual(
+      expect.objectContaining({ code: "DUPLICATE_EDGE_ID", severity: "error" })
+    );
+  });
+
   it("returns no graph for a conditional edge without condition", () => {
     const compiled = compileGraphFile(
       graphWith("", nodesAB, "  - { id: e1, from: a, to: b, type: conditional }"),
