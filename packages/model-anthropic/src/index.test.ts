@@ -90,7 +90,10 @@ describe("@ailu-ai/model-anthropic", () => {
       expect(keys).toStrictEqual({ anthropic: SYNTHETIC_KEY });
     });
 
-    it("sends a custom endpoint the key named by apiKeyEnv, not ANTHROPIC_API_KEY", async () => {
+    // The engine itself refuses a baseURL on Anthropic (it is not an OpenAI-wire provider). The
+    // three tests below only pin what the overlay hands to the native seam for a spec that has
+    // one: which key travels with it, and what the error leaks. They do not show the call succeeds.
+    it("hands the native seam the key named by apiKeyEnv, not ANTHROPIC_API_KEY, for a spec with a baseURL", async () => {
       await anthropic("m-test", { baseURL: CUSTOM_URL, apiKeyEnv: "SYNTHETIC_CUSTOM_KEY" }).invoke(
         "hi"
       );
@@ -100,7 +103,7 @@ describe("@ailu-ai/model-anthropic", () => {
       expect(keys).toStrictEqual({ anthropic: CUSTOM_KEY });
     });
 
-    it("sends no key to a custom endpoint without apiKeyEnv, even with ANTHROPIC_API_KEY set", async () => {
+    it("hands the native seam no key for a spec with a baseURL and no apiKeyEnv, even with ANTHROPIC_API_KEY set", async () => {
       await anthropic("m-test", { baseURL: CUSTOM_URL }).invoke("hi");
 
       const { request, keys } = wire();
@@ -121,7 +124,7 @@ describe("@ailu-ai/model-anthropic", () => {
       expect(llmComplete).not.toHaveBeenCalled();
     });
 
-    it("never puts the endpoint or a key value in the error for a missing custom key", async () => {
+    it("never puts the baseURL or a key value in the error when the apiKeyEnv variable is unset", async () => {
       vi.stubEnv("SYNTHETIC_CUSTOM_KEY", undefined);
 
       const failure = await anthropic("m-test", {
