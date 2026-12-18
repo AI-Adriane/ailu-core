@@ -340,6 +340,8 @@ mod tests {
         );
         assert!(!error.contains("sk-fake-echoed"), "{error}");
         assert!(!error.contains("secret text"), "{error}");
+        assert!(!error.contains(&base_url), "{error}");
+        assert!(!error.contains("127.0.0.1"), "{error}");
     }
 
     /// The error a failed transport must give: a fixed message, nothing of the URL or of the
