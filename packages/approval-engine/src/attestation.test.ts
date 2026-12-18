@@ -1,3 +1,4 @@
+import type { ArtifactRef } from "@ailu-ai/artifact-store";
 import type { NodeId, RunId } from "@ailu-ai/graph-core";
 import { describe, expect, it } from "vitest";
 
@@ -142,6 +143,49 @@ describe("approval attestation", () => {
     expect(verifyAttestation(record)).toBe(true);
     expect(verifyAttestation({ ...record, changeRequestSha256: "0".repeat(64) })).toBe(false);
     expect(attestor.attest(resolved())).not.toHaveProperty("changeRequestSha256");
+  });
+
+  it("signs a decision without a resolver as unknown", () => {
+    const record = new Ed25519Attestor().attest(resolved({ resolvedBy: undefined }));
+
+    expect(record.resolvedBy).toBe("unknown");
+    expect(verifyAttestation(record)).toBe(true);
+  });
+
+  it("dates a decision when it was resolved, else when it was requested", () => {
+    const attestor = new Ed25519Attestor();
+
+    expect(attestor.attest(resolved()).decidedAt).toBe("2026-06-10T12:00:00.000Z");
+    expect(attestor.attest(resolved({ resolvedAt: undefined })).decidedAt).toBe(
+      "2026-06-10T11:59:00.000Z"
+    );
+  });
+
+  it("writes an artifact subject as canonical JSON", () => {
+    const record = new Ed25519Attestor().attest(
+      resolved({ subject: { version: 2, id: "artifact-1" } as ArtifactRef })
+    );
+
+    expect(record.subject).toBe('{"id":"artifact-1","version":2}');
+    expect(verifyAttestation(record)).toBe(true);
+  });
+
+  it("signs a record's position in the chain", () => {
+    const attestor = new Ed25519Attestor();
+    const first = attestor.attest(resolved({ id: "approval-1" as ApprovalId }));
+    const second = attestor.attest(resolved({ id: "approval-2" as ApprovalId }), first.payloadHash);
+
+    expect(verifyAttestation({ ...second, prevHash: "deadbeef" })).toBe(false);
+    // Dropping the head of the chain does not make the next record a valid first one.
+    expect(verifyChain([{ ...second, prevHash: null }])).toBe(false);
+  });
+
+  it("rejects a linked chain with an altered record", () => {
+    const attestor = new Ed25519Attestor();
+    const first = attestor.attest(resolved({ id: "approval-1" as ApprovalId }));
+    const second = attestor.attest(resolved({ id: "approval-2" as ApprovalId }), first.payloadHash);
+
+    expect(verifyChain([first, { ...second, resolvedBy: "mallory" }])).toBe(false);
   });
 
   it("refuses to attest a pending approval", () => {

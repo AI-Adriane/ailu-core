@@ -115,6 +115,117 @@ describe("InMemoryApprovalEngine", () => {
     expect((await engine.getById(approval.id))?.status).toBe("pending");
   });
 
+  it("a blank resolver cannot request changes", async () => {
+    const engine = new InMemoryApprovalEngine();
+    const approval = await engine.request(gate);
+
+    await expect(
+      engine.requestChanges(approval.id, "  ", "Smaller amount.")
+    ).rejects.toBeInstanceOf(ApprovalInvalidChangeRequestError);
+    expect((await engine.getById(approval.id))?.status).toBe("pending");
+  });
+
+  it("a change request comment counts characters up to 500", async () => {
+    const engine = new InMemoryApprovalEngine();
+    const approval = await engine.request(gate);
+
+    // 500 astral characters are 1000 UTF-16 code units.
+    const resolved = await engine.requestChanges(approval.id, "user:bob", "😀".repeat(500));
+
+    expect(resolved.status).toBe("changes_requested");
+  });
+
+  it("only a gate prefix marks a gate", async () => {
+    const engine = new InMemoryApprovalEngine();
+    const approval = await engine.request({
+      ...gate,
+      subject: { description: "tool:gate:refund" }
+    });
+
+    await expect(engine.requestChanges(approval.id, "user:bob", "revise")).rejects.toBeInstanceOf(
+      ApprovalInvalidChangeRequestError
+    );
+  });
+
+  it("a gate without a producer takes no change request", async () => {
+    const engine = new InMemoryApprovalEngine();
+    const approval = await engine.request({ ...gate, producer: undefined });
+
+    await expect(engine.requestChanges(approval.id, "user:bob", "revise")).rejects.toBeInstanceOf(
+      ApprovalInvalidChangeRequestError
+    );
+    expect((await engine.getById(approval.id))?.status).toBe("pending");
+  });
+
+  it("a gate takes change requests until its third round", async () => {
+    const engine = new InMemoryApprovalEngine();
+    const parent = await engine.request(gate);
+    const second = await engine.request({
+      ...gate,
+      supersedesApprovalId: parent.id,
+      changeRound: 2
+    });
+    const third = await engine.request({
+      ...gate,
+      supersedesApprovalId: second.id,
+      changeRound: 3
+    });
+
+    expect((await engine.requestChanges(second.id, "user:bob", "revise")).status).toBe(
+      "changes_requested"
+    );
+    await expect(engine.requestChanges(third.id, "user:bob", "revise")).rejects.toBeInstanceOf(
+      ApprovalInvalidChangeRequestError
+    );
+    expect((await engine.getById(third.id))?.status).toBe("pending");
+  });
+
+  it("a revision returns one successor that keeps its parent and round (ADR 0062)", async () => {
+    const engine = new InMemoryApprovalEngine();
+    const parent = await engine.request(gate);
+    await engine.requestChanges(parent.id, "user:bob", "revise");
+    const revision = { ...gate, supersedesApprovalId: parent.id, changeRound: 1 };
+
+    const successor = await engine.request(revision);
+    expect(successor.id).not.toBe(parent.id);
+    expect(successor.supersedesApprovalId).toBe(parent.id);
+    expect(successor.changeRound).toBe(1);
+    expect(successor.status).toBe("pending");
+
+    await engine.approve(successor.id, "user:carol");
+    const retried = await engine.request(revision);
+    expect(retried.id).toBe(successor.id);
+    expect(retried.status).toBe("approved");
+  });
+
+  it("keeps the tenant of a request", async () => {
+    const engine = new InMemoryApprovalEngine();
+    const approval = await engine.request({
+      runId,
+      nodeId,
+      requestedBy: "node:agent-review",
+      subject,
+      tenantId: "tenant-1"
+    });
+
+    expect(approval.tenantId).toBe("tenant-1");
+  });
+
+  it("a resolved request reports already resolved even to its requester", async () => {
+    const engine = new InMemoryApprovalEngine();
+    const approval = await engine.request({
+      runId,
+      nodeId,
+      requestedBy: "node:agent-review",
+      subject
+    });
+    await engine.approve(approval.id, "user:alice");
+
+    await expect(
+      engine.reject(approval.id, "node:agent-review", "Too late")
+    ).rejects.toBeInstanceOf(ApprovalAlreadyResolvedError);
+  });
+
   it("self-approval throws ApprovalSelfApprovalError", async () => {
     const engine = new InMemoryApprovalEngine();
     const approval = await engine.request({
