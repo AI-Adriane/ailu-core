@@ -223,6 +223,147 @@ describe("AnthropicProviderAdapter", () => {
     expect(chunks.at(-1)?.done).toBe(true);
     expect(calls[0]?.maxTokens).toBe(16000);
   });
+
+  it.each(["react-agent", "claudette", "claude", "gpt-4o"])(
+    "routes the non-Claude model %s onto the built-in default Claude model",
+    async (model) => {
+      const { port, calls } = recordingPort(makeResponse());
+
+      const result = await new AnthropicProviderAdapter({ port }).complete(baseRequest({ model }));
+
+      expect(calls[0]?.model).toBe("claude-opus-4-8");
+      expect(result.model).toBe("claude-opus-4-8");
+    }
+  );
+
+  it("reports the model it actually requested, not the placeholder it was asked for", async () => {
+    const { port } = recordingPort(makeResponse());
+    const adapter = new AnthropicProviderAdapter({ port, defaultModel: "claude-haiku-4-5" });
+
+    expect((await adapter.complete(baseRequest({ model: "react-agent" }))).model).toBe(
+      "claude-haiku-4-5"
+    );
+  });
+
+  it("sends no system block and no tools when the request has neither", async () => {
+    const { port, calls } = recordingPort(makeResponse());
+    const adapter = new AnthropicProviderAdapter({ port });
+
+    await adapter.complete(baseRequest({ system: "", tools: [] }));
+    for await (const chunk of adapter.stream(baseRequest({ system: "", tools: [] }))) void chunk;
+
+    for (const params of calls) {
+      expect(params).not.toHaveProperty("system");
+      expect(params).not.toHaveProperty("tools");
+    }
+  });
+
+  it("ignores an empty system string when joining system messages", async () => {
+    const { port, calls } = recordingPort(makeResponse());
+
+    await new AnthropicProviderAdapter({ port }).complete(
+      baseRequest({
+        system: "",
+        messages: [
+          { role: "system", content: "Only rule." },
+          { role: "user", content: "Go" }
+        ]
+      })
+    );
+
+    expect(calls[0]?.system).toEqual([{ type: "text", text: "Only rule.", cacheable: true }]);
+  });
+
+  it("keeps the conversation roles, mapping only assistant and user", async () => {
+    const { port, calls } = recordingPort(makeResponse());
+
+    await new AnthropicProviderAdapter({ port }).complete(
+      baseRequest({
+        messages: [
+          { role: "user", content: "q1" },
+          { role: "assistant", content: "a1" },
+          { role: "user", content: "q2" }
+        ]
+      })
+    );
+
+    expect(calls[0]?.messages).toEqual([
+      { role: "user", content: "q1" },
+      { role: "assistant", content: "a1" },
+      { role: "user", content: "q2" }
+    ]);
+  });
+
+  it("passes tools through with their description and schema, in order", async () => {
+    const { port, calls } = recordingPort(makeResponse());
+    const schema = { query: { type: "string" } };
+
+    await new AnthropicProviderAdapter({ port }).complete(
+      baseRequest({
+        tools: [
+          { name: "search", description: "Search.", inputSchema: schema },
+          { name: "ping", inputSchema: {} }
+        ]
+      })
+    );
+
+    expect(calls[0]?.tools).toEqual([
+      { name: "search", description: "Search.", inputSchema: schema, cacheable: false },
+      { name: "ping", description: undefined, inputSchema: {}, cacheable: true }
+    ]);
+  });
+
+  it("joins several text blocks with nothing between them and skips other block types", async () => {
+    const { port } = recordingPort(
+      makeResponse({
+        content: [
+          { type: "text", text: "Hel" },
+          { type: "thinking", text: "ignored" },
+          { type: "text", text: "lo" },
+          { type: "text" }
+        ]
+      })
+    );
+
+    const result = await new AnthropicProviderAdapter({ port }).complete(baseRequest());
+
+    expect(result.content).toBe("Hello");
+    expect(result.toolCalls).toBeUndefined();
+  });
+
+  it("fills a tool_use block that lacks an id, a name or an input with empty values", async () => {
+    const { port } = recordingPort(
+      makeResponse({ content: [{ type: "tool_use" }, { type: "tool_use", id: "t2", name: "n" }] })
+    );
+
+    const result = await new AnthropicProviderAdapter({ port }).complete(baseRequest());
+
+    expect(result.toolCalls).toEqual([
+      { id: "", name: "", input: {} },
+      { id: "t2", name: "n", input: {} }
+    ]);
+  });
+
+  it.each([[null], [undefined]])("omits stopReason when the stop reason is %s", async (stop) => {
+    const { port } = recordingPort(makeResponse({ stop_reason: stop }));
+
+    const result = await new AnthropicProviderAdapter({ port }).complete(baseRequest());
+
+    expect(result).not.toHaveProperty("stopReason");
+  });
+
+  it("defaults absent cache usage to zero", async () => {
+    const { port } = recordingPort(makeResponse({ usage: { input_tokens: 1, output_tokens: 2 } }));
+
+    const result = await new AnthropicProviderAdapter({ port }).complete(baseRequest());
+
+    expect(result.usage).toEqual({
+      promptTokens: 1,
+      completionTokens: 2,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0
+    });
+  });
 });
 
 describe("AnthropicProviderAdapter default port errors", () => {
@@ -400,7 +541,16 @@ describe("AnthropicProviderAdapter default port errors without a status", () => 
     it.each([
       ["an unexpected SDK error", new sdk.AnthropicError(`unexpected: ${marker}`)],
       ["an unexpected plain error", new Error("unexpected", { cause: marker })],
-      ["a thrown string", marker]
+      ["a thrown string", marker],
+      ["a DOMException that is not an abort", new DOMException(marker, "TimeoutError")],
+      [
+        "an error with a status that is not a number",
+        Object.assign(new Error(marker), { status: "401" })
+      ],
+      [
+        "an error whose error field is undefined",
+        Object.assign(new Error(marker), { error: undefined })
+      ]
     ])("replaces %s with a fixed message", async (_name, thrown) => {
       const error = await calls[method](thrown);
 
@@ -583,5 +733,141 @@ describe("AnthropicProviderAdapter default port stream events", () => {
     }
 
     await vi.waitFor(() => expect(signal?.aborted).toBe(true));
+  });
+});
+
+describe("AnthropicProviderAdapter default port request", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const message = {
+    id: "msg_synthetic",
+    type: "message",
+    role: "assistant",
+    model: "claude-opus-4-8",
+    content: [{ type: "text", text: "ok" }],
+    stop_reason: "end_turn",
+    stop_sequence: null,
+    usage: { input_tokens: 3, output_tokens: 2 }
+  };
+
+  /** Stubs `fetch`, returns the bodies it was sent, parsed. */
+  const stubFetch = (response: () => Response) => {
+    const bodies: Record<string, unknown>[] = [];
+    vi.stubGlobal("fetch", async (_url: unknown, init: RequestInit) => {
+      bodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+      return response();
+    });
+    return bodies;
+  };
+  const json = () =>
+    new Response(JSON.stringify(message), { headers: { "content-type": "application/json" } });
+
+  const request = baseRequest({
+    maxTokens: 1234,
+    system: "Be brief.",
+    tools: [
+      {
+        name: "search",
+        description: "Search.",
+        inputSchema: { properties: { q: { type: "string" } } }
+      },
+      { name: "ping", inputSchema: {} }
+    ],
+    messages: [
+      { role: "user", content: "Quelle météo ?" },
+      {
+        role: "assistant",
+        content: [
+          { type: "text", text: "Je regarde." },
+          { type: "tool_use", id: "tu1", name: "weather", input: { city: "Paris" } }
+        ]
+      },
+      {
+        role: "user",
+        content: [
+          { type: "tool_result", toolUseId: "tu1", content: "boom", isError: true },
+          { type: "tool_result", toolUseId: "tu2", content: "fine", isError: false },
+          { type: "tool_result", toolUseId: "tu3", content: "plain" }
+        ]
+      }
+    ]
+  });
+  const expected = {
+    model: "claude-opus-4-8",
+    max_tokens: 1234,
+    system: [{ type: "text", text: "Be brief.", cache_control: { type: "ephemeral" } }],
+    tools: [
+      {
+        name: "search",
+        description: "Search.",
+        input_schema: { type: "object", properties: { q: { type: "string" } } }
+      },
+      {
+        name: "ping",
+        input_schema: { type: "object" },
+        cache_control: { type: "ephemeral" }
+      }
+    ],
+    messages: [
+      { role: "user", content: "Quelle météo ?" },
+      {
+        role: "assistant",
+        content: [
+          { type: "text", text: "Je regarde." },
+          { type: "tool_use", id: "tu1", name: "weather", input: { city: "Paris" } }
+        ]
+      },
+      {
+        role: "user",
+        content: [
+          { type: "tool_result", tool_use_id: "tu1", content: "boom", is_error: true },
+          { type: "tool_result", tool_use_id: "tu2", content: "fine" },
+          { type: "tool_result", tool_use_id: "tu3", content: "plain" }
+        ]
+      }
+    ]
+  };
+
+  it("sends the cache breakpoints, tool schemas, budget and blocks the SDK expects", async () => {
+    const bodies = stubFetch(json);
+    const adapter = new AnthropicProviderAdapter({ apiKey: "synthetic-key" });
+
+    const result = await adapter.complete(request);
+
+    expect(bodies).toEqual([expected]);
+    expect(result.content).toBe("ok");
+    expect(result.stopReason).toBe("end_turn");
+    expect(result.usage).toMatchObject({ promptTokens: 3, completionTokens: 2 });
+  });
+
+  it("sends the same mapping, flagged as a stream, when streaming", async () => {
+    const bodies = stubFetch(
+      () => new Response("", { headers: { "content-type": "text/event-stream" } })
+    );
+    const adapter = new AnthropicProviderAdapter({ apiKey: "synthetic-key" });
+
+    const error: unknown = await (async () => {
+      for await (const chunk of adapter.stream(request)) void chunk;
+    })().catch((e: unknown) => e);
+
+    // The stream is empty, so it fails with the fixed message: no key, no URL.
+    expect((error as Error).message).toBe("LLM provider request failed.");
+    expect(String(error) + inspect(error, { showHidden: true, depth: null })).not.toContain(
+      "synthetic-key"
+    );
+    expect(String(error)).not.toContain("api.anthropic.com");
+    expect(bodies).toEqual([{ ...expected, stream: true }]);
+  });
+
+  it("sends no system and no tools keys when the request has none", async () => {
+    const bodies = stubFetch(json);
+
+    await new AnthropicProviderAdapter({ apiKey: "synthetic-key" }).complete(baseRequest());
+
+    expect(bodies).toEqual([
+      { model: "claude-opus-4-8", max_tokens: 16000, messages: [{ role: "user", content: "Hi" }] }
+    ]);
   });
 });
