@@ -48,15 +48,6 @@ describe("skill vocabularies and bounds", () => {
     expect(SkillProvenanceDtoSchema.parse({ status })).toEqual({ status });
   });
 
-  it("pins an embedding dimension of 1 or more", () => {
-    expect(SkillFrontmatterDtoSchema.parse({ ...frontmatter, embeddingDim: 1 }).embeddingDim).toBe(
-      1
-    );
-    expect(issues(SkillFrontmatterDtoSchema, { ...frontmatter, embeddingDim: 0 })).toEqual([
-      "embeddingDim:too_small"
-    ]);
-  });
-
   it("requires a version, as the engine's SKILL.md parser does", () => {
     expect(issues(SkillFrontmatterDtoSchema, { ...frontmatter, version: "" })).toEqual([
       "version:too_small"

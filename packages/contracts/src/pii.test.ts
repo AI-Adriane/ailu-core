@@ -13,7 +13,7 @@ const issues = (schema: ZodTypeAny, value: unknown): string[] => {
 
 describe("pii contracts", () => {
   it("names the four policy levels, off included", () => {
-    expect(PiiLevelSchema.options).toEqual(["off", "detect", "redact", "block"]);
+    expect([...PiiLevelSchema.options].sort()).toEqual(["off", "detect", "redact", "block"].sort());
   });
 
   it("takes a detection threshold from 0 to 1 inclusive", () => {

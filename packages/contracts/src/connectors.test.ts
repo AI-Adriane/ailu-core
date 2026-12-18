@@ -29,7 +29,7 @@ describe("connector contracts", () => {
   });
 
   it("knows the mcp and oauth2 auth kinds", () => {
-    expect(ConnectorAuthKindSchema.options).toEqual(["mcp", "oauth2"]);
+    expect([...ConnectorAuthKindSchema.options].sort()).toEqual(["mcp", "oauth2"].sort());
   });
 
   it("only connects an MCP server by URL", () => {

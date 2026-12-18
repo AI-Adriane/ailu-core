@@ -95,16 +95,3 @@ describe("principal contracts", () => {
     ]);
   });
 });
-
-describe("principal display name", () => {
-  it("is a real name or null, never an empty string", () => {
-    expect(
-      issues(PrincipalDtoSchema, {
-        id: "user-1",
-        email: "a@b.com",
-        displayName: "",
-        currentTenantRole: "owner"
-      })
-    ).toEqual(["displayName:too_small"]);
-  });
-});

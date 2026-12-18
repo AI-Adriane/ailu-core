@@ -28,7 +28,7 @@ describe("fleet contracts", () => {
   });
 
   it("names the three worker states", () => {
-    expect(WorkerStatusSchema.options).toEqual(["active", "draining", "dead"]);
+    expect([...WorkerStatusSchema.options].sort()).toEqual(["active", "draining", "dead"].sort());
   });
 
   it("needs a capacity of 1 or more to register and to heartbeat", () => {

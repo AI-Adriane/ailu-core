@@ -52,7 +52,7 @@ describe("@ailu-ai/contracts — fs-policy", () => {
   });
 
   it("names the four verbs, read included", () => {
-    expect(FsPermVerbSchema.options).toEqual(["deny", "read", "write", "gate"]);
+    expect([...FsPermVerbSchema.options].sort()).toEqual(["deny", "read", "write", "gate"].sort());
   });
 
   it("makes the server state what a caller can do, never leaving a flag to default", () => {

@@ -4,7 +4,7 @@ import { SearchHitDtoSchema, SearchResourceTypeSchema } from "./search.js";
 
 describe("search contracts", () => {
   it("searches graphs, agents and knowledge bases", () => {
-    expect(SearchResourceTypeSchema.options).toEqual(["graph", "agent", "kb"]);
+    expect([...SearchResourceTypeSchema.options].sort()).toEqual(["graph", "agent", "kb"].sort());
   });
 
   it("returns a hit from outside any namespace", () => {

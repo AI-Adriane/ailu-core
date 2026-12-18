@@ -37,9 +37,13 @@ describe("@ailu-ai/contracts — fs (external backend wire)", () => {
   });
 
   it("parses the edit-op discriminated union and rejects an unknown op", () => {
-    expect(EditOpDtoSchema.parse({ op: "replace", startLine: 1, endLine: 1, text: "x" }).op).toBe("replace");
+    expect(EditOpDtoSchema.parse({ op: "replace", startLine: 1, endLine: 1, text: "x" }).op).toBe(
+      "replace"
+    );
     expect(EditOpDtoSchema.parse({ op: "insert", afterLine: 0, text: "x" }).op).toBe("insert");
-    expect(EditOpDtoSchema.safeParse({ op: "truncate", startLine: 1, endLine: 1 }).success).toBe(false);
+    expect(EditOpDtoSchema.safeParse({ op: "truncate", startLine: 1, endLine: 1 }).success).toBe(
+      false
+    );
   });
 
   it("parses a tagged FsError", () => {
@@ -49,7 +53,12 @@ describe("@ailu-ai/contracts — fs (external backend wire)", () => {
   });
 
   it("accepts a backend request envelope with op-specific args", () => {
-    const req = FsBackendRequestDtoSchema.parse({ op: "write", runId: "run-1", path: "scratch/a", content: "x" });
+    const req = FsBackendRequestDtoSchema.parse({
+      op: "write",
+      runId: "run-1",
+      path: "scratch/a",
+      content: "x"
+    });
     expect(req.op).toBe("write");
     expect(FsBackendRequestDtoSchema.safeParse({ op: "exec", runId: "r" }).success).toBe(false);
   });
@@ -105,9 +114,9 @@ describe("@ailu-ai/contracts — fs wire details", () => {
         createdAt: "t"
       })
     ).toEqual(["version:invalid_type"]);
-    expect(
-      issues(GrepMatchDtoSchema, { path: "a", lineNumber: 1.5, lineText: "x" })
-    ).toEqual(["lineNumber:invalid_type"]);
+    expect(issues(GrepMatchDtoSchema, { path: "a", lineNumber: 1.5, lineText: "x" })).toEqual([
+      "lineNumber:invalid_type"
+    ]);
   });
 
   it("lists a directory without a version", () => {

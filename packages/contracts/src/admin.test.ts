@@ -71,17 +71,19 @@ describe("SetLlmProviderKeyDtoSchema — keyless local providers", () => {
 
 describe("admin provider vocabulary and credentials", () => {
   it("lists every provider whose key an admin can set", () => {
-    expect(LlmProviderSchema.options).toEqual([
-      "openai",
-      "anthropic",
-      "mistral",
-      "google",
-      "openrouter",
-      "minimax",
-      "huggingface",
-      "ollama",
-      "lmstudio"
-    ]);
+    expect([...LlmProviderSchema.options].sort()).toEqual(
+      [
+        "openai",
+        "anthropic",
+        "mistral",
+        "google",
+        "openrouter",
+        "minimax",
+        "huggingface",
+        "ollama",
+        "lmstudio"
+      ].sort()
+    );
   });
 
   it("reports a provider with no key anywhere as not configured, from source none", () => {

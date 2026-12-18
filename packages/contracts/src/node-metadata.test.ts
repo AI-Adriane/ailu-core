@@ -80,7 +80,10 @@ describe("@ailu-ai/contracts — AgentNodeMetadataSchema", () => {
 
   // ADR 0075 (issue #566 G3) — the MCP connection carrier.
   it("keeps mcpConnectionId through a parse round-trip", () => {
-    const parsed = AgentNodeMetadataSchema.parse({ provider: "anthropic", mcpConnectionId: "conn-1" });
+    const parsed = AgentNodeMetadataSchema.parse({
+      provider: "anthropic",
+      mcpConnectionId: "conn-1"
+    });
     expect(parsed.mcpConnectionId).toBe("conn-1");
   });
 
@@ -98,7 +101,9 @@ describe("@ailu-ai/contracts — AgentNodeMetadataSchema", () => {
   });
 
   it("rejects an actionConnections entry with an empty value", () => {
-    expect(AgentNodeMetadataSchema.safeParse({ actionConnections: { slack: "" } }).success).toBe(false);
+    expect(AgentNodeMetadataSchema.safeParse({ actionConnections: { slack: "" } }).success).toBe(
+      false
+    );
   });
 
   // ADR 0025 phase 3d — the persisted resolvedMiddleware gate.
@@ -194,13 +199,13 @@ describe("@ailu-ai/contracts — MapAgentNodeMetadataSchema", () => {
 describe("@ailu-ai/contracts — agent carrier vocabularies and bounds", () => {
   it("accepts a memory recall of vector, graph or both, and nothing else", () => {
     for (const recall of ["vector", "graph", "both"]) {
-      expect(AgentNodeMetadataSchema.parse({ memory: { namespace: "n", recall } }).memory?.recall).toBe(
-        recall
-      );
+      expect(
+        AgentNodeMetadataSchema.parse({ memory: { namespace: "n", recall } }).memory?.recall
+      ).toBe(recall);
     }
-    expect(issues(AgentNodeMetadataSchema, { memory: { namespace: "n", recall: "none" } })).toEqual([
-      "memory.recall:invalid_enum_value"
-    ]);
+    expect(issues(AgentNodeMetadataSchema, { memory: { namespace: "n", recall: "none" } })).toEqual(
+      ["memory.recall:invalid_enum_value"]
+    );
   });
 
   it("accepts an approval scope of tool or call, and nothing else", () => {
@@ -213,9 +218,9 @@ describe("@ailu-ai/contracts — agent carrier vocabularies and bounds", () => {
   });
 
   it("accepts an advisory skill cap of 0 and refuses a negative one", () => {
-    expect(AgentNodeMetadataSchema.parse({ skills: { namespace: "n", advisoryK: 0 } }).skills).toEqual(
-      { namespace: "n", advisoryK: 0 }
-    );
+    expect(
+      AgentNodeMetadataSchema.parse({ skills: { namespace: "n", advisoryK: 0 } }).skills
+    ).toEqual({ namespace: "n", advisoryK: 0 });
     expect(issues(AgentNodeMetadataSchema, { skills: { namespace: "n", advisoryK: -1 } })).toEqual([
       "skills.advisoryK:too_small"
     ]);
@@ -237,11 +242,13 @@ describe("@ailu-ai/contracts — agent carrier vocabularies and bounds", () => {
       kind: "structuredOutput",
       params: { schema: { type: "object" }, mode: "lenient", retryCap: 0 }
     };
-    expect(AgentNodeMetadataSchema.parse({ resolvedMiddleware: [structured] }).resolvedMiddleware).toEqual([
-      structured
-    ]);
+    expect(
+      AgentNodeMetadataSchema.parse({ resolvedMiddleware: [structured] }).resolvedMiddleware
+    ).toEqual([structured]);
     const withRequired = { ...structured, params: { ...structured.params, mode: "required" } };
-    expect(AgentNodeMetadataSchema.safeParse({ resolvedMiddleware: [withRequired] }).success).toBe(true);
+    expect(AgentNodeMetadataSchema.safeParse({ resolvedMiddleware: [withRequired] }).success).toBe(
+      true
+    );
     expect(
       issues(AgentNodeMetadataSchema, {
         resolvedMiddleware: [{ ...structured, params: { ...structured.params, mode: "strict" } }]
@@ -306,7 +313,11 @@ describe("@ailu-ai/contracts — carrier readers and the catalog slice", () => {
   });
 
   it("leaves a map-agents carrier's suspend flag unset when it is omitted", () => {
-    const parsed = MapAgentNodeMetadataSchema.parse({ overChannel: "i", joinAt: "r", subAgent: {} });
+    const parsed = MapAgentNodeMetadataSchema.parse({
+      overChannel: "i",
+      joinAt: "r",
+      subAgent: {}
+    });
     expect(parsed.suspendForApproval).toBeUndefined();
   });
 });

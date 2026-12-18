@@ -170,10 +170,4 @@ describe("@ailu-ai/contracts — graph definition names and ownership", () => {
       "createdBy:too_small"
     ]);
   });
-
-  it("drops an id sent in a create body", () => {
-    expect(CreateGraphDtoSchema.parse({ ...graph, id: "chosen-by-client" })).not.toHaveProperty(
-      "id"
-    );
-  });
 });

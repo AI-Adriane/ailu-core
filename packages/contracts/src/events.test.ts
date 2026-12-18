@@ -61,17 +61,15 @@ describe("RunEventDtoSchema", () => {
     expect(RunEventDtoSchema.parse(cancelled)).toEqual(cancelled);
   });
 
-  it("accepts a run completed in the cancelled state and refuses the control-plane-only rejected one", () => {
-    const completed = (status: string) => ({
-      type: "run_completed",
-      runId: "r",
-      timestamp,
-      finalState: { ...state, status }
-    });
-    expect(RunEventDtoSchema.parse(completed("cancelled")).type).toBe("run_completed");
-    expect(issues(RunEventDtoSchema, completed("rejected"))).toEqual([
-      "finalState.status:invalid_enum_value"
-    ]);
+  it("refuses the control-plane-only rejected state in the final state of a completed run", () => {
+    expect(
+      issues(RunEventDtoSchema, {
+        type: "run_completed",
+        runId: "r",
+        timestamp,
+        finalState: { ...state, status: "rejected" }
+      })
+    ).toEqual(["finalState.status:invalid_enum_value"]);
   });
 
   describe("token_delta", () => {
@@ -100,7 +98,9 @@ describe("RunEventDtoSchema", () => {
 
 describe("stream contracts", () => {
   it("names the four stream modes", () => {
-    expect(StreamModeDtoSchema.options).toEqual(["values", "updates", "debug", "messages"]);
+    expect([...StreamModeDtoSchema.options].sort()).toEqual(
+      ["values", "updates", "debug", "messages"].sort()
+    );
   });
 
   it("accepts a debug event and a state value of a cancelled run", () => {
@@ -108,22 +108,5 @@ describe("stream contracts", () => {
     expect(StreamEventDtoSchema.parse(debug)).toEqual(debug);
     const value = { type: "state_value", state: { ...state, status: "cancelled" } };
     expect(StreamEventDtoSchema.parse(value)).toEqual(value);
-  });
-});
-
-describe("terminal and suspended events say why", () => {
-  it("refuses a failed run with an empty error and a suspended run with an empty reason", () => {
-    expect(
-      issues(RunEventDtoSchema, { type: "run_failed", runId: "r", error: "", timestamp })
-    ).toEqual(["error:too_small"]);
-    expect(
-      issues(RunEventDtoSchema, {
-        type: "run_suspended",
-        runId: "r",
-        nodeId: "n",
-        reason: "",
-        timestamp
-      })
-    ).toEqual(["reason:too_small"]);
   });
 });

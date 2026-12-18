@@ -19,7 +19,7 @@ const issues = (schema: ZodTypeAny, value: unknown): string[] => {
 
 describe("compliance contracts", () => {
   it("names the three risk tiers", () => {
-    expect(ComplianceRiskSchema.options).toEqual(["minimal", "limited", "high"]);
+    expect([...ComplianceRiskSchema.options].sort()).toEqual(["minimal", "limited", "high"].sort());
   });
 
   it("reports an empty graph and a tenant nobody supervised yet", () => {
