@@ -12,8 +12,8 @@ All notable changes to the Ailu engine are documented here. The project follows
   `ailu_validate_graph_json`) fail to parse a definition with `-1`, `2.5` or `4294967296` (`2^32`),
   with an `invalid graph JSON: … expected u32` error. In `@ailu-ai/graph-core`,
   `GraphDefinitionSchema` (`int().min(1)`, no upper bound) rejects `-1` and `2.5` but accepts
-  `2^32`. `validateGraph` reports none of the three, because it only keeps the schema issues on
-  edge conditions. `createGraph(...).safeCompile()`
+  `2^32`. `validateGraph` does not report `-1` or `2.5`, because it only keeps the schema issues on
+  edge conditions, and `2^32` already passes the schema. `createGraph(...).safeCompile()`
   does not close the gap: the SDK treats a failed Rust parse as "no answer" and
   falls back to `validateGraph`, so a graph with one of these values can pass compilation and be
   refused when the engine reads it. Until then, check the value yourself: an integer that fits in a
