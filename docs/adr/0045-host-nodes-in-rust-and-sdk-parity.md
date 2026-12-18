@@ -868,6 +868,11 @@ implementation of the runtime.
 already carries breaking validation and error changes (see the [CHANGELOG](../../CHANGELOG.md)),
 so it keeps the deprecated TypeScript adapters to limit the migration.
 
+4.0.0 also aligns `recursionLimit` validation. Rust reads a `u32` and refuses `-1`, `2.5` and
+`2^32` when it parses the definition. The TypeScript schema refuses `-1` and `2.5` but not `2^32`,
+and `validateGraph` reports none of them. This is a known difference listed under Unreleased in the
+[CHANGELOG](../../CHANGELOG.md). Nothing changes before then.
+
 Two items of D2 move from M1 to M2, decided at acceptance:
 
 - **Python `run_catalog_graph`** needs a catalog definition turned into an `EngineSpec`. Today
