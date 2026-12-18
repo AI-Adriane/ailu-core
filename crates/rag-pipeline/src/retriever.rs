@@ -80,6 +80,7 @@ mod tests {
     use crate::error::RagError;
     use crate::types::{Chunk, Document, Embedding};
     use crate::vector_store::InMemoryVectorStore;
+    use std::sync::Mutex;
 
     fn chunk(id: &str, content: &str, index: usize) -> Chunk {
         Chunk {
@@ -109,13 +110,27 @@ mod tests {
         assert!(!results.is_empty());
     }
 
-    /// An embedder that always answers with the same vectors, whatever the input.
-    struct FixedEmbedder(Vec<Embedding>);
+    /// An embedder that always answers with the same vectors, whatever the input,
+    /// and records the texts it was asked to embed.
+    struct FixedEmbedder {
+        vectors: Vec<Embedding>,
+        seen: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl FixedEmbedder {
+        fn new(vectors: Vec<Embedding>) -> Self {
+            Self {
+                vectors,
+                seen: Mutex::new(Vec::new()),
+            }
+        }
+    }
 
     #[async_trait]
     impl Embedder for FixedEmbedder {
-        async fn embed(&self, _texts: &[String]) -> Result<Vec<Embedding>, RagError> {
-            Ok(self.0.clone())
+        async fn embed(&self, texts: &[String]) -> Result<Vec<Embedding>, RagError> {
+            self.seen.lock().unwrap().push(texts.to_vec());
+            Ok(self.vectors.clone())
         }
     }
 
@@ -165,7 +180,7 @@ mod tests {
     }
 
     fn fixed_query() -> Arc<FixedEmbedder> {
-        Arc::new(FixedEmbedder(vec![vec![1.0, 0.0]]))
+        Arc::new(FixedEmbedder::new(vec![vec![1.0, 0.0]]))
     }
 
     #[tokio::test]
@@ -194,10 +209,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn embeds_the_query_it_is_given_as_a_single_text() {
+        let embedder = fixed_query();
+        let retriever = Retriever::new(ranked_store(1).await, embedder.clone(), 1);
+        retriever
+            .invoke("what is the risk?".to_string())
+            .await
+            .unwrap();
+        let seen = embedder.seen.lock().unwrap();
+        assert_eq!(*seen, vec![vec!["what is the risk?".to_string()]]);
+    }
+
+    #[tokio::test]
     async fn returns_nothing_when_the_embedder_yields_no_vector() {
         // A store with content: an empty query vector must not be searched.
         let store = ranked_store(3).await;
-        let retriever = Retriever::new(store, Arc::new(FixedEmbedder(Vec::new())), 3);
+        let retriever = Retriever::new(store, Arc::new(FixedEmbedder::new(Vec::new())), 3);
         let results = retriever.invoke("q".to_string()).await.unwrap();
         assert!(results.is_empty());
     }
@@ -206,7 +233,7 @@ mod tests {
     async fn searches_with_the_first_vector_the_embedder_returns() {
         let store = ranked_store(3).await;
         // Closest to c0 first; the second vector is orthogonal to the first.
-        let embedder = Arc::new(FixedEmbedder(vec![vec![1.0, 0.0], vec![0.0, 1.0]]));
+        let embedder = Arc::new(FixedEmbedder::new(vec![vec![1.0, 0.0], vec![0.0, 1.0]]));
         let retriever = Retriever::new(store, embedder, 1);
         let results = retriever.invoke("q".to_string()).await.unwrap();
         assert_eq!(ids(&results), vec!["c0"]);

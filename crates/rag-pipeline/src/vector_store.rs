@@ -241,6 +241,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn search_keeps_insertion_order_among_many_equal_scores() {
+        // 60 chunks in three score classes: more than a small-slice insertion sort.
+        let store = InMemoryVectorStore::new();
+        let embeddings = [vec![1.0, 0.0], vec![1.0, 1.0], vec![0.0, 1.0]];
+        let chunks = (0..60)
+            .map(|i| chunk(&format!("c{i}"), "d", i, embeddings[i % 3].clone()))
+            .collect();
+        store.upsert(chunks).await.unwrap();
+        let results = store.search(&vec![1.0, 0.0], 60).await.unwrap();
+        let expected: Vec<String> = (0..3)
+            .flat_map(|class| (0..60).filter(move |i| i % 3 == class))
+            .map(|i| format!("c{i}"))
+            .collect();
+        assert_eq!(ids(&results), expected);
+    }
+
+    #[tokio::test]
     async fn upsert_replaces_a_chunk_in_place_so_ties_keep_their_order() {
         let store = InMemoryVectorStore::new();
         store

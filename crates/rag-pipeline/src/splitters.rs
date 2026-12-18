@@ -341,14 +341,12 @@ mod tests {
     }
 
     #[test]
-    fn recursive_splitter_carries_a_whole_chunk_when_overlap_exceeds_its_length() {
+    fn recursive_splitter_carries_a_short_chunk_whole_when_overlap_exceeds_its_length() {
         let splitter = RecursiveCharacterSplitter::new();
-        let chunks = splitter.split(&doc("d", "ab. cdefgh. ij."), cfg(5, 50));
-        // "ab." (3 chars) is shorter than the overlap, so it is carried whole.
-        assert_eq!(
-            contents(&chunks),
-            vec!["ab.", "ab. cdefgh.", "ab. cdefgh. ij."]
-        );
+        let chunks = splitter.split(&doc("d", "ab. cdefgh. ij."), cfg(10, 5));
+        // "ab." is 3 characters, shorter than the overlap of 5, so it is carried
+        // whole. The overlap stays below `chunk_size`.
+        assert_eq!(contents(&chunks), vec!["ab.", "ab. cdefgh.", "efgh. ij."]);
     }
 
     #[test]

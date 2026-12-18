@@ -393,19 +393,25 @@ mod tests {
 
     #[tokio::test]
     async fn equal_scores_keep_their_input_order() {
-        let gateway = RecordingGateway::replying(vec![Ok("0.5"), Ok("0.5"), Ok("0.5")]);
-        let results = vec![
-            result("c1", "a", 0.0),
-            result("c2", "b", 0.0),
-            result("c3", "c", 0.0),
-        ];
+        // 60 results in three score classes. Rust's sort switches away from
+        // insertion sort above 20 elements, so a non-stable sort would reorder these.
+        let replies = (0..60)
+            .map(|i| Ok(["0.9", "0.5", "0.1"][i % 3]))
+            .collect::<Vec<_>>();
+        let gateway = RecordingGateway::replying(replies);
+        let results = (0..60)
+            .map(|i| result(&format!("c{i}"), "text", 0.0))
+            .collect();
         let ranked = LlmReranker::new(gateway)
-            .rerank("q", results, 3)
+            .rerank("q", results, 60)
             .await
             .unwrap();
-        assert_eq!(ids(&ranked), vec!["c1", "c2", "c3"]);
+        let expected: Vec<String> = (0..3)
+            .flat_map(|class| (0..60).filter(move |i| i % 3 == class))
+            .map(|i| format!("c{i}"))
+            .collect();
+        assert_eq!(ids(&ranked), expected);
     }
-
     #[tokio::test]
     async fn a_reply_that_overflows_to_infinity_falls_back_to_the_prior_score() {
         let gateway = RecordingGateway::replying(vec![Ok("1e999"), Ok("0.25")]);
