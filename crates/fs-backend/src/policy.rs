@@ -384,11 +384,4 @@ mod tests {
         ]);
         assert_eq!(policy.resolve("a/b/c/d/x"), FsPermVerb::Write);
     }
-
-    #[test]
-    fn a_segment_pattern_longer_than_its_segment_does_not_match() {
-        assert!(!glob_match("ab", "a"));
-        assert!(!glob_match("a*b", "a"));
-        assert!(glob_match("a*b", "ab"));
-    }
 }

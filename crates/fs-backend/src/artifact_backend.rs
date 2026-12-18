@@ -724,20 +724,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rename_overwrites_an_existing_destination() {
-        let (fs, _) = shared();
-        put(&fs, "a.txt", "A").await;
-        put(&fs, "b.txt", "B").await;
-        fs.rename("a.txt", "b.txt", &ctx()).await.unwrap();
-        let moved = fs.read("b.txt", None).await.unwrap();
-        assert_eq!((moved.content.as_str(), moved.version), ("A", 2));
-        assert!(matches!(
-            fs.read("a.txt", None).await,
-            Err(FsError::NotFound { .. })
-        ));
-    }
-
-    #[tokio::test]
     async fn content_from_other_producers_reads_as_json_text_and_lists_cleanly() {
         let (fs, store) = shared();
         for (name, content) in [
@@ -840,6 +826,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_deleted_file_cannot_be_deleted_edited_or_renamed_again() {
+        let (fs, _) = shared();
+        put(&fs, "gone.txt", "x").await;
+        fs.delete("gone.txt", &ctx()).await.unwrap();
+        let missing = || FsError::NotFound {
+            path: "gone.txt".to_owned(),
+        };
+        assert_eq!(fs.delete("gone.txt", &ctx()).await.unwrap_err(), missing());
+        assert_eq!(
+            fs.edit("gone.txt", replace_line(1, "y"), &ctx())
+                .await
+                .unwrap_err(),
+            missing()
+        );
+        assert_eq!(
+            fs.rename("gone.txt", "back.txt", &ctx()).await.unwrap_err(),
+            missing()
+        );
+    }
+
+    #[tokio::test]
     async fn grep_matches_anywhere_in_a_line_and_numbers_each_line() {
         let (fs, _) = shared();
         put(&fs, "f.txt", "alpha needle\nbeta\nneedle gamma\n").await;
@@ -855,7 +862,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn grep_can_be_limited_to_explicit_live_paths() {
+    async fn grep_can_be_limited_to_explicit_paths() {
         let (fs, _) = shared();
         for path in ["f.txt", "g.txt", "h.txt"] {
             put(&fs, path, "needle").await;

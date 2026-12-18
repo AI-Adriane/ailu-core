@@ -183,7 +183,7 @@ mod tests {
     }
 
     #[test]
-    fn verb_capabilities_follow_the_adr_table() {
+    fn each_verb_grants_the_documented_capabilities() {
         for (verb, can_read, can_write) in [
             (FsPermVerb::Deny, false, false),
             (FsPermVerb::Read, true, false),
