@@ -212,6 +212,33 @@ mod tests {
     }
 
     #[test]
+    fn leading_double_star_starts_from_every_path_prefix() {
+        assert!(glob_match("**/b", "b"));
+        assert!(glob_match("**/b", "x/b"));
+        assert!(glob_match("**/b", "x/y/b"));
+    }
+
+    #[test]
+    fn double_star_after_a_literal_spans_segments() {
+        assert!(glob_match("**/a/**/b", "a/x/b"));
+    }
+
+    #[test]
+    fn literal_after_double_star_cannot_match_zero_segments() {
+        assert!(!glob_match("**/a/a/b", "a/b"));
+    }
+
+    #[test]
+    fn match_must_consume_the_whole_path() {
+        assert!(!glob_match("**/a", "a/b"));
+    }
+
+    #[test]
+    fn trailing_stars_match_an_empty_suffix() {
+        assert!(glob_match("a**", "a"));
+    }
+
+    #[test]
     fn adversarial_double_stars_do_not_branch_over_suffixes() {
         let path = format!("{}file.txt", "a/".repeat(64));
         // Both adjacent and separated ** previously explored combinatorially
@@ -307,5 +334,21 @@ mod tests {
             },
         ]);
         assert_eq!(policy.resolve("data/x.json"), FsPermVerb::Read);
+    }
+
+    #[test]
+    fn restrictive_verb_listed_first_wins_on_specificity_tie() {
+        // A later, equally specific permissive rule must not replace it.
+        let policy = StaticPathPolicy::with_rules(vec![
+            PathRule {
+                glob: "data/*.json".to_owned(),
+                verb: FsPermVerb::Deny,
+            },
+            PathRule {
+                glob: "data/*.json".to_owned(),
+                verb: FsPermVerb::Write,
+            },
+        ]);
+        assert_eq!(policy.resolve("data/x.json"), FsPermVerb::Deny);
     }
 }
