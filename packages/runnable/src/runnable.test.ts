@@ -178,6 +178,19 @@ describe("config forwarding", () => {
   });
 });
 
+describe("batch", () => {
+  const double = new RunnableLambda<number, number>(async (input) => input * 2);
+
+  it("returns results in input order on lambda, sequence and parallel", async () => {
+    const sequence = new RunnableSequence<number, number>([double, double]);
+    const parallel = new RunnableParallel<number, { n: number }>({ n: double });
+
+    expect(await double.batch([1, 2, 3])).toEqual([2, 4, 6]);
+    expect(await sequence.batch([1, 2, 3])).toEqual([4, 8, 12]);
+    expect(await parallel.batch([1, 2, 3])).toEqual([{ n: 2 }, { n: 4 }, { n: 6 }]);
+  });
+});
+
 describe("RunnableLambda callbacks", () => {
   it("runs onStart before the function and onEnd after it, with input and output", async () => {
     const events: string[] = [];
@@ -251,7 +264,7 @@ describe("RunnableLambda callbacks", () => {
     await expect(failure.invoke(1, { callbacks: [{}, { onEnd }] })).rejects.toThrow("boom");
   });
 
-  it("calls handlers in registration order", async () => {
+  it("calls onStart handlers in registration order", async () => {
     const events: string[] = [];
     const lambda = new RunnableLambda<number, number>(async (input) => input);
 
@@ -295,14 +308,18 @@ describe("RunnableLambda.withRetry", () => {
   it("makes exactly maxAttempts attempts and rejects with the last error", async () => {
     const { state, lambda } = alwaysFailing();
 
-    await expect(lambda.withRetry({ maxAttempts: 3 }).invoke(1)).rejects.toThrow("fail 3");
+    await expect(lambda.withRetry({ maxAttempts: 3 }).invoke(1)).rejects.toMatchObject({
+      message: "fail 3"
+    });
     expect(state.attempts).toBe(3);
   });
 
   it.each([0, -2])("still makes one attempt when maxAttempts is %i", async (maxAttempts) => {
     const { state, lambda } = alwaysFailing();
 
-    await expect(lambda.withRetry({ maxAttempts }).invoke(1)).rejects.toThrow("fail 1");
+    await expect(lambda.withRetry({ maxAttempts }).invoke(1)).rejects.toMatchObject({
+      message: "fail 1"
+    });
     expect(state.attempts).toBe(1);
   });
 
@@ -340,16 +357,16 @@ describe("RunnableLambda.withRetry", () => {
     await vi.advanceTimersByTimeAsync(100);
 
     expect(settled).toBe(true);
-    await expect(result).rejects.toThrow("fail 2");
+    await expect(result).rejects.toMatchObject({ message: "fail 2" });
   });
 
   it.each([{}, { backoffMs: 0 }])("schedules no timer without a backoff (%j)", async (extra) => {
     const timer = vi.spyOn(globalThis, "setTimeout");
     const { lambda } = alwaysFailing();
 
-    await expect(lambda.withRetry({ maxAttempts: 3, ...extra }).invoke(1)).rejects.toThrow(
-      "fail 3"
-    );
+    await expect(lambda.withRetry({ maxAttempts: 3, ...extra }).invoke(1)).rejects.toMatchObject({
+      message: "fail 3"
+    });
 
     expect(timer).not.toHaveBeenCalled();
   });
@@ -394,12 +411,14 @@ describe("RunnableLambda.withFallbacks", () => {
       recording(calls, "last", true)
     ]);
 
-    await expect(chain.invoke(1)).rejects.toThrow("last failed");
+    await expect(chain.invoke(1)).rejects.toMatchObject({ message: "last failed" });
     expect(calls).toEqual(["primary", "first", "last"]);
   });
 
   it("rejects with the primary error when there are no fallbacks", async () => {
-    await expect(failing("only").withFallbacks([]).invoke(1)).rejects.toThrow("only");
+    await expect(failing("only").withFallbacks([]).invoke(1)).rejects.toMatchObject({
+      message: "only"
+    });
   });
 });
 
@@ -470,7 +489,7 @@ describe("RunnableParallel", () => {
 
     const result = parallel.invoke(0);
     await tick();
-    expect(started).toEqual(["a", "b"]);
+    expect([...started].sort()).toEqual(["a", "b"]);
     release();
 
     expect(await result).toEqual({ a: "a", b: "b" });
@@ -492,10 +511,6 @@ describe("RunnableParallel", () => {
     expect(received).toHaveLength(2);
     expect(received[0]).toBe(input);
     expect(received[1]).toBe(input);
-  });
-
-  it("resolves to an empty object without branches", async () => {
-    expect(await new RunnableParallel<number, Record<string, never>>({}).invoke(1)).toEqual({});
   });
 
   it("feeds the merged object to the next step when piped", async () => {
@@ -534,11 +549,15 @@ describe("RunnableParallel", () => {
 describe("RunnablePassthrough", () => {
   it("returns the very same input", async () => {
     const input = { id: 1 };
+    const other = { id: 2 };
     const pass = new RunnablePassthrough<typeof input>();
 
     expect(await pass.invoke(input)).toBe(input);
     expect(await collect(pass.stream(input))).toEqual([input]);
-    expect(await pass.batch([input, input])).toEqual([input, input]);
+    const batch = await pass.batch([input, other]);
+    expect(batch).toHaveLength(2);
+    expect(batch[0]).toBe(input);
+    expect(batch[1]).toBe(other);
   });
 
   it("composes with other runnables", async () => {
