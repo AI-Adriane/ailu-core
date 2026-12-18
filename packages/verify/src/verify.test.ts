@@ -1,4 +1,6 @@
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 
 import {
   Ed25519Attestor,
@@ -779,6 +781,9 @@ describe.skipIf(!NATIVE)("verifyCapsule on a run that stops at a human gate", ()
     expect(result.chainValid).toBe(true);
     expect(result.replayValid).toBe(false);
     expect(result.ok).toBe(false);
+    expect(result.notes).toContain(
+      "Replay did NOT reproduce the attested decisions (1 mismatch(es))."
+    );
   });
 
   it("fails a capsule with one byte altered", async () => {
@@ -910,5 +915,56 @@ describe.skipIf(!NATIVE)("verifyCapsule on a run that stops at a human gate", ()
     expect(result.signatureValid).toBe(false);
     expect(result.chainValid).toBe(false);
     expect(result.ok).toBe(false);
+  });
+});
+
+describe.skipIf(!NATIVE)("ailu-verify CLI on a genuine capsule", () => {
+  let directory: string | undefined;
+  afterEach(() => {
+    vi.restoreAllMocks();
+    if (directory !== undefined) rmSync(directory, { recursive: true, force: true });
+    directory = undefined;
+  });
+
+  const runCli = async (capsule: Capsule, args: string[]) => {
+    directory = mkdtempSync(join(process.cwd(), ".verify-cli-"));
+    const file = join(directory, "capsule.json");
+    writeFileSync(file, JSON.stringify(capsule));
+    const argv = process.argv;
+    process.argv = [process.execPath, "ailu-verify", file, ...args];
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const exit = vi.spyOn(process, "exit").mockImplementation(() => {
+      throw new Error("CLI exit");
+    });
+    vi.resetModules();
+    try {
+      await expect(import("./cli.js")).rejects.toThrow("CLI exit");
+    } finally {
+      process.argv = argv;
+    }
+    return { output: log.mock.calls.flat().join("\n"), exit };
+  };
+
+  it("exits 0 and prints VERIFIED when the key is pinned and the replay reproduces the gate", async () => {
+    const { output, exit } = await runCli(await buildGateCapsule("approved"), [
+      "--key",
+      PINNED.expectedPublicKey
+    ]);
+    expect(exit).toHaveBeenCalledWith(0);
+    expect(output).toContain("  chain        ✓ PASS");
+    expect(output).toContain("  replay       ✓ PASS");
+    expect(output).toContain(
+      "✓ VERIFIED — trusted issuer; every check passed and the run was re-derived."
+    );
+  });
+
+  it("exits 1 and prints the replay as failed when it does not reproduce the signed gate", async () => {
+    const { output, exit } = await runCli(await buildGateCapsule("wrong-gate"), [
+      "--key",
+      PINNED.expectedPublicKey
+    ]);
+    expect(exit).toHaveBeenCalledWith(1);
+    expect(output).toContain("  replay       ✗ FAIL");
+    expect(output).toContain("✗ NOT VERIFIED.");
   });
 });
