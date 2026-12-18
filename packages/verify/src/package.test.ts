@@ -55,6 +55,22 @@ describe("installed @ailu-ai/verify package", () => {
     }
   );
 
+  // Tools read the version from package.json, which resolved in 3.0.0 too.
+  it("exposes package.json", () => {
+    const run = spawnSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        'import pkg from "@ailu-ai/verify/package.json" with { type: "json" }; console.log(pkg.name);'
+      ],
+      { cwd: installDir, encoding: "utf8" }
+    );
+    expect(run.stderr).toBe("");
+    expect(run.status).toBe(0);
+    expect(run.stdout.trim()).toBe("@ailu-ai/verify");
+  });
+
   it("links the ailu-verify bin", () => {
     const run = spawnSync(join(installDir, "node_modules", ".bin", "ailu-verify"), [], {
       encoding: "utf8"
