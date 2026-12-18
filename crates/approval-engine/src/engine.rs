@@ -320,7 +320,111 @@ mod tests {
         let resolved = engine.approve(&request.id, "alice").unwrap();
         assert_eq!(resolved.status, ApprovalStatus::Approved);
         assert_eq!(resolved.resolved_by.as_deref(), Some("alice"));
+        assert!(resolved.resolved_at.is_some());
         assert!(engine.get_pending(None).is_empty());
+    }
+
+    #[test]
+    fn rejects_with_the_reason_when_resolved_by_a_different_principal() {
+        let engine = InMemoryApprovalEngine::new();
+        let request = engine.request(params());
+        let resolved = engine
+            .reject(&request.id, "bob", "Amount too high.")
+            .unwrap();
+        assert_eq!(resolved.status, ApprovalStatus::Rejected);
+        assert_eq!(resolved.resolved_by.as_deref(), Some("bob"));
+        assert_eq!(
+            resolved.rejection_reason.as_deref(),
+            Some("Amount too high.")
+        );
+        assert_eq!(engine.get_by_id(&request.id), Some(resolved));
+        assert!(engine.get_pending(None).is_empty());
+    }
+
+    #[test]
+    fn each_request_gets_its_own_id() {
+        let engine = InMemoryApprovalEngine::new();
+        let first = engine.request(params());
+        let second = engine.request(params());
+        assert_ne!(first.id, second.id);
+        assert_eq!(engine.get_pending(None).len(), 2);
+    }
+
+    #[test]
+    fn a_resolved_request_reports_already_resolved_even_to_its_requester() {
+        let engine = InMemoryApprovalEngine::new();
+        let request = engine.request(params());
+        engine.approve(&request.id, "alice").unwrap();
+        assert_eq!(
+            engine.approve(&request.id, "assistant"),
+            Err(ApprovalError::AlreadyResolved(request.id.0.clone()))
+        );
+    }
+
+    #[test]
+    fn a_revision_returns_one_successor_that_keeps_its_parent_and_round() {
+        let engine = InMemoryApprovalEngine::new();
+        let parent = engine.request(gate_params());
+        let revision = || RequestApprovalParams {
+            supersedes_approval_id: Some(parent.id.clone()),
+            change_round: 1,
+            ..gate_params()
+        };
+        let successor = engine.request(revision());
+        assert_eq!(successor.id.0, format!("{}:revision", parent.id.0));
+        assert_eq!(successor.supersedes_approval_id, Some(parent.id.clone()));
+        assert_eq!(successor.change_round, 1);
+        let approved = engine.approve(&successor.id, "alice").unwrap();
+        // A retry after resolution gets the resolved successor back, not a new pending one.
+        assert_eq!(engine.request(revision()), approved);
+        assert_eq!(engine.get_pending(None), vec![parent]);
+    }
+
+    #[test]
+    fn a_gate_takes_change_requests_until_its_third_round() {
+        let engine = InMemoryApprovalEngine::new();
+        let second = engine.request(RequestApprovalParams {
+            change_round: 2,
+            ..gate_params()
+        });
+        assert!(engine
+            .request_changes(&second.id, "alice", "Again.")
+            .is_ok());
+        let third = engine.request(RequestApprovalParams {
+            change_round: 3,
+            ..gate_params()
+        });
+        assert_eq!(
+            engine.request_changes(&third.id, "alice", "Again."),
+            Err(ApprovalError::InvalidChangeRequest(third.id.0.clone()))
+        );
+        assert_eq!(engine.get_pending(None), vec![third]);
+    }
+
+    #[test]
+    fn a_change_request_comment_counts_characters_up_to_500() {
+        let engine = InMemoryApprovalEngine::new();
+        let request = engine.request(gate_params());
+        // 500 characters, 1000 bytes in UTF-8.
+        let comment = "é".repeat(500);
+        let resolved = engine
+            .request_changes(&request.id, "alice", &comment)
+            .unwrap();
+        assert_eq!(resolved.change_request, Some(comment));
+    }
+
+    #[test]
+    fn only_a_gate_prefix_marks_a_gate() {
+        let engine = InMemoryApprovalEngine::new();
+        let tool = engine.request(RequestApprovalParams {
+            subject: json!({"description": "tool:gate:refund"}),
+            ..gate_params()
+        });
+        assert_eq!(
+            engine.request_changes(&tool.id, "alice", "revise"),
+            Err(ApprovalError::InvalidChangeRequest(tool.id.0.clone()))
+        );
+        assert_eq!(engine.get_pending(None), vec![tool]);
     }
 
     #[test]
@@ -388,6 +492,10 @@ mod tests {
         );
         assert_eq!(
             engine.request_changes(&request.id, "alice", &"x".repeat(501)),
+            Err(ApprovalError::InvalidChangeRequest(request.id.0.clone()))
+        );
+        assert_eq!(
+            engine.request_changes(&request.id, "   ", "Smaller amount."),
             Err(ApprovalError::InvalidChangeRequest(request.id.0.clone()))
         );
         assert_eq!(
