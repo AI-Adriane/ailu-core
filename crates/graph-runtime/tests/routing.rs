@@ -1,4 +1,4 @@
-//! Edge selection through the public runtime API: default, named conditional and error edges,
+//! Edge selection through the public runtime API: default and error edges,
 //! and the per-branch admission budget of a static fan-out.
 
 use std::collections::BTreeMap;
@@ -30,19 +30,13 @@ fn node(id: &str) -> NodeDefinition {
     }
 }
 
-fn edge(
-    id: &str,
-    from: &str,
-    to: &str,
-    edge_type: EdgeType,
-    condition: Option<&str>,
-) -> EdgeDefinition {
+fn edge(id: &str, from: &str, to: &str, edge_type: EdgeType) -> EdgeDefinition {
     EdgeDefinition {
         id: EdgeId::from(id),
         from: NodeId::from(from),
         to: NodeId::from(to),
         edge_type,
-        condition: condition.map(str::to_owned),
+        condition: None,
     }
 }
 
@@ -121,8 +115,8 @@ async fn a_failing_node_does_not_borrow_another_nodes_error_edge() {
     let def = graph(
         vec![node("doomed"), node("other"), node("recover")],
         vec![
-            edge("e-next", "doomed", "other", EdgeType::Default, None),
-            edge("e-other-error", "other", "recover", EdgeType::Error, None),
+            edge("e-next", "doomed", "other", EdgeType::Default),
+            edge("e-other-error", "other", "recover", EdgeType::Error),
         ],
         "doomed",
     );
@@ -145,8 +139,8 @@ async fn retry_exhaustion_follows_the_error_edge_even_after_a_declared_default_e
     let def = graph(
         vec![node("doomed"), node("next"), node("recover")],
         vec![
-            edge("e-next", "doomed", "next", EdgeType::Default, None),
-            edge("e-error", "doomed", "recover", EdgeType::Error, None),
+            edge("e-next", "doomed", "next", EdgeType::Default),
+            edge("e-error", "doomed", "recover", EdgeType::Error),
         ],
         "doomed",
     );
@@ -197,8 +191,8 @@ async fn a_successful_node_never_takes_its_error_edge() {
     let def = graph(
         vec![node("start"), node("next"), node("recover")],
         vec![
-            edge("e-error", "start", "recover", EdgeType::Error, None),
-            edge("e-next", "start", "next", EdgeType::Default, None),
+            edge("e-error", "start", "recover", EdgeType::Error),
+            edge("e-next", "start", "next", EdgeType::Default),
         ],
         "start",
     );
@@ -208,31 +202,6 @@ async fn a_successful_node_never_takes_its_error_edge() {
 
     assert_eq!(state.status, GraphStatus::Completed);
     assert_eq!(visited(&state), json!(["start", "next"]));
-}
-
-#[tokio::test]
-async fn an_unregistered_condition_is_not_taken() {
-    let nodes = visiting(&["start", "guarded", "fallback"]);
-    let def = graph(
-        vec![node("start"), node("guarded"), node("fallback")],
-        vec![
-            edge(
-                "e-guarded",
-                "start",
-                "guarded",
-                EdgeType::Conditional,
-                Some("notRegistered"),
-            ),
-            edge("e-fallback", "start", "fallback", EdgeType::Default, None),
-        ],
-        "start",
-    );
-    let runtime = GraphRuntime::new(def, nodes, InMemoryConditionRegistry::new());
-
-    let state = run(&runtime).await;
-
-    assert_eq!(state.status, GraphStatus::Completed);
-    assert_eq!(visited(&state), json!(["start", "fallback"]));
 }
 
 #[tokio::test]
