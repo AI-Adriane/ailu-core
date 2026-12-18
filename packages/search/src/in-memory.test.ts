@@ -72,6 +72,7 @@ describe("InMemorySearchProvider", () => {
     await p.index([doc({ type: "graph", id: "g1", title: "anything" })]);
     expect(await p.search("   ", { tenantId: "t1" })).toEqual([]);
   });
+
   describe("tokenisation", () => {
     it("ignores one-character query words but keeps two-character ones", async () => {
       const p = new InMemorySearchProvider();
@@ -147,14 +148,14 @@ describe("InMemorySearchProvider", () => {
     it("orders equal scores by title, whatever the indexing order", async () => {
       const p = new InMemorySearchProvider();
       await p.index([
-        doc({ type: "graph", id: "b", title: "beta alpha" }),
-        doc({ type: "graph", id: "c", title: "gamma alpha" }),
-        doc({ type: "graph", id: "a", title: "alpha alpha" })
+        doc({ type: "graph", id: "z", title: "beta alpha" }),
+        doc({ type: "graph", id: "y", title: "gamma alpha" }),
+        doc({ type: "graph", id: "x", title: "alpha alpha" })
       ]);
 
       const hits = await p.search("alpha", { tenantId: "t1" });
 
-      expect(hits.map((h) => h.id)).toEqual(["a", "b", "c"]);
+      expect(hits.map((h) => h.id)).toEqual(["x", "z", "y"]);
     });
   });
 
@@ -288,6 +289,36 @@ describe("InMemorySearchProvider", () => {
       const hits = await p.search("alpha", { tenantId: "t1" });
 
       expect(hits[0]!.snippet).toBe(`…${text.slice(60)}`);
+    });
+
+    it("centres on a match whose case differs from the query", async () => {
+      const p = new InMemorySearchProvider();
+      const text = `${filler(100)}ALPHA${filler(295)}`;
+      await p.index([doc({ type: "graph", id: "g1", title: "x", text })]);
+
+      const hits = await p.search("alpha", { tenantId: "t1" });
+
+      expect(hits[0]!.snippet).toBe(`…${text.slice(60, 220)}…`);
+    });
+
+    it("marks a start cut as soon as the excerpt starts after the first character", async () => {
+      const p = new InMemorySearchProvider();
+      const text = `${filler(41)}alpha${filler(354)}`;
+      await p.index([doc({ type: "graph", id: "g1", title: "x", text })]);
+
+      const hits = await p.search("alpha", { tenantId: "t1" });
+
+      expect(hits[0]!.snippet).toBe(`…${text.slice(1, 161)}…`);
+    });
+
+    it("marks an end cut when a single character is left out", async () => {
+      const p = new InMemorySearchProvider();
+      const text = `${filler(100)}alpha${filler(116)}`;
+      await p.index([doc({ type: "graph", id: "g1", title: "x", text })]);
+
+      const hits = await p.search("alpha", { tenantId: "t1" });
+
+      expect(hits[0]!.snippet).toBe(`…${text.slice(60, 220)}…`);
     });
 
     it("centres on the earliest matching word, whatever the query order", async () => {
