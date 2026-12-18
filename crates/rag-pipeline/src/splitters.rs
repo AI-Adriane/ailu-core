@@ -289,4 +289,156 @@ mod tests {
             vec!["First sentence.", "Second one!", "Third block."]
         );
     }
+
+    fn cfg(chunk_size: usize, chunk_overlap: usize) -> SplitConfig {
+        SplitConfig {
+            chunk_size,
+            chunk_overlap,
+        }
+    }
+
+    fn contents(chunks: &[Chunk]) -> Vec<&str> {
+        chunks.iter().map(Chunk::content).collect()
+    }
+
+    #[test]
+    fn recursive_splitter_keeps_a_candidate_exactly_as_long_as_the_size() {
+        let splitter = RecursiveCharacterSplitter::new();
+        let d = doc("d", "aaaa. bbbb.");
+        // "aaaa. bbbb." is 11 characters: it fits in 11 and overflows 10.
+        let fits = splitter.split(&d, cfg(11, 0));
+        assert_eq!(contents(&fits), vec!["aaaa. bbbb."]);
+        let overflows = splitter.split(&d, cfg(10, 0));
+        assert_eq!(contents(&overflows), vec!["aaaa.", "bbbb."]);
+    }
+
+    #[test]
+    fn recursive_splitter_emits_an_oversized_first_unit_whole() {
+        let splitter = RecursiveCharacterSplitter::new();
+        let chunks = splitter.split(&doc("d", "abcdefgh."), cfg(3, 0));
+        // No empty chunk is emitted ahead of a unit that alone exceeds the size.
+        assert_eq!(contents(&chunks), vec!["abcdefgh."]);
+    }
+
+    #[test]
+    fn recursive_splitter_numbers_chunks_in_order() {
+        let splitter = RecursiveCharacterSplitter::new();
+        let chunks = splitter.split(&doc("d", "aaaa. bbbb. cccc."), cfg(6, 0));
+        assert_eq!(contents(&chunks), vec!["aaaa.", "bbbb.", "cccc."]);
+        let ids: Vec<&str> = chunks.iter().map(Chunk::id).collect();
+        assert_eq!(ids, vec!["d:chunk:0", "d:chunk:1", "d:chunk:2"]);
+        let indexes: Vec<usize> = chunks.iter().map(|c| c.chunk_index).collect();
+        assert_eq!(indexes, vec![0, 1, 2]);
+        assert!(chunks.iter().all(|c| c.source_id == "d"));
+    }
+
+    #[test]
+    fn recursive_splitter_carries_exactly_overlap_characters_into_the_next_chunk() {
+        let splitter = RecursiveCharacterSplitter::new();
+        let chunks = splitter.split(&doc("d", "aaaa. bbbb. cccc."), cfg(6, 2));
+        // The last two characters of each emitted chunk start the next one.
+        assert_eq!(contents(&chunks), vec!["aaaa.", "a. bbbb.", "b. cccc."]);
+    }
+
+    #[test]
+    fn recursive_splitter_carries_a_short_chunk_whole_when_overlap_exceeds_its_length() {
+        let splitter = RecursiveCharacterSplitter::new();
+        let chunks = splitter.split(&doc("d", "ab. cdefgh. ij."), cfg(10, 5));
+        // "ab." is 3 characters, shorter than the overlap of 5, so it is carried
+        // whole. The overlap stays below `chunk_size`.
+        assert_eq!(contents(&chunks), vec!["ab.", "ab. cdefgh.", "efgh. ij."]);
+    }
+
+    #[test]
+    fn recursive_splitter_measures_size_and_overlap_in_characters_not_bytes() {
+        let splitter = RecursiveCharacterSplitter::new();
+        // Each unit is 5 characters and 10 bytes; the pair is 11 characters.
+        let pair = splitter.split(&doc("u", "éééé. éééé."), cfg(11, 0));
+        assert_eq!(contents(&pair), vec!["éééé. éééé."]);
+        // The overlap tail is two characters ("é."), not two bytes.
+        let chunks = splitter.split(&doc("u", "éééé. éééé. éééé."), cfg(8, 2));
+        assert_eq!(contents(&chunks), vec!["éééé.", "é. éééé.", "é. éééé."]);
+    }
+
+    #[test]
+    fn recursive_splitter_breaks_sentences_on_unicode_whitespace() {
+        let splitter = RecursiveCharacterSplitter::new();
+        // U+3000 (ideographic space) and U+00A0 (no-break space) match JS `\s`.
+        let chunks = splitter.split(&doc("u", "Un.\u{3000}Deux.\u{a0}Trois."), cfg(5, 0));
+        assert_eq!(contents(&chunks), vec!["Un.", "Deux.", "Trois."]);
+    }
+
+    #[test]
+    fn split_sentences_breaks_after_each_terminator() {
+        assert_eq!(
+            split_sentences("Really? Yes! Fine. Done"),
+            vec!["Really?", "Yes!", "Fine.", "Done"]
+        );
+    }
+
+    #[test]
+    fn split_sentences_breaks_on_blank_lines_without_a_terminator() {
+        assert_eq!(split_sentences("alpha\n\nbeta"), vec!["alpha", "beta"]);
+        assert_eq!(split_sentences("alpha\n\n\n\nbeta"), vec!["alpha", "beta"]);
+    }
+
+    #[test]
+    fn split_sentences_keeps_a_lone_newline_inside_a_unit() {
+        assert_eq!(split_sentences("alpha\nbeta"), vec!["alpha\nbeta"]);
+    }
+
+    #[test]
+    fn splitters_give_every_chunk_the_source_metadata_and_embedding() {
+        let mut d = doc("d", "one two three four");
+        d.metadata
+            .insert("lang".to_string(), serde_json::json!("en"));
+        d.embedding = Some(vec![0.5, 0.25]);
+        let by_chars = RecursiveCharacterSplitter::new().split(&d, cfg(100, 0));
+        let by_tokens = TokenSplitter::new().split(&d, cfg(2, 0));
+        assert_eq!(by_chars.len(), 1);
+        assert_eq!(by_tokens.len(), 2);
+        for chunk in by_chars.iter().chain(by_tokens.iter()) {
+            assert_eq!(chunk.document.metadata, d.metadata);
+            assert_eq!(chunk.embedding(), Some(&vec![0.5, 0.25]));
+            assert_eq!(chunk.source_id, "d");
+        }
+    }
+
+    #[test]
+    fn token_splitter_treats_a_zero_size_as_one_token() {
+        let chunks = TokenSplitter::new().split(&doc("t", "a b c"), cfg(0, 0));
+        assert_eq!(contents(&chunks), vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn token_splitter_steps_one_token_when_overlap_reaches_the_size() {
+        let splitter = TokenSplitter::new();
+        for overlap in [2, 5] {
+            let chunks = splitter.split(&doc("t", "a b c d"), cfg(2, overlap));
+            assert_eq!(contents(&chunks), vec!["a b", "b c", "c d"]);
+        }
+    }
+
+    #[test]
+    fn token_splitter_stops_on_the_window_that_reaches_the_last_token() {
+        let chunks = TokenSplitter::new().split(&doc("t", "a b c d"), cfg(2, 1));
+        // The window "c d" ends on the last token; no trailing "d" window follows.
+        assert_eq!(contents(&chunks), vec!["a b", "b c", "c d"]);
+    }
+
+    #[test]
+    fn token_splitter_numbers_chunks_in_order() {
+        let chunks = TokenSplitter::new().split(&doc("t", "a b c d e f"), cfg(2, 0));
+        assert_eq!(contents(&chunks), vec!["a b", "c d", "e f"]);
+        let ids: Vec<&str> = chunks.iter().map(Chunk::id).collect();
+        assert_eq!(ids, vec!["t:chunk:0", "t:chunk:1", "t:chunk:2"]);
+        let indexes: Vec<usize> = chunks.iter().map(|c| c.chunk_index).collect();
+        assert_eq!(indexes, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn token_splitter_tokenizes_on_unicode_whitespace_and_joins_with_one_space() {
+        let chunks = TokenSplitter::new().split(&doc("t", "α\u{3000}β\n\n γ"), cfg(2, 0));
+        assert_eq!(contents(&chunks), vec!["α β", "γ"]);
+    }
 }
