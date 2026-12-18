@@ -538,6 +538,36 @@ mod tests {
     }
 
     #[test]
+    fn classifier_and_extractor_write_to_their_channels() {
+        assert_eq!(
+            prebuilt("classifier").expect("registered").output_channel,
+            "label"
+        );
+        assert_eq!(
+            prebuilt("extractor").expect("registered").output_channel,
+            "extracted"
+        );
+    }
+
+    #[test]
+    fn only_the_refund_approver_calls_tools_or_suspends() {
+        for agent in list_prebuilt() {
+            let is_refund = agent.name == "refundApprover";
+            assert_eq!(
+                agent.suspend_for_approval, is_refund,
+                "{} suspend",
+                agent.name
+            );
+            assert_eq!(
+                !agent.tool_names.is_empty(),
+                is_refund,
+                "{} tools",
+                agent.name
+            );
+        }
+    }
+
+    #[test]
     fn tier_serialises_as_camel_case() {
         let agent = prebuilt("summarizer").expect("registered");
         let json = serde_json::to_string(&agent).expect("serialises");
