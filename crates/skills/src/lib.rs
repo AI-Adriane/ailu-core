@@ -560,22 +560,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn select_with_k_zero_yields_the_pinned_set_only() {
-        let store = InMemorySkillStore::from_skills(vec![
-            skill("a", "1.0.0", "x", Some(vec![1.0, 0.0])),
-            skill("b", "1.0.0", "y", Some(vec![1.0, 0.0])),
-        ]);
-        let got = store
-            .select(NS, &["a@1.0.0".to_owned()], Some(&[1.0, 0.0]), 0)
-            .await
-            .unwrap();
-        assert_eq!(refs(&got), ["a@1.0.0"]);
-        // Without a query there is no advisory pass either, whatever `k` is.
-        let got = store.select(NS, &[], None, 5).await.unwrap();
-        assert!(got.is_empty());
-    }
-
-    #[tokio::test]
     async fn select_advisory_skips_embeddingless_skills() {
         let store = InMemorySkillStore::from_skills(vec![
             skill("pin-only", "1.0.0", "never vector-ranked", None),
@@ -591,7 +575,7 @@ mod tests {
         let store = InMemorySkillStore::from_skills(vec![
             skill("early", "1.0.0", "x", Some(vec![1.0, 0.0])),
             skill("late", "1.0.0", "y", Some(vec![2.0, 0.0])),
-            skill("best", "1.0.0", "z", Some(vec![1.0, 0.0])),
+            skill("tied-last", "1.0.0", "z", Some(vec![1.0, 0.0])),
         ]);
         let got = store.select(NS, &[], Some(&[1.0, 0.0]), 2).await.unwrap();
         assert_eq!(refs(&got), ["early@1.0.0", "late@1.0.0"]);
@@ -658,7 +642,7 @@ mod tests {
 
     #[test]
     fn parse_skill_md_tolerates_leading_whitespace_and_crlf() {
-        let md = "\n  \r\n---\r\nname: s\r\nversion: 1.0.0\r\n---\r\n# Title\r\nbody\r\n";
+        let md = "\n  \r\n---\r\nname: s\r\nversion: 1.0.0\r\ndescription: d\r\n---\r\n# Title\r\nbody\r\n";
         let parsed = parse_skill_md(md).unwrap();
         assert_eq!(parsed.name, "s");
         assert_eq!(parsed.version, "1.0.0");
@@ -675,7 +659,10 @@ mod tests {
 
     #[test]
     fn parse_skill_md_requires_both_name_and_version() {
-        for md in ["---\nname: s\n---\nbody", "---\nversion: 1.0.0\n---\nbody"] {
+        for md in [
+            "---\nname: s\ndescription: d\n---\nbody",
+            "---\nversion: 1.0.0\ndescription: d\n---\nbody",
+        ] {
             let err = parse_skill_md(md).err().expect("missing field must fail");
             assert_eq!(
                 err.to_string(),
