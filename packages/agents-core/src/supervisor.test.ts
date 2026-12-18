@@ -103,8 +103,8 @@ describe("SupervisorAgent routing contract", () => {
     expect(requests).toHaveLength(1);
   });
 
-  it("reads the router reply trimmed", async () => {
-    const { supervisor } = supervisorReplying("  \nAGENT:agent-a \n");
+  it("reads the agent id trimmed, also when a space follows the AGENT: prefix", async () => {
+    const { supervisor } = supervisorReplying("  \nAGENT: agent-a \n");
 
     const command = await supervisor.nextCommand({ objective: "o" }, stateAt());
 
@@ -133,7 +133,7 @@ describe("SupervisorAgent routing contract", () => {
     expect((command as { goto: string }).goto).toBe("node-f");
   });
 
-  it("trims the reply first, so a padded FINISH still ends routing", async () => {
+  it("trims the reply first, so a padded FINISH-prefixed reply still ends routing", async () => {
     const { supervisor } = supervisorReplying("  \nFINISHER \n", {
       agents: ["FINISHER"],
       nodes: { FINISHER: "node-f" }

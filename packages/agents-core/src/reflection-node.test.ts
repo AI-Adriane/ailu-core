@@ -156,6 +156,12 @@ describe("ReflectionNode defaults and bookkeeping", () => {
     expect((result as { goto?: unknown }).goto).toBeUndefined();
   });
 
+  it("reports a count of 0 when it accepts a draft that was never revised", async () => {
+    const result = await nodeWithDefaults('{"ok": true}')({}, {} as never, { memory: {} as never });
+
+    expect((result as { __reflectionCount?: number }).__reflectionCount).toBe(0);
+  });
+
   it("never lifts the confidence above 1", async () => {
     const result = await nodeWithDefaults('{"ok": true}')({ confidence: 0.95 }, {} as never, {
       memory: {} as never

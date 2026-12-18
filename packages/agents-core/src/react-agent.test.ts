@@ -736,7 +736,7 @@ describe("ReActAgent loop contract", () => {
     });
   });
 
-  it("emits an onAgentAction event for every tool call, known or not, before running it", async () => {
+  it("emits an onAgentAction event for every tool call, known or not", async () => {
     const events: Array<Record<string, unknown>> = [];
     const callbacks = new InMemoryCallbackManager([
       { onAgentAction: (event) => void events.push({ ...event }) }

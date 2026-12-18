@@ -43,12 +43,12 @@ describe("InMemoryToolRegistry", () => {
 
   it("replaces both the definition and the handler when an id is registered again", async () => {
     const registry = new InMemoryToolRegistry();
-    registry.register(toolWith("a", "first"), async () => "first");
-    registry.register(toolWith("a", "second"), async () => "second");
+    registry.register({ ...toolWith("a", "a"), description: "first" }, async () => "first");
+    registry.register({ ...toolWith("a", "a"), description: "second" }, async () => "second");
 
     const resolved = registry.resolve("a" as ToolId);
-    expect(registry.list().map((definition) => definition.name)).toEqual(["second"]);
-    expect(resolved?.definition.name).toBe("second");
+    expect(registry.list().map((definition) => definition.description)).toEqual(["second"]);
+    expect(resolved?.definition.description).toBe("second");
     expect(await resolved?.handler(undefined)).toBe("second");
   });
 });

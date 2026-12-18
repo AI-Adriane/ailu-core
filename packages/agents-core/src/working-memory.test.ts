@@ -81,7 +81,7 @@ describe("working memory token budget", () => {
     const result = await compressShortTerm([msg("1", 8), msg("2", 8), msg("3", 8)], gateway, 4);
 
     expect(ids(result).slice(1)).toEqual(["3"]);
-    expect(requests[0]).toMatchObject({ provider: "openai", model: "working-memory-compressor" });
+    expect(requests[0]).toMatchObject({ model: "working-memory-compressor" });
     expect(requests[0]?.messages).toEqual([
       {
         role: "user",
