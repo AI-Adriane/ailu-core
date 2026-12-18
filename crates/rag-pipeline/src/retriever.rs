@@ -77,7 +77,8 @@ impl Runnable<String, Vec<RetrievalResult>> for Retriever {
 mod tests {
     use super::*;
     use crate::embeddings::MockEmbedder;
-    use crate::types::{Chunk, Document};
+    use crate::error::RagError;
+    use crate::types::{Chunk, Document, Embedding};
     use crate::vector_store::InMemoryVectorStore;
 
     fn chunk(id: &str, content: &str, index: usize) -> Chunk {
@@ -106,5 +107,122 @@ mod tests {
         let retriever = Retriever::new(store, adapter, 2);
         let results = retriever.invoke("critical".to_string()).await.unwrap();
         assert!(!results.is_empty());
+    }
+
+    /// An embedder that always answers with the same vectors, whatever the input.
+    struct FixedEmbedder(Vec<Embedding>);
+
+    #[async_trait]
+    impl Embedder for FixedEmbedder {
+        async fn embed(&self, _texts: &[String]) -> Result<Vec<Embedding>, RagError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    struct FailingEmbedder;
+
+    #[async_trait]
+    impl Embedder for FailingEmbedder {
+        async fn embed(&self, _texts: &[String]) -> Result<Vec<Embedding>, RagError> {
+            Err(RagError::Embedding("embedder down".to_string()))
+        }
+    }
+
+    struct FailingStore;
+
+    #[async_trait]
+    impl VectorStore for FailingStore {
+        async fn upsert(&self, _chunks: Vec<Chunk>) -> Result<(), RagError> {
+            Ok(())
+        }
+
+        async fn search(
+            &self,
+            _embedding: &Embedding,
+            _top_k: usize,
+        ) -> Result<Vec<RetrievalResult>, RagError> {
+            Err(RagError::VectorStore("store down".to_string()))
+        }
+    }
+
+    /// A store holding `n` chunks `c0..c{n-1}`; `c{i}` is closer to the query
+    /// `[1.0, 0.0]` the lower its index, so the expected order is `c0, c1, ...`.
+    async fn ranked_store(n: usize) -> Arc<InMemoryVectorStore> {
+        let store = Arc::new(InMemoryVectorStore::new());
+        let chunks = (0..n)
+            .map(|i| {
+                let mut c = chunk(&format!("c{i}"), "text", i);
+                c.document.embedding = Some(vec![1.0, i as f64]);
+                c
+            })
+            .collect();
+        store.upsert(chunks).await.unwrap();
+        store
+    }
+
+    fn ids(results: &[RetrievalResult]) -> Vec<&str> {
+        results.iter().map(|r| r.chunk.id()).collect()
+    }
+
+    fn fixed_query() -> Arc<FixedEmbedder> {
+        Arc::new(FixedEmbedder(vec![vec![1.0, 0.0]]))
+    }
+
+    #[tokio::test]
+    async fn returns_exactly_top_k_best_results_in_score_order() {
+        let store = ranked_store(4).await;
+        let retriever = Retriever::new(store, fixed_query(), 2);
+        let results = retriever.invoke("q".to_string()).await.unwrap();
+        assert_eq!(ids(&results), vec!["c0", "c1"]);
+        assert!(results[0].score > results[1].score);
+    }
+
+    #[tokio::test]
+    async fn top_k_of_one_returns_a_single_result() {
+        let store = ranked_store(3).await;
+        let retriever = Retriever::new(store, fixed_query(), 1);
+        let results = retriever.invoke("q".to_string()).await.unwrap();
+        assert_eq!(ids(&results), vec!["c0"]);
+    }
+
+    #[tokio::test]
+    async fn with_default_top_k_returns_five_of_seven() {
+        let store = ranked_store(7).await;
+        let retriever = Retriever::with_default_top_k(store, fixed_query());
+        let results = retriever.invoke("q".to_string()).await.unwrap();
+        assert_eq!(ids(&results), vec!["c0", "c1", "c2", "c3", "c4"]);
+    }
+
+    #[tokio::test]
+    async fn returns_nothing_when_the_embedder_yields_no_vector() {
+        // A store with content: an empty query vector must not be searched.
+        let store = ranked_store(3).await;
+        let retriever = Retriever::new(store, Arc::new(FixedEmbedder(Vec::new())), 3);
+        let results = retriever.invoke("q".to_string()).await.unwrap();
+        assert!(results.is_empty());
+    }
+
+    #[tokio::test]
+    async fn searches_with_the_first_vector_the_embedder_returns() {
+        let store = ranked_store(3).await;
+        // Closest to c0 first; the second vector is orthogonal to the first.
+        let embedder = Arc::new(FixedEmbedder(vec![vec![1.0, 0.0], vec![0.0, 1.0]]));
+        let retriever = Retriever::new(store, embedder, 1);
+        let results = retriever.invoke("q".to_string()).await.unwrap();
+        assert_eq!(ids(&results), vec!["c0"]);
+    }
+
+    #[tokio::test]
+    async fn surfaces_an_embedder_failure_with_its_message() {
+        let retriever = Retriever::new(ranked_store(1).await, Arc::new(FailingEmbedder), 1);
+        let err = retriever.invoke("q".to_string()).await.unwrap_err();
+        assert!(matches!(&err, RunnableError::Step(m) if m == "embedding error: embedder down"));
+    }
+
+    #[tokio::test]
+    async fn surfaces_a_vector_store_failure_with_its_message() {
+        let retriever = Retriever::new(Arc::new(FailingStore), fixed_query(), 1);
+        let err = retriever.invoke("q".to_string()).await.unwrap_err();
+        assert!(matches!(&err, RunnableError::Step(m) if m == "vector store error: store down"));
     }
 }

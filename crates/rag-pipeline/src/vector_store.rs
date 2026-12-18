@@ -173,4 +173,136 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert!((results[0].score - 1.0).abs() < 1e-12);
     }
+
+    fn ids(results: &[RetrievalResult]) -> Vec<&str> {
+        results.iter().map(|r| r.chunk.id()).collect()
+    }
+
+    #[test]
+    fn cosine_pads_the_shorter_vector_with_zeros() {
+        let expected = 1.0 / 2.0_f64.sqrt();
+        assert!((cosine_similarity(&[1.0, 0.0], &[1.0, 1.0]) - expected).abs() < 1e-12);
+        assert!((cosine_similarity(&[1.0], &[1.0, 1.0]) - expected).abs() < 1e-12);
+        assert!((cosine_similarity(&[1.0, 1.0], &[1.0]) - expected).abs() < 1e-12);
+    }
+
+    #[test]
+    fn cosine_ignores_magnitude() {
+        assert!((cosine_similarity(&[2.0, 0.0], &[1.0, 0.0]) - 1.0).abs() < 1e-12);
+        assert!((cosine_similarity(&[3.0, 3.0], &[0.0, 5.0]) - 1.0 / 2.0_f64.sqrt()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn cosine_of_opposite_vectors_is_minus_one() {
+        assert!((cosine_similarity(&[1.0, 0.0], &[-1.0, 0.0]) + 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn cosine_is_zero_when_either_vector_has_zero_norm() {
+        assert_eq!(cosine_similarity(&[1.0, 1.0], &[0.0, 0.0]), 0.0);
+        assert_eq!(cosine_similarity(&[0.0, 0.0], &[1.0, 1.0]), 0.0);
+        assert_eq!(cosine_similarity(&[], &[1.0]), 0.0);
+        assert_eq!(cosine_similarity(&[1.0], &[]), 0.0);
+    }
+
+    #[tokio::test]
+    async fn search_scores_and_orders_chunks_by_cosine_similarity() {
+        let store = InMemoryVectorStore::new();
+        store
+            .upsert(vec![
+                chunk("far", "d", 0, vec![0.0, 1.0]),
+                chunk("opposite", "d", 1, vec![-1.0, 0.0]),
+                chunk("near", "d", 2, vec![1.0, 1.0]),
+                chunk("exact", "d", 3, vec![2.0, 0.0]),
+            ])
+            .await
+            .unwrap();
+        let results = store.search(&vec![1.0, 0.0], 10).await.unwrap();
+        assert_eq!(ids(&results), vec!["exact", "near", "far", "opposite"]);
+        assert!((results[0].score - 1.0).abs() < 1e-12);
+        assert!((results[1].score - 1.0 / 2.0_f64.sqrt()).abs() < 1e-12);
+        assert_eq!(results[2].score, 0.0);
+        assert!((results[3].score + 1.0).abs() < 1e-12);
+    }
+
+    #[tokio::test]
+    async fn search_returns_ties_in_insertion_order() {
+        let store = InMemoryVectorStore::new();
+        store
+            .upsert(vec![
+                chunk("c1", "d", 0, vec![1.0, 0.0]),
+                chunk("c2", "d", 1, vec![1.0, 0.0]),
+                chunk("c3", "d", 2, vec![1.0, 0.0]),
+            ])
+            .await
+            .unwrap();
+        let results = store.search(&vec![1.0, 0.0], 2).await.unwrap();
+        assert_eq!(ids(&results), vec!["c1", "c2"]);
+    }
+
+    #[tokio::test]
+    async fn upsert_replaces_a_chunk_in_place_so_ties_keep_their_order() {
+        let store = InMemoryVectorStore::new();
+        store
+            .upsert(vec![
+                chunk("c1", "d", 0, vec![1.0, 0.0]),
+                chunk("c2", "d", 1, vec![1.0, 0.0]),
+            ])
+            .await
+            .unwrap();
+        store
+            .upsert(vec![chunk("c1", "d", 0, vec![1.0, 0.0])])
+            .await
+            .unwrap();
+        let results = store.search(&vec![1.0, 0.0], 5).await.unwrap();
+        assert_eq!(ids(&results), vec!["c1", "c2"]);
+    }
+
+    #[tokio::test]
+    async fn upsert_keeps_chunks_of_the_same_source_apart() {
+        let store = InMemoryVectorStore::new();
+        store
+            .upsert(vec![
+                chunk("c1", "d", 0, vec![1.0, 0.0]),
+                chunk("c2", "d", 1, vec![0.0, 1.0]),
+            ])
+            .await
+            .unwrap();
+        let results = store.search(&vec![1.0, 0.0], 5).await.unwrap();
+        assert_eq!(ids(&results), vec!["c1", "c2"]);
+    }
+
+    #[tokio::test]
+    async fn search_scores_a_chunk_without_an_embedding_as_zero() {
+        let store = InMemoryVectorStore::new();
+        let mut bare = chunk("bare", "d", 1, Vec::new());
+        bare.document.embedding = None;
+        store
+            .upsert(vec![
+                chunk("opposite", "d", 0, vec![-1.0, 0.0]),
+                bare,
+                chunk("exact", "d", 2, vec![1.0, 0.0]),
+            ])
+            .await
+            .unwrap();
+        let results = store.search(&vec![1.0, 0.0], 5).await.unwrap();
+        assert_eq!(ids(&results), vec!["exact", "bare", "opposite"]);
+        assert_eq!(results[1].score, 0.0);
+    }
+
+    #[tokio::test]
+    async fn search_honours_top_k_of_zero_and_beyond_the_size() {
+        let store = InMemoryVectorStore::new();
+        store
+            .upsert(vec![
+                chunk("c1", "d", 0, vec![1.0, 0.0]),
+                chunk("c2", "d", 1, vec![0.0, 1.0]),
+            ])
+            .await
+            .unwrap();
+        assert!(store.search(&vec![1.0, 0.0], 0).await.unwrap().is_empty());
+        assert_eq!(store.search(&vec![1.0, 0.0], 9).await.unwrap().len(), 2);
+        let empty = InMemoryVectorStore::new();
+        assert!(empty.search(&vec![1.0, 0.0], 3).await.unwrap().is_empty());
+    }
 }
