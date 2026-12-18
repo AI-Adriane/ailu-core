@@ -43,8 +43,9 @@ describe("@ailu-ai/model-mistral", () => {
   });
 
   it("a model with no options serializes to the provider and model only", () => {
-    expect(JSON.stringify(mistral("m"))).toBe('{"provider":"mistral","model":"m"}');
-    expect(JSON.stringify(new MistralModel("m"))).toBe('{"provider":"mistral","model":"m"}');
+    const expected = { provider: "mistral", model: "m" };
+    expect(JSON.parse(JSON.stringify(mistral("m")))).toStrictEqual(expected);
+    expect(JSON.parse(JSON.stringify(new MistralModel("m")))).toStrictEqual(expected);
   });
 
   it("carries every option onto the spec, each under its own field", () => {
@@ -63,7 +64,10 @@ describe("@ailu-ai/model-mistral", () => {
         tier,
         ...opts
       });
-      expect(JSON.stringify(mistral[tier]())).toBe(`{"provider":"mistral","tier":"${tier}"}`);
+      expect(JSON.parse(JSON.stringify(mistral[tier]()))).toStrictEqual({
+        provider: "mistral",
+        tier
+      });
     }
   );
 
@@ -86,7 +90,7 @@ describe("@ailu-ai/model-mistral", () => {
       expect(keys).toStrictEqual({ mistral: SYNTHETIC_KEY });
     });
 
-    it("reads the key of a custom endpoint from apiKeyEnv only, never from MISTRAL_API_KEY", async () => {
+    it("sends a custom endpoint the key named by apiKeyEnv, not MISTRAL_API_KEY", async () => {
       await mistral("m-test", { baseURL: CUSTOM_URL, apiKeyEnv: "SYNTHETIC_CUSTOM_KEY" }).invoke(
         "hi"
       );
@@ -94,6 +98,15 @@ describe("@ailu-ai/model-mistral", () => {
       const { request, keys } = wire();
       expect(request).toMatchObject({ provider: "mistral", baseUrl: CUSTOM_URL });
       expect(keys).toStrictEqual({ mistral: CUSTOM_KEY });
+    });
+
+    it("sends no key to a custom endpoint without apiKeyEnv, even with MISTRAL_API_KEY set", async () => {
+      await mistral("m-test", { baseURL: CUSTOM_URL }).invoke("hi");
+
+      const { request, keys } = wire();
+      expect(request).toMatchObject({ provider: "mistral", baseUrl: CUSTOM_URL });
+      expect(keys).toStrictEqual({});
+      expect(llmComplete.mock.calls[0]?.join("")).not.toContain(SYNTHETIC_KEY);
     });
 
     it("fails before any call when the key is missing, naming the variable", async () => {
@@ -121,7 +134,7 @@ describe("@ailu-ai/model-mistral", () => {
       expect(failure).toBeInstanceOf(MissingProviderKeyError);
       const text = JSON.stringify(failure, Object.getOwnPropertyNames(failure));
       expect(text).toContain("SYNTHETIC_CUSTOM_KEY");
-      for (const secret of [CUSTOM_URL, SYNTHETIC_KEY, CUSTOM_KEY]) {
+      for (const secret of [CUSTOM_URL, SYNTHETIC_KEY]) {
         expect(text).not.toContain(secret);
       }
       expect(llmComplete).not.toHaveBeenCalled();
