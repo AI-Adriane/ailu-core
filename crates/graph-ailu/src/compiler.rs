@@ -262,6 +262,44 @@ edges: []
     }
 
     #[test]
+    fn folds_structural_validation_for_duplicate_edge_ids() {
+        // The DSL validator does not check for duplicate edge ids either; the structural gate does.
+        let yaml = r#"
+id: graph-1
+version: 1.0.0
+name: Demo
+entryNodeId: a
+channels: {}
+nodes:
+  - id: a
+    type: action
+    label: A
+  - id: b
+    type: action
+    label: B
+edges:
+  - id: e1
+    from: a
+    to: b
+    type: default
+  - id: e1
+    from: a
+    to: b
+    type: default
+"#;
+        let result = compile_graph_yaml(yaml);
+        let Err(DslError::StructuralValidation(errors)) = result else {
+            panic!("expected a structural validation error, got {result:?}");
+        };
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.code == ailu_graph_core::ValidationErrorCode::DuplicateEdgeId),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
     fn rejects_a_cycle_without_a_recursion_limit() {
         // The DSL pass only warns here; the structural validation rejects the graph, as in TS
         // `compileGraphFile`.
