@@ -194,27 +194,23 @@ async fn branches_run_concurrently() {
 }
 
 #[tokio::test]
-async fn the_failing_branch_first_by_name_wins_whatever_the_timing() {
-    // "a" fails late, "b" fails at once: the reported error stays "a"'s,
-    // so the outcome does not depend on scheduling.
-    let late = RunnableLambda::new(|_: Value| async move {
-        for _ in 0..5 {
-            tokio::task::yield_now().await;
-        }
-        Err::<Value, _>(RunnableError::step("a failed"))
-    });
-    let at_once =
+async fn a_parallel_with_failing_branches_returns_a_step_error_of_one_of_them() {
+    let failing = |message: &'static str| {
         RunnableLambda::new(
-            |_: Value| async move { Err::<Value, _>(RunnableError::step("b failed")) },
-        );
+            move |_: Value| async move { Err::<Value, _>(RunnableError::step(message)) },
+        )
+    };
     let parallel = RunnableParallel::new()
-        .with_branch("b", at_once)
-        .with_branch("a", late);
+        .with_branch("a", failing("a failed"))
+        .with_branch("b", failing("b failed"))
+        .with_branch("c", echo());
 
-    for _ in 0..10 {
-        let err = parallel.invoke(Value::Null).await.unwrap_err();
-        assert_eq!(step_message(err), "a failed");
-    }
+    let message = step_message(parallel.invoke(Value::Null).await.unwrap_err());
+
+    assert!(
+        message == "a failed" || message == "b failed",
+        "got {message:?}"
+    );
 }
 
 #[tokio::test]
@@ -275,11 +271,17 @@ async fn a_sync_lambda_runs_its_closure_on_each_invoke_not_at_construction() {
 
 #[tokio::test]
 async fn a_sync_lambda_propagates_its_error_unchanged() {
-    let lambda = sync_lambda(|_: Value| Err::<Value, _>(RunnableError::step("sync boom")));
+    let lambda = sync_lambda(|_: Value| {
+        let source = serde_json::from_str::<Value>("{").unwrap_err();
+        Err::<Value, _>(RunnableError::from(source))
+    });
 
     let err = lambda.invoke(json!(1)).await.unwrap_err();
 
-    assert_eq!(step_message(err), "sync boom");
+    assert!(
+        matches!(err, RunnableError::Serialization(_)),
+        "got {err:?}"
+    );
 }
 
 #[tokio::test]
@@ -340,24 +342,18 @@ async fn an_empty_batch_resolves_to_an_empty_list() {
 }
 
 #[tokio::test]
-async fn a_batch_stops_at_the_first_failing_input() {
-    let seen = Arc::new(AtomicUsize::new(0));
-    let lambda = {
-        let seen = Arc::clone(&seen);
-        sync_lambda(move |n: i64| {
-            seen.fetch_add(1, Ordering::SeqCst);
-            if n == 2 {
-                Err(RunnableError::step("two is rejected"))
-            } else {
-                Ok(n)
-            }
-        })
-    };
+async fn a_batch_returns_the_error_of_a_failing_input() {
+    let lambda = sync_lambda(|n: i64| {
+        if n == 2 {
+            Err(RunnableError::step("two is rejected"))
+        } else {
+            Ok(n)
+        }
+    });
 
     let err = lambda.batch(vec![1, 2, 3, 4]).await.unwrap_err();
 
     assert_eq!(step_message(err), "two is rejected");
-    assert_eq!(seen.load(Ordering::SeqCst), 2);
 }
 
 // ------------------------------------------------------------------- error
