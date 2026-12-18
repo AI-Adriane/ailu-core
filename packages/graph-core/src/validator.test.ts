@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { GRAPH_VALIDATION_ERROR_CODES } from "./errors.js";
 import { validateGraph } from "./validator.js";
-import type { EdgeId, GraphDefinition, NodeDefinition, NodeId } from "./types.js";
+import type { EdgeDefinition, EdgeId, GraphDefinition, NodeDefinition, NodeId } from "./types.js";
 
 const createValidGraph = (): GraphDefinition => ({
   id: "graph-1" as GraphDefinition["id"],
@@ -212,7 +212,12 @@ describe("validateGraph", () => {
 
     const errors = validateGraph(graph);
 
-    expect(errors.some((error) => error.path.join(".") === "nodes.0.subgraphId")).toBe(true);
+    expect(errors).toMatchObject([
+      {
+        code: GRAPH_VALIDATION_ERROR_CODES.INVALID_EDGE_REFERENCE,
+        path: ["nodes", 0, "subgraphId"]
+      }
+    ]);
   });
 
   it("returns cycle warning error when recursionLimit missing", () => {
@@ -282,5 +287,95 @@ describe("validateGraph", () => {
     expect(
       errors.some((error) => error.code === GRAPH_VALIDATION_ERROR_CODES.MULTIPLE_ERROR_EDGES)
     ).toBe(true);
+  });
+
+  it("counts only error edges toward the error edge limit", () => {
+    const graph = createValidGraph();
+    graph.edges.push(
+      { ...graph.edges[0]!, id: "edge-error" as EdgeId, type: "error" },
+      { ...graph.edges[0]!, id: "edge-cond" as EdgeId, type: "conditional", condition: "ready" }
+    );
+
+    expect(validateGraph(graph)).toEqual([]);
+  });
+
+  const schemaBlank = "Condition must be a non-empty named string.";
+  const conditionalBlank = "Conditional edge 'edge-1' must declare a non-empty named condition.";
+  const invalidFormat = "Edge 'edge-1' has an invalid condition format.";
+  it.each<[string, Partial<EdgeDefinition>, string[]]>([
+    [
+      "a blank conditional",
+      { type: "conditional", condition: "   " },
+      [schemaBlank, conditionalBlank, invalidFormat]
+    ],
+    [
+      "a missing conditional",
+      { type: "conditional" },
+      ["Conditional edges require a named condition string.", conditionalBlank]
+    ],
+    ["a blank default", { type: "default", condition: "   " }, [schemaBlank, invalidFormat]]
+  ])("reports %s condition once per check", (_, override, messages) => {
+    const graph = createValidGraph();
+    graph.edges[0] = { ...graph.edges[0]!, ...override };
+
+    expect(validateGraph(graph).map((error) => error.message)).toEqual(messages);
+  });
+
+  it("reports only the duplicate for a repeated node id", () => {
+    const graph = createValidGraph();
+    graph.nodes.push({ id: "node-1" as NodeId, type: "subgraph", label: "Duplicate" });
+
+    expect(validateGraph(graph)).toMatchObject([
+      { code: GRAPH_VALIDATION_ERROR_CODES.DUPLICATE_NODE_ID, path: ["nodes", 2, "id"] }
+    ]);
+  });
+
+  it("ignores a producer on a node that is not a human gate", () => {
+    const graph = createValidGraph();
+    graph.nodes[0]!.producer = "missing" as NodeId;
+
+    expect(validateGraph(graph)).toEqual([]);
+  });
+
+  it.each(["inputMapping", "outputMapping"] as const)("rejects a non-string %s value", (key) => {
+    const graph = createValidGraph();
+    Object.assign(graph.nodes[0]!, { [key]: { result: 42 } });
+
+    expect(validateGraph(graph)).toMatchObject([
+      { code: GRAPH_VALIDATION_ERROR_CODES.INVALID_CONDITION_FORMAT, path: ["nodes", 0, key] }
+    ]);
+  });
+
+  it("returns duplicate edge id error", () => {
+    const graph = createValidGraph();
+    graph.edges.push({ ...graph.edges[0]! });
+
+    expect(validateGraph(graph)).toMatchObject([
+      { code: GRAPH_VALIDATION_ERROR_CODES.DUPLICATE_EDGE_ID, path: ["edges", 1, "id"] }
+    ]);
+  });
+
+  it("returns invalid edge reference error for an unknown source", () => {
+    const graph = createValidGraph();
+    graph.edges[0]!.from = "missing-node" as NodeId;
+
+    expect(validateGraph(graph)).toMatchObject([
+      { code: GRAPH_VALIDATION_ERROR_CODES.INVALID_EDGE_REFERENCE, path: ["edges", 0, "from"] }
+    ]);
+  });
+
+  it.each([
+    { field: "parallelTo", parallelTo: "missing", joinAt: "node-2" },
+    { field: "joinAt", parallelTo: "node-2", joinAt: "missing" }
+  ])("rejects a fan-out with an unknown $field node", ({ field, parallelTo, joinAt }) => {
+    const graph = createValidGraph();
+    graph.nodes[0]!.fanOut = { parallelTo: [parallelTo as NodeId], joinAt: joinAt as NodeId };
+
+    expect(validateGraph(graph)).toMatchObject([
+      {
+        code: GRAPH_VALIDATION_ERROR_CODES.INVALID_EDGE_REFERENCE,
+        path: ["nodes", 0, "fanOut", field]
+      }
+    ]);
   });
 });
