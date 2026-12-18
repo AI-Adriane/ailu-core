@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // The native addon is the one seam mocked here: `require` either throws or hands back a module
 // shaped as the test says. The module is reloaded for each case, since it caches what it found.
@@ -25,6 +25,7 @@ describe("Model.invoke() without a usable native engine", () => {
     loaded.value = {};
     vi.stubEnv("OPENAI_API_KEY", "synthetic-openai-key-0001");
   });
+  afterEach(() => vi.unstubAllEnvs());
 
   it("says the Rust engine is not available when the addon cannot be loaded", async () => {
     loaded.fail = true;

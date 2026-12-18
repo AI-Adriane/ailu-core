@@ -252,7 +252,7 @@ describe("@ailu-ai/model-core", () => {
       });
     });
 
-    it.each(KEYED)("%s without a key names %s and nothing else", (provider, envVar) => {
+    it.each(KEYED)("%s without a key names %s and no key value", (provider, envVar) => {
       const others = Object.fromEntries(
         KEYED.filter(([other]) => other !== provider).map(([, name]) => [name, SECRET])
       );

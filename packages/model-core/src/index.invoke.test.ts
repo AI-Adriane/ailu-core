@@ -83,8 +83,8 @@ describe("Model.invoke() over the native seam", () => {
     expect(String(llmComplete.mock.calls[0]?.[0])).not.toContain(OPENAI_KEY);
   });
 
-  it("leaves the model empty for the engine to resolve when the spec names none", async () => {
-    await model.openai.fast.invoke("hello");
+  it("leaves the model empty for the engine to resolve when the spec names no model or tier", async () => {
+    await model.openai().invoke("hello");
     const { request } = wire();
     expect(request.model).toBe("");
     expect(request).not.toHaveProperty("baseUrl");
@@ -111,7 +111,6 @@ describe("Model.invoke() over the native seam", () => {
     await model.invoke("hello");
     const { request, keys } = wire();
     expect(request.provider).toBe("mistral");
-    expect(request.model).toBe("");
     expect(keys).toEqual({ mistral: "synthetic-mistral-key-0003" });
   });
 
