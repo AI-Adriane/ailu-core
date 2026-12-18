@@ -43,7 +43,8 @@ fn edge(from: &str, to: &str) -> EdgeDefinition {
 }
 
 /// `fetch -> draft -> review (gate, producer: draft) -> publish`. `proposal` appends, so a
-/// revision that merged instead of replacing would keep the old draft.
+/// revision that merged instead of replacing would keep the old draft. `draft` also tries to
+/// write `humanFeedback` itself, and logs whether it can see the engine's `__gateRevision`.
 fn gated_runtime(log: &Log) -> GraphRuntime {
     let mut nodes = InMemoryNodeRegistry::new();
     for id in ["fetch", "publish"] {
@@ -62,12 +63,19 @@ fn gated_runtime(log: &Log) -> GraphRuntime {
         sync_handler(move |state| {
             let mut log = draft_log.lock().unwrap();
             let feedback = state.channels.get("humanFeedback").cloned();
-            log.push(format!("draft:{}", feedback.unwrap_or(Value::Null)));
+            let revision = match state.channels.get(GATE_REVISION) {
+                Some(_) => " (sees __gateRevision)",
+                None => "",
+            };
+            log.push(format!(
+                "draft:{}{revision}",
+                feedback.unwrap_or(Value::Null)
+            ));
             let version = log.iter().filter(|line| line.starts_with("draft")).count();
-            NodeOutput::update(BTreeMap::from([(
-                "proposal".to_owned(),
-                json!([format!("v{version}")]),
-            )]))
+            NodeOutput::update(BTreeMap::from([
+                ("proposal".to_owned(), json!([format!("v{version}")])),
+                ("humanFeedback".to_owned(), json!("forged by the node")),
+            ]))
         }),
     );
     let graph = GraphDefinition {
@@ -135,6 +143,8 @@ async fn suspended_at_review(log: &Log, run: &str) -> (GraphRuntime, RunId) {
         .unwrap();
     assert_eq!(state.status, GraphStatus::Suspended);
     assert_eq!(state.current_node_id, NodeId::from("review"));
+    // Only a change request writes the comment; a node cannot.
+    assert_eq!(state.channels.get("humanFeedback"), None);
     (runtime, run_id)
 }
 
@@ -280,14 +290,21 @@ fn invalid() -> Result<(), RuntimeError> {
 
 #[tokio::test]
 async fn a_gate_takes_change_requests_until_its_third_round() {
-    assert_eq!(
-        try_revision("r2", "ap", revision("ap", 2, "ok")).await,
-        Ok(())
-    );
-    assert_eq!(
-        try_revision("r3", "ap", revision("ap", 3, "ok")).await,
-        invalid()
-    );
+    let log: Log = Arc::default();
+    let (runtime, run_id) = suspended_at_review(&log, "rounds").await;
+    for round in 0..=3u8 {
+        let approval_id = format!("ap-{round}");
+        file_approval(&runtime, &run_id, &approval_id);
+        let outcome = runtime
+            .resume_for_changes(&run_id, revision(&approval_id, round, "ok"))
+            .await
+            .map(|state| assert_eq!(state.status, GraphStatus::Suspended));
+        assert_eq!(
+            outcome,
+            if round < 3 { Ok(()) } else { invalid() },
+            "round {round}"
+        );
+    }
 }
 
 #[tokio::test]
