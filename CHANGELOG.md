@@ -3,6 +3,20 @@
 All notable changes to the Ailu engine are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Known differences
+
+- `recursionLimit` is checked differently in TypeScript and Rust. `validateGraph` from
+  `@ailu-ai/graph-core` reports no error for a negative value (`-1`), a fraction (`2.5`) or a
+  value above `4294967295` (`2^32`), because it only surfaces the schema issues on edge
+  conditions. Rust reads `recursionLimit` as a `u32`, so `validate_graph` (N-API
+  `validateGraphJson`, Python `ailu.validate_graph`, C ABI `ailu_validate_graph_json`) refuses the
+  same graph with `expected u32`. A TypeScript caller that only runs `validateGraph` can pass a
+  graph the engine then refuses; validate through the engine, or keep the value an integer from
+  `1` to `4294967295`. Aligned in 4.0.0, with the removal of the deprecated TypeScript fallbacks
+  (ADR 0045, M5).
+
 ## 3.0.0 — 2026-12-17
 
 ### Migrating from 2.x
