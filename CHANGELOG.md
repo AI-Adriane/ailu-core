@@ -9,10 +9,9 @@ All notable changes to the Ailu engine are documented here. The project follows
 
 - `import { verifyCapsule } from "@ailu-ai/verify"`, the library use shown in the package README,
   now works. The package declared only the `ailu-verify` bin, so Node failed to resolve the
-  package name with `ERR_MODULE_NOT_FOUND`. It now sets `main` and `exports` to `dist/index.js`,
-  so `@ailu-ai/verify` is the only importable path: deep imports such as
-  `@ailu-ai/verify/dist/index.js` no longer resolve. The library API still ships without
-  TypeScript types.
+  package name with `ERR_MODULE_NOT_FOUND`. It now sets `main` and `exports` to `dist/index.js`.
+  `@ailu-ai/verify/dist/index.js`, which already worked, still resolves. The library API still
+  ships without TypeScript types.
 
 ## 3.0.0 — 2026-12-17
 

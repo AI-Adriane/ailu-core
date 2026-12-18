@@ -18,6 +18,7 @@ beforeAll(() => {
   // pnpm pack rewrites `workspace:*` to the workspace version, as a publish does.
   execFileSync("pnpm", ["pack", "--pack-destination", installDir], { cwd: packageDir });
   const tarball = readdirSync(installDir).find((name) => name.endsWith(".tgz"));
+  if (tarball === undefined) throw new Error(`pnpm pack wrote no .tgz to ${installDir}`);
   writeFileSync(
     join(installDir, "package.json"),
     JSON.stringify({
@@ -35,19 +36,24 @@ beforeAll(() => {
 afterAll(() => rmSync(installDir, { recursive: true, force: true }));
 
 describe("installed @ailu-ai/verify package", () => {
-  it("imports verifyCapsule by package name", () => {
-    const run = spawnSync(
-      process.execPath,
-      [
-        "--input-type=module",
-        "-e",
-        'import { verifyCapsule } from "@ailu-ai/verify"; console.log(typeof verifyCapsule);'
-      ],
-      { cwd: installDir, encoding: "utf8" }
-    );
-    expect(run.stderr).toBe("");
-    expect(run.stdout.trim()).toBe("function");
-  });
+  // The deep path is the only import that resolved in 3.0.0, before main and exports existed.
+  it.each(["@ailu-ai/verify", "@ailu-ai/verify/dist/index.js"])(
+    "imports verifyCapsule from %s",
+    (specifier) => {
+      const run = spawnSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `import { verifyCapsule } from "${specifier}"; console.log(typeof verifyCapsule);`
+        ],
+        { cwd: installDir, encoding: "utf8" }
+      );
+      expect(run.stderr).toBe("");
+      expect(run.status).toBe(0);
+      expect(run.stdout.trim()).toBe("function");
+    }
+  );
 
   it("links the ailu-verify bin", () => {
     const run = spawnSync(join(installDir, "node_modules", ".bin", "ailu-verify"), [], {
