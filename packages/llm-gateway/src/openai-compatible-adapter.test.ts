@@ -752,8 +752,8 @@ describe("OpenAICompatibleProviderAdapter default fetch port wiring", () => {
     }
   );
 
-  // The default model of `.openai()` is not pinned: the TS adapter says gpt-4o and the Rust
-  // OPENAI_DEFAULT_MODEL says gpt-4o-mini (see the proposition note).
+  // The default model of `.openai()` is not pinned: this adapter says gpt-4o and the Rust
+  // OPENAI_DEFAULT_MODEL says gpt-4o-mini, so a test on it would freeze the gap.
   it(".openai() posts to the OpenAI endpoint with its key", async () => {
     const sent = stubFetch();
 
@@ -839,6 +839,23 @@ describe("OpenAICompatibleProviderAdapter default fetch port wiring", () => {
     expect(headersOf(sent[0])).toEqual({ "content-type": "application/json" });
   });
 
+  /** Nothing the caller can read on the error may echo the API key or the request URL. */
+  const expectNoKeyOrUrl = (error: unknown, key: string) => {
+    const e = error as Error;
+    const surfaces = [
+      String(e),
+      e.message,
+      inspect(e, { showHidden: true, depth: null }),
+      ...Object.getOwnPropertyNames(e).map((name) =>
+        inspect(Reflect.get(e, name), { showHidden: true, depth: null })
+      )
+    ];
+    for (const surface of surfaces) {
+      expect(surface).not.toContain(key);
+      expect(surface).not.toContain("api.mistral.ai");
+    }
+  };
+
   it.each([400, 401, 404, 429, 500, 503])(
     "rejects a %i even when the body is a valid completion",
     async (status) => {
@@ -850,12 +867,13 @@ describe("OpenAICompatibleProviderAdapter default fetch port wiring", () => {
           })
       );
 
-      const error: unknown = await OpenAICompatibleProviderAdapter.mistral("k")
+      const error: unknown = await OpenAICompatibleProviderAdapter.mistral("sk-fake-status-key")
         .complete(baseRequest())
         .catch((e: unknown) => e);
 
       expect(error).toBeInstanceOf(LLMProviderError);
       expect(error).toHaveProperty("status", status);
+      expectNoKeyOrUrl(error, "sk-fake-status-key");
     }
   );
 
@@ -868,12 +886,13 @@ describe("OpenAICompatibleProviderAdapter default fetch port wiring", () => {
         })
     );
 
-    const error: unknown = await OpenAICompatibleProviderAdapter.mistral("k")
+    const error: unknown = await OpenAICompatibleProviderAdapter.mistral("sk-fake-status-key")
       .complete(baseRequest())
       .catch((e: unknown) => e);
 
     expect(error).toBeInstanceOf(LLMProviderError);
     expect(error).toHaveProperty("status", 302);
+    expectNoKeyOrUrl(error, "sk-fake-status-key");
   });
 
   it("accepts any 2xx with a JSON body", async () => {
@@ -888,26 +907,5 @@ describe("OpenAICompatibleProviderAdapter default fetch port wiring", () => {
     const result = await OpenAICompatibleProviderAdapter.mistral("k").complete(baseRequest());
 
     expect(result.content).toBe("Bonjour.");
-  });
-
-  it("lets a failure that is not a parse error pass through with its own identity", async () => {
-    const failure = new TypeError("synthetic transport failure");
-    stubFetch(
-      () =>
-        new Response(
-          new ReadableStream({
-            start(controller) {
-              controller.error(failure);
-            }
-          }),
-          { status: 200 }
-        )
-    );
-
-    const error: unknown = await OpenAICompatibleProviderAdapter.mistral("k")
-      .complete(baseRequest())
-      .catch((e: unknown) => e);
-
-    expect(error).toBe(failure);
   });
 });

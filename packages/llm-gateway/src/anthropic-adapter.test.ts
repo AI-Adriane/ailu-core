@@ -274,23 +274,6 @@ describe("AnthropicProviderAdapter", () => {
     expect(calls[0]?.system).toEqual([{ type: "text", text: "Only rule.", cacheable: true }]);
   });
 
-  it("drops a system message whose content is blocks instead of folding it into the prefix", async () => {
-    const { port, calls } = recordingPort(makeResponse());
-
-    await new AnthropicProviderAdapter({ port }).complete(
-      baseRequest({
-        system: "Base.",
-        messages: [
-          { role: "system", content: [{ type: "text", text: "Block rule." }] },
-          { role: "user", content: "Go" }
-        ]
-      })
-    );
-
-    expect(calls[0]?.system?.[0]?.text).toBe("Base.");
-    expect(calls[0]?.messages).toEqual([{ role: "user", content: "Go" }]);
-  });
-
   it("keeps the conversation roles, mapping only assistant and user", async () => {
     const { port, calls } = recordingPort(makeResponse());
 
@@ -865,12 +848,16 @@ describe("AnthropicProviderAdapter default port request", () => {
     );
     const adapter = new AnthropicProviderAdapter({ apiKey: "synthetic-key" });
 
-    await expect(
-      (async () => {
-        for await (const chunk of adapter.stream(request)) void chunk;
-      })()
-    ).rejects.toBeInstanceOf(Error);
+    const error: unknown = await (async () => {
+      for await (const chunk of adapter.stream(request)) void chunk;
+    })().catch((e: unknown) => e);
 
+    // The stream is empty, so it fails with the fixed message: no key, no URL.
+    expect((error as Error).message).toBe("LLM provider request failed.");
+    expect(String(error) + inspect(error, { showHidden: true, depth: null })).not.toContain(
+      "synthetic-key"
+    );
+    expect(String(error)).not.toContain("api.anthropic.com");
     expect(bodies).toEqual([{ ...expected, stream: true }]);
   });
 

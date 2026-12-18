@@ -1,3 +1,5 @@
+import { inspect } from "node:util";
+
 import { describe, expect, it } from "vitest";
 
 import {
@@ -76,6 +78,15 @@ describe("normalizeApiKey", () => {
     expect(normalizeApiKey(key)).toBe("");
   });
 
+  const rejection = (key: string): unknown => {
+    try {
+      normalizeApiKey(key);
+    } catch (e) {
+      return e;
+    }
+    return undefined;
+  };
+
   it("does not trim whitespace that HTTP does not trim", () => {
     // A form feed is a control character: it is rejected, not trimmed away.
     expect(() => normalizeApiKey("\fsk-fake-AAA")).toThrow(LLMInvalidApiKeyError);
@@ -91,11 +102,17 @@ describe("normalizeApiKey", () => {
     ["the last C1 control", "\u009f"],
     ["an inner line feed", "\n"]
   ])("rejects a key with %s inside", (_name, control) => {
-    expect(() => normalizeApiKey(`sk-fake${control}AAA`)).toThrow(LLMInvalidApiKeyError);
+    const error = rejection(`sk-fake${control}AAA`);
+
+    expect(error).toBeInstanceOf(LLMInvalidApiKeyError);
+    expect((error as Error).message).toBe("LLM API key contains a control character.");
+    expect(String(error) + inspect(error, { showHidden: true, depth: null })).not.toContain(
+      "sk-fake"
+    );
   });
 
   it("rejects a control character that is only in the middle, not one that trimming removes", () => {
     expect(normalizeApiKey("sk-fake-AAA\n")).toBe("sk-fake-AAA");
-    expect(() => normalizeApiKey("sk-fake\n-AAA\n")).toThrow(LLMInvalidApiKeyError);
+    expect(rejection("sk-fake\n-AAA\n")).toBeInstanceOf(LLMInvalidApiKeyError);
   });
 });
