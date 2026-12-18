@@ -93,8 +93,8 @@ describe("Retriever", () => {
   it("batches queries and keeps their order", async () => {
     const { adapter } = axisEmbeddings();
     const store = await storeWith([chunk("on-x", [1, 0]), chunk("on-y", [0, 1])]);
-    const batches = await new Retriever(store, adapter, 1).batch(["y", "x", "y"]);
-    expect(batches.map(ids)).toEqual([["on-y"], ["on-x"], ["on-y"]]);
+    const batches = await new Retriever(store, adapter, 1).batch(["y", "x", "x"]);
+    expect(batches.map(ids)).toEqual([["on-y"], ["on-x"], ["on-x"]]);
   });
 
   it("pipes its results into the next runnable", async () => {

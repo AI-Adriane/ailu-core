@@ -34,6 +34,22 @@ describe("RecursiveCharacterSplitter", () => {
     expect(contents("aaaa. bbbb. cccc.", 11, 0)).toEqual(["aaaa. bbbb.", "cccc."]);
   });
 
+  it("carries a chunk shorter than chunkOverlap whole into the next one", () => {
+    // 10-character chunk, overlap 15: the whole chunk is carried, not a slice counted from its end.
+    expect(contents("abcdefghi. klmnopqrst.", 20, 15)).toEqual([
+      "abcdefghi.",
+      "abcdefghi. klmnopqrst."
+    ]);
+  });
+
+  it("does not split after a period that is not followed by whitespace", () => {
+    expect(contents("Pi is 3.14 ok.", 6)).toEqual(["Pi is 3.14 ok."]);
+  });
+
+  it("keeps a document made of a single character", () => {
+    expect(contents("a", 5)).toEqual(["a"]);
+  });
+
   it("keeps a single sentence longer than the chunk size as one chunk", () => {
     expect(contents("abcdefghij. kl.", 3)).toEqual(["abcdefghij.", "kl."]);
   });

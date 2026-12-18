@@ -53,6 +53,11 @@ describe("HtmlLoader", () => {
     ]);
   });
 
+  it("removes an empty tag", async () => {
+    const [loaded] = await new HtmlLoader("x<>y").load();
+    expect(loaded?.content).toBe("x y");
+  });
+
   it("trims the text around the outer tags", async () => {
     const [loaded] = await new HtmlLoader("  <p>x</p>\n").load();
     expect(loaded?.content).toBe("x");
@@ -118,6 +123,11 @@ describe("CsvLoader", () => {
   it("keeps the spaces around a line's content", async () => {
     const [loaded] = await new CsvLoader("  a,b  ").load();
     expect(loaded?.content).toBe("  a,b  ");
+  });
+
+  it("keeps a line made of a single character", async () => {
+    const loaded = await new CsvLoader("a\nb").load();
+    expect(loaded.map((entry) => entry.content)).toEqual(["a", "b"]);
   });
 
   it("returns no document for empty input", async () => {
