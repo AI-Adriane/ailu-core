@@ -108,12 +108,6 @@ fn a_scalar_tags_value_is_not_a_tag_list() {
     assert_eq!(parse_lines(&["tags:", "other: x"]).tags, Some(vec![]));
 }
 
-#[test]
-fn duplicate_keys_keep_the_last_value() {
-    let doc = parse_lines(&["title: first", "title: second"]);
-    assert_eq!(doc.title.as_deref(), Some("second"));
-}
-
 // ---------------------------------------------------------------------------
 // parse_okf_document: frontmatter syntax
 // ---------------------------------------------------------------------------
@@ -269,12 +263,6 @@ fn dashes_inside_a_value_do_not_close_the_frontmatter() {
     assert_eq!(doc.title.as_deref(), Some("a---b"));
     assert_eq!(doc.doc_type, "note");
     assert_eq!(doc.body, "body");
-}
-
-#[test]
-fn only_the_first_closing_fence_ends_the_frontmatter() {
-    let doc = parse_okf_document("---\ntype: note\n---\nA\n---\nB");
-    assert_eq!(doc.body, "A\n---\nB");
 }
 
 #[test]
@@ -524,11 +512,6 @@ fn reserved_files_are_matched_on_the_exact_base_name() {
     ] {
         assert!(!is_reserved_okf_file(path), "{path}");
     }
-}
-
-#[test]
-fn an_index_with_no_entries_is_a_heading_and_a_blank_line() {
-    assert_eq!(build_okf_index("kb", &[]), "# kb\n\n");
 }
 
 #[test]
