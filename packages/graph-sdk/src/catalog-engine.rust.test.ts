@@ -264,13 +264,19 @@ describe("@ailu-ai/graph-sdk — documented defaults against the Rust engine", (
 
   it("csvParser splits on a comma and reads the first row as keys by default", async () => {
     expect(param("csvParser", "delimiter")).toContain('Defaults to ","');
-    expect(param("csvParser", "header")).toContain("(default)");
-    const after = await channelsAfter(
-      "csvParser",
-      { from: "src", into: "dst" },
-      { src: "a,b\n1,2" }
-    );
+    expect(param("csvParser", "header")).toContain("When true (default)");
+    const csv = { src: "a,b\n1,2" };
+    const after = await channelsAfter("csvParser", { from: "src", into: "dst" }, csv);
     expect(after.dst).toEqual([{ a: "1", b: "2" }]);
+    const noHeader = await channelsAfter(
+      "csvParser",
+      { from: "src", into: "dst", header: false },
+      csv
+    );
+    expect(noHeader.dst).toEqual([
+      ["a", "b"],
+      ["1", "2"]
+    ]);
   });
 
   it("sentenceWindowSplitter windows 3 sentences, advancing 1, by default", async () => {
@@ -297,21 +303,33 @@ describe("@ailu-ai/graph-sdk — documented defaults against the Rust engine", (
   it("mergeRanker fuses over the `id` field with a constant of 60 by default", async () => {
     expect(param("mergeRanker", "rrfK")).toContain("Defaults to 60");
     expect(param("mergeRanker", "idKey")).toContain('Defaults to "id"');
-    const list = [{ id: "a", content: "x" }];
+    // `a` repeats across lists with different content, `b` and `c` share a content with different ids.
     const after = await channelsAfter(
       "mergeRanker",
       { fromChannels: ["c1", "c2"], into: "dst" },
-      { c1: list, c2: list }
+      {
+        c1: [
+          { id: "a", content: "x" },
+          { id: "b", content: "y" }
+        ],
+        c2: [
+          { id: "a", content: "z" },
+          { id: "c", content: "y" }
+        ]
+      }
     );
     expect(after.dst).toEqual([
       expect.objectContaining({
         id: "a",
+        content: "x",
         provenance: [expect.objectContaining({ algorithm: "rrf", algorithmVersion: "k=60" })]
-      })
+      }),
+      expect.objectContaining({ id: "b" }),
+      expect.objectContaining({ id: "c" })
     ]);
   });
 
-  it("evaluator scores token F1 and passes at 0.5 by default", async () => {
+  it("evaluator scores token F1 and passes from 0.5 by default", async () => {
     expect(param("evaluator", "metric")).toContain('Defaults to "tokenF1"');
     expect(param("evaluator", "threshold")).toContain("Defaults to 0.5");
     const base = { expectedFrom: "exp", actualFrom: "act", into: "dst", passInto: "pass" };
@@ -323,6 +341,10 @@ describe("@ailu-ai/graph-sdk — documented defaults against the Rust engine", (
     expect(stricter.pass).toBe(false);
     const exact = await channelsAfter("evaluator", { ...base, metric: "exact" }, texts);
     expect(exact.dst).toBe(0);
+    // F1 is 0.4 here, under the default threshold.
+    const below = await channelsAfter("evaluator", base, { exp: "a b", act: "a c d" });
+    expect(below.dst).toBeCloseTo(0.4, 9);
+    expect(below.pass).toBe(false);
   });
 
   it("evaluator reads an empty text as present by default", async () => {
@@ -333,6 +355,64 @@ describe("@ailu-ai/graph-sdk — documented defaults against the Rust engine", (
       { exp: "", act: "" }
     );
     expect(after.dst).toBe(1);
+  });
+
+  it("bm25Retriever ranks with k1 1.2 and b 0.75 by default", async () => {
+    expect(param("bm25Retriever", "k1")).toContain("Defaults to 1.2");
+    expect(param("bm25Retriever", "b")).toContain("Defaults to 0.75");
+    const docs = [
+      { id: "short", content: "alpha beta" },
+      { id: "long", content: "alpha alpha alpha beta gamma delta epsilon zeta eta theta iota" }
+    ];
+    const scores = async (extra: Record<string, unknown>): Promise<unknown> => {
+      const after = await channelsAfter(
+        "bm25Retriever",
+        { query: "q", into: "dst", docs, ...extra },
+        { q: "alpha" }
+      );
+      return (after.dst as { score: number }[]).map((hit) => hit.score);
+    };
+    const byDefault = await scores({});
+    expect(byDefault).toEqual(await scores({ k1: 1.2, b: 0.75 }));
+    expect(byDefault).not.toEqual(await scores({ k1: 2, b: 0.75 }));
+    expect(byDefault).not.toEqual(await scores({ k1: 1.2, b: 0.1 }));
+  });
+
+  it("listJoiner concatenates by default", async () => {
+    expect(param("listJoiner", "mode")).toContain('Defaults to "concat"');
+    const after = await channelsAfter(
+      "listJoiner",
+      { fromChannels: ["c1", "c2"], into: "dst" },
+      { c1: [1, 2], c2: [2, 3] }
+    );
+    expect(after.dst).toEqual([1, 2, 2, 3]);
+  });
+
+  it("regexExtractor returns the first match, not all of them, by default", async () => {
+    expect(param("regexExtractor", "all")).toContain("Defaults to false");
+    const after = await channelsAfter(
+      "regexExtractor",
+      { from: "src", into: "dst", pattern: "a" },
+      { src: "banana" }
+    );
+    expect(after.dst).toBe("a");
+  });
+
+  it("fieldExtractor keeps a `final:` trace whole until finalOnly is set", async () => {
+    expect(param("fieldExtractor", "finalOnly")).toContain("Defaults to false");
+    const trace = "thinking... final: 42";
+    const after = await channelsAfter(
+      "fieldExtractor",
+      { from: "src", into: "dst" },
+      { src: trace }
+    );
+    expect(after.dst).toBe(trace);
+    const only = await channelsAfter(
+      "fieldExtractor",
+      { from: "src", into: "dst", finalOnly: true },
+      { src: trace }
+    );
+    expect(only.dst).toBe("42");
   });
 
   it("textCleaner changes nothing until a flag is set", async () => {
