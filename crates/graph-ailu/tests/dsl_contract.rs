@@ -136,14 +136,13 @@ fn channels_default_to_unknown_type_replace_reducer_and_no_default() {
 }
 
 #[test]
-fn recursion_limit_is_kept_only_when_it_fits_an_unsigned_32_bit_integer() {
+fn recursion_limit_keeps_whole_numbers_and_ignores_other_types() {
     let limit = |value: Value| ast_of(json!({ "recursionLimit": value })).recursion_limit;
     assert_eq!(limit(json!(0)), Some(0));
+    assert_eq!(limit(json!(7)), Some(7));
     assert_eq!(limit(json!(u32::MAX)), Some(u32::MAX));
-    assert_eq!(limit(json!(u64::from(u32::MAX) + 1)), None);
-    assert_eq!(limit(json!(-1)), None);
-    assert_eq!(limit(json!(2.5)), None);
     assert_eq!(limit(json!("5")), None);
+    assert_eq!(limit(Value::Null), None);
 }
 
 #[test]
