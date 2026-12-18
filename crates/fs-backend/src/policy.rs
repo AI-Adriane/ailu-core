@@ -351,4 +351,44 @@ mod tests {
         ]);
         assert_eq!(policy.resolve("data/x.json"), FsPermVerb::Deny);
     }
+
+    fn policy_of(rules: &[(&str, FsPermVerb)]) -> StaticPathPolicy {
+        StaticPathPolicy::with_rules(
+            rules
+                .iter()
+                .map(|(glob, verb)| PathRule {
+                    glob: (*glob).to_owned(),
+                    verb: *verb,
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn wildcards_do_not_add_specificity() {
+        // Both globs have one literal ("a"): a tie, so the restrictive verb wins
+        // however many stars the first one carries.
+        let policy = policy_of(&[
+            ("a/**/**/**", FsPermVerb::Write),
+            ("a/*/*", FsPermVerb::Read),
+        ]);
+        assert_eq!(policy.resolve("a/x/y"), FsPermVerb::Read);
+    }
+
+    #[test]
+    fn separators_do_not_add_specificity() {
+        // "**/d/x" has two literals, "*/*/*/*/x" one literal and four separators.
+        let policy = policy_of(&[
+            ("*/*/*/*/x", FsPermVerb::Read),
+            ("**/d/x", FsPermVerb::Write),
+        ]);
+        assert_eq!(policy.resolve("a/b/c/d/x"), FsPermVerb::Write);
+    }
+
+    #[test]
+    fn a_segment_pattern_longer_than_its_segment_does_not_match() {
+        assert!(!glob_match("ab", "a"));
+        assert!(!glob_match("a*b", "a"));
+        assert!(glob_match("a*b", "ab"));
+    }
 }
