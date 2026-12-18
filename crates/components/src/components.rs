@@ -3081,6 +3081,15 @@ mod tests {
     }
 
     #[test]
+    fn value_to_text_ignores_a_null_structured_output() {
+        let agent_result = json!({
+            "reasoning": "thought:x\nfinal:the answer",
+            "structuredOutput": null
+        });
+        assert_eq!(value_to_text(&agent_result), "the answer");
+    }
+
+    #[test]
     fn registry_lists_all_thirty_one_kinds() {
         assert_eq!(ComponentRegistry::kinds().len(), 31);
         // The seventeen wave-one kinds plus the eleven wave-two kinds plus
@@ -3495,6 +3504,19 @@ mod tests {
         assert_eq!(out.update.get("parsed"), Some(&Value::Null));
     }
 
+    #[test]
+    fn output_parser_skips_escaped_quotes_inside_strings() {
+        let handler = ComponentRegistry::new()
+            .build_handler("outputParser", &json!({ "from": "text", "into": "parsed" }))
+            .unwrap();
+        // The `\"` inside the string must not end it, so the `}` after it is not a close.
+        let out = run(
+            &handler,
+            channels(&[("text", json!(r#"say {"k": "a\"}"} end"#))]),
+        );
+        assert_eq!(out.update.get("parsed"), Some(&json!({ "k": "a\"}" })));
+    }
+
     // --- router --------------------------------------------------------------
 
     #[test]
@@ -3537,6 +3559,23 @@ mod tests {
         assert_eq!(escalate.update.get("route"), Some(&json!("escalate")));
         let fallback = run(&handler, channels(&[("label", json!("hello"))]));
         assert_eq!(fallback.update.get("route"), Some(&json!("inbox")));
+    }
+
+    #[test]
+    fn router_rule_without_a_predicate_never_matches() {
+        let handler = ComponentRegistry::new()
+            .build_handler(
+                "router",
+                &json!({
+                    "from": "label",
+                    "rules": [{ "route": "never" }],
+                    "defaultRoute": "inbox",
+                    "into": "route"
+                }),
+            )
+            .unwrap();
+        let out = run(&handler, channels(&[("label", json!("anything"))]));
+        assert_eq!(out.update.get("route"), Some(&json!("inbox")));
     }
 
     // --- semanticRetriever ---------------------------------------------------
@@ -3926,6 +3965,24 @@ mod tests {
         assert!(matches!(err, ComponentError::InvalidParam { param, .. } if param == "delimiter"));
     }
 
+    #[test]
+    fn csv_parser_skips_blank_lines() {
+        let handler = ComponentRegistry::new()
+            .build_handler("csvParser", &json!({ "from": "csv", "into": "rows" }))
+            .unwrap();
+        let out = run(
+            &handler,
+            channels(&[("csv", json!("name,age\n\nAda,36\n   \nBob,40"))]),
+        );
+        assert_eq!(
+            out.update.get("rows"),
+            Some(&json!([
+                { "name": "Ada", "age": "36" },
+                { "name": "Bob", "age": "40" }
+            ]))
+        );
+    }
+
     // --- documentJoiner ------------------------------------------------------
 
     #[test]
@@ -4067,6 +4124,18 @@ mod tests {
         );
     }
 
+    #[test]
+    fn truncator_with_an_ellipsis_as_long_as_the_limit_cuts_without_a_suffix() {
+        let handler = ComponentRegistry::new()
+            .build_handler(
+                "truncator",
+                &json!({ "from": "t", "into": "o", "maxChars": 3, "ellipsis": "..." }),
+            )
+            .unwrap();
+        let out = run(&handler, channels(&[("t", json!("abcdef"))]));
+        assert_eq!(out.update.get("o"), Some(&json!("abc")));
+    }
+
     // --- regexExtractor ------------------------------------------------------
 
     #[test]
@@ -4150,6 +4219,37 @@ mod tests {
             &json!({ "from": "t", "into": "out", "pattern": "" }),
         );
         assert!(matches!(err, ComponentError::InvalidParam { param, .. } if param == "pattern"));
+    }
+
+    #[test]
+    fn regex_extractor_anchor_only_patterns_match_nothing() {
+        let registry = ComponentRegistry::new();
+        for pattern in ["^", "$"] {
+            let handler = registry
+                .build_handler(
+                    "regexExtractor",
+                    &json!({ "from": "t", "into": "out", "pattern": pattern }),
+                )
+                .unwrap();
+            let out = run(&handler, channels(&[("t", json!("abc"))]));
+            assert_eq!(
+                out.update.get("out"),
+                Some(&Value::Null),
+                "pattern {pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn regex_extractor_all_matches_do_not_overlap() {
+        let handler = ComponentRegistry::new()
+            .build_handler(
+                "regexExtractor",
+                &json!({ "from": "t", "into": "out", "pattern": "aa", "all": true }),
+            )
+            .unwrap();
+        let out = run(&handler, channels(&[("t", json!("aaaa"))]));
+        assert_eq!(out.update.get("out"), Some(&json!(["aa", "aa"])));
     }
 
     // --- answerBuilder -------------------------------------------------------
@@ -4519,6 +4619,33 @@ mod tests {
         assert_eq!(hits[0].get("id").unwrap().as_str().unwrap(), "d1");
     }
 
+    #[test]
+    fn bm25_retriever_breaks_score_ties_by_input_order() {
+        let handler = ComponentRegistry::new()
+            .build_handler(
+                "bm25Retriever",
+                &json!({
+                    "query": "q",
+                    "into": "hits",
+                    "docs": [
+                        { "id": "d1", "content": "cat" },
+                        { "id": "d2", "content": "cat" }
+                    ]
+                }),
+            )
+            .unwrap();
+        let out = run(&handler, channels(&[("q", json!("cat"))]));
+        let ids: Vec<&str> = out
+            .update
+            .get("hits")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .map(|h| h.get("id").and_then(Value::as_str).unwrap())
+            .collect();
+        assert_eq!(ids, vec!["d1", "d2"]);
+    }
+
     // --- keywordRetriever ----------------------------------------------------
 
     #[test]
@@ -4542,6 +4669,24 @@ mod tests {
         assert_eq!(hits[0].get("id").unwrap().as_str().unwrap(), "d1");
         assert_eq!(hits[0].get("score").and_then(Value::as_f64).unwrap(), 1.0);
         assert_eq!(hits[1].get("score").and_then(Value::as_f64).unwrap(), 0.5);
+    }
+
+    #[test]
+    fn keyword_retriever_counts_a_repeated_query_term_once() {
+        let handler = ComponentRegistry::new()
+            .build_handler(
+                "keywordRetriever",
+                &json!({
+                    "query": "q",
+                    "into": "hits",
+                    "docs": [{ "id": "d1", "content": "red" }]
+                }),
+            )
+            .unwrap();
+        // Distinct query terms are `red` and `green`; d1 covers one of the two.
+        let out = run(&handler, channels(&[("q", json!("red red green"))]));
+        let hits = out.update.get("hits").and_then(Value::as_array).unwrap();
+        assert_eq!(hits[0].get("score").and_then(Value::as_f64), Some(0.5));
     }
 
     // --- sentenceWindowSplitter ----------------------------------------------
@@ -4583,6 +4728,18 @@ mod tests {
         assert!(matches!(err, ComponentError::InvalidParam { param, .. } if param == "stride"));
     }
 
+    #[test]
+    fn sentence_window_splitter_accepts_a_stride_equal_to_the_window() {
+        let handler = ComponentRegistry::new()
+            .build_handler(
+                "sentenceWindowSplitter",
+                &json!({ "from": "doc", "into": "win", "windowSize": 2, "stride": 2 }),
+            )
+            .unwrap();
+        let out = run(&handler, channels(&[("doc", json!("One. Two. Three."))]));
+        assert_eq!(out.update.get("win"), Some(&json!(["One. Two.", "Three."])));
+    }
+
     // --- languageDetector ----------------------------------------------------
 
     #[test]
@@ -4617,6 +4774,36 @@ mod tests {
             .unwrap();
         let out = run(&handler, channels(&[("txt", json!("zzz qqq wxyz"))]));
         assert_eq!(out.update.get("lang"), Some(&json!("und")));
+    }
+
+    #[test]
+    fn language_detector_breaks_ties_by_language_order() {
+        let handler = ComponentRegistry::new()
+            .build_handler(
+                "languageDetector",
+                &json!({ "from": "txt", "into": "lang" }),
+            )
+            .unwrap();
+        // `la` is a stop word in fr, es and it; fr comes first in the fixed order.
+        let out = run(&handler, channels(&[("txt", json!("la"))]));
+        assert_eq!(out.update.get("lang"), Some(&json!("fr")));
+    }
+
+    #[test]
+    fn language_detector_confidence_is_the_winning_share_of_stop_word_hits() {
+        let handler = ComponentRegistry::new()
+            .build_handler(
+                "languageDetector",
+                &json!({ "from": "txt", "into": "lang", "confidenceInto": "conf" }),
+            )
+            .unwrap();
+        // Six tokens, four stop-word hits: three en (`the`, `and`, `the`), one fr (`le`).
+        let out = run(
+            &handler,
+            channels(&[("txt", json!("the cat and the dog le"))]),
+        );
+        assert_eq!(out.update.get("lang"), Some(&json!("en")));
+        assert_eq!(out.update.get("conf").and_then(Value::as_f64), Some(0.75));
     }
 
     // --- metadataFilter ------------------------------------------------------
@@ -4880,6 +5067,30 @@ mod tests {
             .and_then(Value::as_array)
             .unwrap();
         assert!(discarded.is_empty());
+    }
+
+    #[test]
+    fn merge_ranker_weights_rank_r_as_one_over_rrf_k_plus_r() {
+        let handler = ComponentRegistry::new()
+            .build_handler(
+                "mergeRanker",
+                &json!({ "fromChannels": ["lex"], "into": "fused", "rrfK": 1 }),
+            )
+            .unwrap();
+        let out = run(
+            &handler,
+            channels(&[("lex", json!([{ "id": "a" }, { "id": "b" }]))]),
+        );
+        let scores: Vec<f64> = out
+            .update
+            .get("fused")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .map(|r| r.get("score").and_then(Value::as_f64).unwrap())
+            .collect();
+        // Rank 0 scores 1 / (1 + 0), rank 1 scores 1 / (1 + 1).
+        assert_eq!(scores, vec![1.0, 0.5]);
     }
 
     // --- evaluator -----------------------------------------------------------
@@ -5324,6 +5535,24 @@ mod tests {
         assert!(matches!(err, ComponentError::InvalidParam { param, .. } if param == "branches"));
     }
 
+    #[test]
+    fn conditional_router_lte_includes_the_boundary() {
+        let handler = ComponentRegistry::new()
+            .build_handler(
+                "conditionalRouter",
+                &json!({
+                    "into": "route",
+                    "defaultRoute": "fallback",
+                    "branches": [
+                        { "when": { "field": "score", "op": "lte", "value": 0.5 }, "route": "low" }
+                    ]
+                }),
+            )
+            .unwrap();
+        let out = run(&handler, channels(&[("score", json!(0.5))]));
+        assert_eq!(out.update.get("route"), Some(&json!("low")));
+    }
+
     // --- documentWriter ------------------------------------------------------
 
     #[test]
@@ -5482,5 +5711,61 @@ mod tests {
             council_parse_ranking("I rank B first, then A, then C.", &labels),
             vec!["B", "A", "C"]
         );
+    }
+
+    #[test]
+    fn council_parse_ranking_keeps_only_the_first_mention_of_a_label() {
+        let labels: BTreeSet<String> = ["A", "B"].iter().map(|l| (*l).to_owned()).collect();
+        assert_eq!(
+            council_parse_ranking("B over A, and B again", &labels),
+            vec!["B", "A"]
+        );
+    }
+
+    #[test]
+    fn council_aggregate_scores_each_ranking_against_its_own_length() {
+        let handler = ComponentRegistry::new()
+            .build_handler(
+                "councilAggregate",
+                &json!({ "reviewsFrom": ["review_0", "review_1"], "fieldFrom": "field", "into": "aggregate" }),
+            )
+            .unwrap();
+        // review_0 ranks three labels (3, 2, 1 points), review_1 ranks two (2, 1 points):
+        // B = 2 + 2, A = 3, C = 1 + 1.
+        let out = run(
+            &handler,
+            channels(&[
+                (
+                    "field",
+                    json!([{ "label": "A" }, { "label": "B" }, { "label": "C" }]),
+                ),
+                ("review_0", json!("A then B then C")),
+                ("review_1", json!("B then C")),
+            ]),
+        );
+        assert_eq!(out.update.get("aggregate"), Some(&json!(["B", "A", "C"])));
+    }
+
+    #[test]
+    fn council_anonymize_labels_seats_past_z_with_an_m_prefix() {
+        let names: Vec<String> = (0..27).map(|i| format!("member_{i}")).collect();
+        let handler = ComponentRegistry::new()
+            .build_handler(
+                "councilAnonymize",
+                &json!({ "fromChannels": names, "into": "field" }),
+            )
+            .unwrap();
+        let out = run(&handler, channels(&[]));
+        let labels: Vec<&str> = out
+            .update
+            .get("field")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .map(|f| f.get("label").and_then(Value::as_str).unwrap())
+            .collect();
+        let mut expected: Vec<String> = (b'A'..=b'Z').map(|b| (b as char).to_string()).collect();
+        expected.push("M26".to_string());
+        assert_eq!(labels, expected);
     }
 }
