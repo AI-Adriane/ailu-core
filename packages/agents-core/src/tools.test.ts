@@ -23,4 +23,32 @@ describe("InMemoryToolRegistry", () => {
     const output = await resolved!.handler({ text: "hello" });
     expect(output).toEqual({ text: "hello" });
   });
+
+  const toolWith = (id: string, name: string) => ({
+    id: id as ToolId,
+    name,
+    description: `${name} tool`,
+    inputSchema: { parse: (input: unknown) => input },
+    outputSchema: { parse: (output: unknown) => output },
+    permissions: []
+  });
+
+  it("resolves nothing for an id that was never registered", () => {
+    const registry = new InMemoryToolRegistry();
+    expect(registry.resolve("missing" as ToolId)).toBeUndefined();
+
+    registry.register(toolWith("a", "a"), async () => "a");
+    expect(registry.resolve("missing" as ToolId)).toBeUndefined();
+  });
+
+  it("replaces both the definition and the handler when an id is registered again", async () => {
+    const registry = new InMemoryToolRegistry();
+    registry.register({ ...toolWith("a", "a"), description: "first" }, async () => "first");
+    registry.register({ ...toolWith("a", "a"), description: "second" }, async () => "second");
+
+    const resolved = registry.resolve("a" as ToolId);
+    expect(registry.list().map((definition) => definition.description)).toEqual(["second"]);
+    expect(resolved?.definition.description).toBe("second");
+    expect(await resolved?.handler(undefined)).toBe("second");
+  });
 });
