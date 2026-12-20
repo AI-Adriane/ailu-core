@@ -224,7 +224,12 @@ export class InMemoryKnowledgeStore implements KnowledgeStore {
         type: entry.document.type,
         ...(entry.document.title !== undefined ? { title: entry.document.title } : {})
       }))
-      .sort((a, b) => b.score - a.score)
+      .sort((a, b) => {
+        if (Number.isNaN(a.score)) {
+          return Number.isNaN(b.score) ? 0 : 1;
+        }
+        return Number.isNaN(b.score) ? -1 : b.score - a.score;
+      })
       .slice(0, k);
   }
 

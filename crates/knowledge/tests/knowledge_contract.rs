@@ -55,6 +55,10 @@ fn node_ids(graph: &KbGraph) -> Vec<&str> {
     graph.nodes.iter().map(|n| n.id.as_str()).collect()
 }
 
+fn hit_ids(hits: &[KbSearchHit]) -> Vec<&str> {
+    hits.iter().map(|hit| hit.id.as_str()).collect()
+}
+
 fn assert_close(actual: f64, expected: f64) {
     assert!((actual - expected).abs() < 1e-12, "{actual} != {expected}");
 }
@@ -445,6 +449,43 @@ async fn search_returns_at_most_k_best_hits_best_first() {
     assert_eq!(ids(store.search("kb", &[1.0, 0.0], 1).await), ["near"]);
     assert!(store.search("kb", &[1.0, 0.0], 0).await.is_empty());
     assert_eq!(store.search("kb", &[1.0, 0.0], 99).await.len(), 3);
+}
+
+#[tokio::test]
+async fn search_ranks_nan_scores_last_before_limiting_hits() {
+    let store = InMemoryKnowledgeStore::new();
+    for (id, embedding) in [
+        ("nan", [f64::NAN, 0.0]),
+        ("mid", [1.0, 1.0]),
+        ("high", [1.0, 0.0]),
+    ] {
+        store
+            .put_document(doc(id, "kb", "note", None), embedding.to_vec())
+            .await;
+    }
+
+    assert_eq!(hit_ids(&store.search("kb", &[1.0, 0.0], 1).await), ["high"]);
+    let hits = store.search("kb", &[1.0, 0.0], 3).await;
+    assert_eq!(hit_ids(&hits), ["high", "mid", "nan"]);
+    assert!(hits[2].score.is_nan());
+}
+
+#[tokio::test]
+async fn search_keeps_insertion_order_for_ties_among_negative_and_nan_scores() {
+    let store = InMemoryKnowledgeStore::new();
+    for (id, component) in [
+        ("z", -1.0),
+        ("nan1", f64::NAN),
+        ("a", -1.0),
+        ("nan2", f64::NAN),
+    ] {
+        store
+            .put_document(doc(id, "kb", "note", None), vec![component])
+            .await;
+    }
+
+    let hits = store.search("kb", &[1.0], 4).await;
+    assert_eq!(hit_ids(&hits), ["z", "a", "nan1", "nan2"]);
 }
 
 #[tokio::test]
