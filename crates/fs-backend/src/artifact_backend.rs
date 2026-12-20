@@ -589,4 +589,380 @@ mod tests {
             Err(FsError::InvalidPath { .. })
         ));
     }
+
+    fn shared() -> (ArtifactFsBackend, Arc<InMemoryArtifactStore>) {
+        let store = Arc::new(InMemoryArtifactStore::new());
+        let fs = ArtifactFsBackend::new(store.clone(), RunId::from("run-1"));
+        (fs, store)
+    }
+
+    async fn put(fs: &ArtifactFsBackend, path: &str, content: &str) {
+        fs.write(
+            path,
+            content.to_owned(),
+            ArtifactMediaType::TextPlain,
+            &ctx(),
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn stored(store: &InMemoryArtifactStore, name: &str) -> Artifact {
+        store
+            .read(&ArtifactId::from(format!("run-1:{name}")))
+            .await
+            .unwrap()
+    }
+
+    fn replace_line(line: usize, text: &str) -> Vec<EditOp> {
+        vec![EditOp::Replace {
+            start_line: line,
+            end_line: line,
+            text: text.to_owned(),
+        }]
+    }
+
+    /// A store whose `list_by_run` returns the newest versions first (the trait fixes
+    /// no order), delegating everything else to the in-memory store.
+    struct NewestFirstStore(InMemoryArtifactStore);
+
+    #[async_trait]
+    impl ArtifactStore for NewestFirstStore {
+        async fn write(&self, input: ArtifactWriteInput) -> Artifact {
+            self.0.write(input).await
+        }
+        async fn read(&self, id: &ArtifactId) -> Option<Artifact> {
+            self.0.read(id).await
+        }
+        async fn read_version(
+            &self,
+            id: &ArtifactId,
+            version: ArtifactVersion,
+        ) -> Option<Artifact> {
+            self.0.read_version(id, version).await
+        }
+        async fn list_by_run(&self, run_id: &RunId) -> Vec<Artifact> {
+            let mut all = self.0.list_by_run(run_id).await;
+            all.sort_by_key(|a| std::cmp::Reverse(a.version));
+            all
+        }
+        async fn list_versions(&self, id: &ArtifactId) -> Vec<Artifact> {
+            self.0.list_versions(id).await
+        }
+    }
+
+    #[tokio::test]
+    async fn writes_record_the_acting_node_and_principal() {
+        let (fs, store) = shared();
+        put(&fs, "notes.md", "x").await;
+        let written = stored(&store, "notes.md").await;
+        assert_eq!(written.node_id, NodeId::from("agent"));
+        assert_eq!(written.run_id, RunId::from("run-1"));
+        assert_eq!(
+            written.metadata,
+            serde_json::json!({"principal": "agent"})
+                .as_object()
+                .cloned()
+        );
+
+        fs.delete("notes.md", &ctx()).await.unwrap();
+        let tombstone = stored(&store, "notes.md").await;
+        assert_eq!(tombstone.content, serde_json::json!(""));
+        assert_eq!(
+            tombstone.metadata,
+            serde_json::json!({"principal": "agent", "deleted": true})
+                .as_object()
+                .cloned()
+        );
+
+        let anonymous = FsWriteCtx {
+            node_id: NodeId::from("other"),
+            principal: None,
+        };
+        fs.write(
+            "anon.txt",
+            "y".to_owned(),
+            ArtifactMediaType::TextPlain,
+            &anonymous,
+        )
+        .await
+        .unwrap();
+        let anon = stored(&store, "anon.txt").await;
+        assert_eq!(anon.node_id, NodeId::from("other"));
+        assert_eq!(anon.metadata, None);
+    }
+
+    #[tokio::test]
+    async fn edit_rename_and_delete_keep_the_media_type() {
+        let (fs, store) = shared();
+        fs.write(
+            "a.md",
+            "one\ntwo".to_owned(),
+            ArtifactMediaType::TextMarkdown,
+            &ctx(),
+        )
+        .await
+        .unwrap();
+        fs.edit("a.md", replace_line(1, "ONE"), &ctx())
+            .await
+            .unwrap();
+        assert_eq!(
+            stored(&store, "a.md").await.media_type,
+            ArtifactMediaType::TextMarkdown
+        );
+
+        let moved = fs.rename("a.md", "b.md", &ctx()).await.unwrap();
+        assert_eq!(moved.id, ArtifactId::from("run-1:b.md"));
+        assert_eq!(moved.version, 1);
+        for name in ["a.md", "b.md"] {
+            assert_eq!(
+                stored(&store, name).await.media_type,
+                ArtifactMediaType::TextMarkdown,
+                "{name}"
+            );
+        }
+
+        fs.delete("b.md", &ctx()).await.unwrap();
+        assert_eq!(
+            stored(&store, "b.md").await.media_type,
+            ArtifactMediaType::TextMarkdown
+        );
+    }
+
+    #[tokio::test]
+    async fn read_reports_the_normalized_path_and_the_stored_fields() {
+        let (fs, store) = shared();
+        fs.write(
+            "a/b.md",
+            "x".to_owned(),
+            ArtifactMediaType::TextMarkdown,
+            &ctx(),
+        )
+        .await
+        .unwrap();
+        let file = fs.read("./a//b.md", None).await.unwrap();
+        let created_at = stored(&store, "a/b.md").await.created_at;
+        assert!(!created_at.is_empty());
+        assert_eq!(
+            file,
+            FileContent {
+                path: "a/b.md".to_owned(),
+                content: "x".to_owned(),
+                media_type: ArtifactMediaType::TextMarkdown,
+                version: 1,
+                created_at,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn not_found_names_the_normalized_path() {
+        let (fs, _) = shared();
+        let missing = || FsError::NotFound {
+            path: "x/y".to_owned(),
+        };
+        assert_eq!(fs.read("./x//y", None).await.unwrap_err(), missing());
+        assert_eq!(
+            fs.edit("./x//y", vec![], &ctx()).await.unwrap_err(),
+            missing()
+        );
+        assert_eq!(fs.delete("./x//y", &ctx()).await.unwrap_err(), missing());
+        assert_eq!(
+            fs.rename("./x//y", "z", &ctx()).await.unwrap_err(),
+            missing()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_edit_leaves_the_file_unchanged() {
+        let (fs, store) = shared();
+        put(&fs, "f.txt", "a\nb").await;
+        assert!(matches!(
+            fs.edit("f.txt", replace_line(9, "x"), &ctx()).await,
+            Err(FsError::InvalidEdit { .. })
+        ));
+        assert_eq!(stored(&store, "f.txt").await.version, 1);
+    }
+
+    #[tokio::test]
+    async fn rename_to_an_invalid_destination_keeps_the_source() {
+        let (fs, _) = shared();
+        put(&fs, "a.txt", "keep").await;
+        assert!(matches!(
+            fs.rename("a.txt", "../x", &ctx()).await,
+            Err(FsError::InvalidPath { .. })
+        ));
+        let file = fs.read("a.txt", None).await.unwrap();
+        assert_eq!((file.content.as_str(), file.version), ("keep", 1));
+    }
+
+    #[tokio::test]
+    async fn content_from_other_producers_reads_as_json_text_and_lists_cleanly() {
+        let (fs, store) = shared();
+        for (name, content) in [
+            ("report.json", serde_json::json!({"k": 1})),
+            // Other producers name artifacts freely; a trailing slash is no child of "a".
+            ("a/", serde_json::json!("x")),
+        ] {
+            store
+                .write(ArtifactWriteInput {
+                    run_id: RunId::from("run-1"),
+                    node_id: NodeId::from("node"),
+                    name: name.to_owned(),
+                    media_type: ArtifactMediaType::ApplicationJson,
+                    content,
+                    metadata: None,
+                })
+                .await;
+        }
+        assert_eq!(
+            fs.read("report.json", None).await.unwrap().content,
+            r#"{"k":1}"#
+        );
+        assert!(fs.ls("a").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn listings_use_the_latest_version_whatever_the_store_order() {
+        let stores: [Arc<dyn ArtifactStore>; 2] = [
+            Arc::new(InMemoryArtifactStore::new()),
+            Arc::new(NewestFirstStore(InMemoryArtifactStore::new())),
+        ];
+        for store in stores {
+            let fs = ArtifactFsBackend::new(store, RunId::from("run-1"));
+            put(&fs, "a.txt", "old").await;
+            put(&fs, "a.txt", "new").await;
+            put(&fs, "gone.txt", "old").await;
+            put(&fs, "gone.txt", "new").await;
+            fs.delete("gone.txt", &ctx()).await.unwrap();
+
+            assert_eq!(
+                fs.ls("").await.unwrap(),
+                vec![FileEntry {
+                    path: "a.txt".to_owned(),
+                    is_dir: false,
+                    version: Some(2),
+                }]
+            );
+            assert_eq!(fs.glob("**").await.unwrap(), vec!["a.txt".to_owned()]);
+            assert!(fs.grep("old", vec![]).await.unwrap().is_empty());
+            assert_eq!(fs.grep("new", vec![]).await.unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn ls_lists_the_children_of_a_whole_segment_prefix_in_path_order() {
+        let (fs, _) = shared();
+        for path in [
+            "a/x.txt",
+            "a/b/y.txt",
+            "a/b/z.txt",
+            "ab/w.txt",
+            "a.txt",
+            "c.txt",
+        ] {
+            put(&fs, path, "x").await;
+        }
+        put(&fs, "a/x.txt", "x2").await;
+        let dir = |path: &str| FileEntry {
+            path: path.to_owned(),
+            is_dir: true,
+            version: None,
+        };
+        let file = |path: &str, version| FileEntry {
+            path: path.to_owned(),
+            is_dir: false,
+            version: Some(version),
+        };
+
+        let in_a = vec![dir("a/b"), file("a/x.txt", 2)];
+        assert_eq!(fs.ls("a").await.unwrap(), in_a);
+        assert_eq!(fs.ls("a/").await.unwrap(), in_a);
+
+        // Directories and files sort together by path, not dirs first.
+        let root = vec![dir("a"), file("a.txt", 1), dir("ab"), file("c.txt", 1)];
+        for prefix in ["", ".", "/"] {
+            assert_eq!(fs.ls(prefix).await.unwrap(), root, "{prefix:?}");
+        }
+
+        assert!(fs.ls("zzz").await.unwrap().is_empty());
+        assert!(fs.ls("a/b/y.txt").await.unwrap().is_empty());
+        assert!(matches!(
+            fs.ls("../a").await,
+            Err(FsError::InvalidPath { .. })
+        ));
+
+        // A directory with no live file left disappears.
+        fs.delete("a/b/y.txt", &ctx()).await.unwrap();
+        fs.delete("a/b/z.txt", &ctx()).await.unwrap();
+        assert_eq!(fs.ls("a").await.unwrap(), vec![file("a/x.txt", 2)]);
+    }
+
+    #[tokio::test]
+    async fn a_deleted_file_cannot_be_deleted_edited_or_renamed_again() {
+        let (fs, _) = shared();
+        put(&fs, "gone.txt", "x").await;
+        fs.delete("gone.txt", &ctx()).await.unwrap();
+        let missing = || FsError::NotFound {
+            path: "gone.txt".to_owned(),
+        };
+        assert_eq!(fs.delete("gone.txt", &ctx()).await.unwrap_err(), missing());
+        assert_eq!(
+            fs.edit("gone.txt", replace_line(1, "y"), &ctx())
+                .await
+                .unwrap_err(),
+            missing()
+        );
+        assert_eq!(
+            fs.rename("gone.txt", "back.txt", &ctx()).await.unwrap_err(),
+            missing()
+        );
+    }
+
+    #[tokio::test]
+    async fn grep_matches_anywhere_in_a_line_and_numbers_each_line() {
+        let (fs, _) = shared();
+        put(&fs, "f.txt", "alpha needle\nbeta\nneedle gamma\n").await;
+        let hit = |line_number, line_text: &str| GrepMatch {
+            path: "f.txt".to_owned(),
+            line_number,
+            line_text: line_text.to_owned(),
+        };
+        assert_eq!(
+            fs.grep("needle", vec![]).await.unwrap(),
+            vec![hit(1, "alpha needle"), hit(3, "needle gamma")]
+        );
+    }
+
+    #[tokio::test]
+    async fn grep_can_be_limited_to_explicit_paths() {
+        let (fs, _) = shared();
+        for path in ["f.txt", "g.txt", "h.txt"] {
+            put(&fs, path, "needle").await;
+        }
+        fs.delete("h.txt", &ctx()).await.unwrap();
+        let hits = fs
+            .grep(
+                "needle",
+                vec![
+                    "./g.txt".to_owned(),
+                    "h.txt".to_owned(),
+                    "nope.txt".to_owned(),
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            hits,
+            vec![GrepMatch {
+                path: "g.txt".to_owned(),
+                line_number: 1,
+                line_text: "needle".to_owned(),
+            }]
+        );
+        assert!(matches!(
+            fs.grep("needle", vec!["../x".to_owned()]).await,
+            Err(FsError::InvalidPath { .. })
+        ));
+    }
 }
