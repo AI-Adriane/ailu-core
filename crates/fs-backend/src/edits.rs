@@ -160,4 +160,77 @@ mod tests {
             Err(FsError::InvalidEdit { .. })
         ));
     }
+
+    fn replace(start_line: usize, end_line: usize, text: &str) -> EditOp {
+        EditOp::Replace {
+            start_line,
+            end_line,
+            text: text.to_owned(),
+        }
+    }
+
+    fn insert(after_line: usize, text: &str) -> EditOp {
+        EditOp::Insert {
+            after_line,
+            text: text.to_owned(),
+        }
+    }
+
+    fn delete(start_line: usize, end_line: usize) -> EditOp {
+        EditOp::Delete {
+            start_line,
+            end_line,
+        }
+    }
+
+    #[test]
+    fn edits_reach_the_last_line() {
+        assert_eq!(apply_edits("a\nb", &[replace(2, 2, "B")]).unwrap(), "a\nB");
+        assert_eq!(apply_edits("a\nb", &[delete(2, 2)]).unwrap(), "a");
+        assert_eq!(apply_edits("a\nb", &[insert(2, "c")]).unwrap(), "a\nb\nc");
+    }
+
+    #[test]
+    fn rejects_zero_reversed_and_past_the_end_lines() {
+        for op in [
+            replace(0, 1, "x"),
+            replace(3, 2, "x"),
+            replace(1, 3, "x"),
+            delete(0, 1),
+            delete(2, 1),
+            delete(1, 3),
+            insert(3, "x"),
+        ] {
+            assert!(
+                matches!(
+                    apply_edits("a\nb", std::slice::from_ref(&op)),
+                    Err(FsError::InvalidEdit { .. })
+                ),
+                "{op:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_line_text_shifts_the_numbering_of_later_ops() {
+        // Line 1 becomes two lines, so the original "c" is now line 4.
+        assert_eq!(
+            apply_edits("a\nb\nc", &[replace(1, 1, "x\ny"), replace(4, 4, "C")]).unwrap(),
+            "x\ny\nb\nC"
+        );
+        // "a\nx\ny\nb": line 3 is the inserted "y".
+        assert_eq!(
+            apply_edits("a\nb", &[insert(1, "x\ny"), delete(3, 3)]).unwrap(),
+            "a\nx\nb"
+        );
+    }
+
+    #[test]
+    fn keeps_a_trailing_newline_and_fills_an_empty_file() {
+        assert_eq!(
+            apply_edits("a\nb\n", &[replace(1, 1, "A")]).unwrap(),
+            "A\nb\n"
+        );
+        assert_eq!(apply_edits("", &[insert(0, "first")]).unwrap(), "first");
+    }
 }
