@@ -34,10 +34,7 @@ export class InMemoryCallbackManager implements CallbackManager {
 
     for (const handler of this.handlers) {
       try {
-        const fn = handler[merged.type];
-        if (typeof fn === "function") {
-          await fn(merged as never);
-        }
+        await handler[merged.type]?.(merged as never);
       } catch {
         // swallow callback errors by design
       }
