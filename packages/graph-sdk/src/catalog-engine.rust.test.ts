@@ -345,6 +345,8 @@ describe("@ailu-ai/graph-sdk — documented defaults against the Rust engine", (
     const below = await channelsAfter("evaluator", base, { exp: "a b", act: "a c d" });
     expect(below.dst).toBeCloseTo(0.4, 9);
     expect(below.pass).toBe(false);
+    const near = { exp: "a ".repeat(20), act: "a ".repeat(9) + "b ".repeat(11) };
+    expect(await channelsAfter("evaluator", base, near)).toMatchObject({ dst: 0.45, pass: false });
   });
 
   it("evaluator reads an empty text as present by default", async () => {
@@ -383,9 +385,9 @@ describe("@ailu-ai/graph-sdk — documented defaults against the Rust engine", (
     const after = await channelsAfter(
       "listJoiner",
       { fromChannels: ["c1", "c2"], into: "dst" },
-      { c1: [1, 2], c2: [2, 3] }
+      { c1: [1, 2], c2: [3, 2] }
     );
-    expect(after.dst).toEqual([1, 2, 2, 3]);
+    expect(after.dst).toEqual([1, 2, 3, 2]);
   });
 
   it("regexExtractor returns the first match, not all of them, by default", async () => {
