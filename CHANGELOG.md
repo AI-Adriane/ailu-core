@@ -5,6 +5,10 @@ All notable changes to the Ailu engine are documented here. The project follows
 
 ## Unreleased
 
+### Fixed
+
+- `ailu-okf` now handles empty frontmatter like the TypeScript parser.
+
 ### Known differences
 
 - `recursionLimit` is checked differently in TypeScript and Rust. Rust reads it as a `u32`. Its
