@@ -8,6 +8,17 @@ import {
   REFLECTION_ISSUES_KEY
 } from "./reflection-node.js";
 
+const nodeWithDefaults = (content: string) => {
+  const gateway = new DefaultLLMGateway();
+  gateway.registerAdapter(
+    new MockLLMProviderAdapter({
+      provider: "openai",
+      response: { content, usage: { promptTokens: 1, completionTokens: 1 }, model: "mock", provider: "openai" }
+    })
+  );
+  return createReflectionNode({ llm: gateway, previousNodeId: "prev" as never });
+};
+
 const nodeWith = (content: string, opts?: { maxReflections?: number; scoreThreshold?: number }) => {
   const gateway = new DefaultLLMGateway();
   gateway.registerAdapter(
@@ -95,5 +106,67 @@ describe("critiqueRequestsRevision", () => {
   it("unstructured: legacy substring fallback", () => {
     expect(critiqueRequestsRevision("there is a problem").revise).toBe(true);
     expect(critiqueRequestsRevision("looks great").revise).toBe(false);
+  });
+});
+
+describe("ReflectionNode defaults and bookkeeping", () => {
+  const BAD = '{"ok": false, "score": 0.1, "issues": ["x"]}';
+
+  it("revises twice by default, counting each revision, then accepts", async () => {
+    const node = nodeWithDefaults(BAD);
+
+    const first = (await node({}, {} as never, { memory: {} as never })) as {
+      goto?: unknown;
+      update?: Record<string, unknown>;
+    };
+    expect(first.goto).toBe("prev");
+    expect(first.update).toEqual({ __reflectionCount: 1, [REFLECTION_ISSUES_KEY]: ["x"] });
+
+    const second = (await node({ __reflectionCount: 1 }, {} as never, { memory: {} as never })) as {
+      goto?: unknown;
+      update?: Record<string, unknown>;
+    };
+    expect(second.update?.__reflectionCount).toBe(2);
+
+    const third = (await node({ __reflectionCount: 2 }, {} as never, { memory: {} as never })) as {
+      goto?: unknown;
+      __reflectionCount?: number;
+    };
+    expect(third.goto).toBeUndefined();
+    expect(third.__reflectionCount).toBe(2);
+  });
+
+  it("accepts a score of exactly 0.8 by default and revises just below it", async () => {
+    const atThreshold = await nodeWithDefaults('{"ok": false, "score": 0.8, "issues": []}')({}, {} as never, {
+      memory: {} as never
+    });
+    expect((atThreshold as { goto?: unknown }).goto).toBeUndefined();
+
+    const below = await nodeWithDefaults('{"ok": false, "score": 0.79, "issues": []}')({}, {} as never, {
+      memory: {} as never
+    });
+    expect((below as { goto?: unknown }).goto).toBe("prev");
+  });
+
+  it("accepts a score equal to a custom threshold", async () => {
+    const node = nodeWith('{"ok": false, "score": 0.6, "issues": []}', { scoreThreshold: 0.6 });
+
+    const result = await node({}, {} as never, { memory: {} as never });
+
+    expect((result as { goto?: unknown }).goto).toBeUndefined();
+  });
+
+  it("reports a count of 0 when it accepts a draft that was never revised", async () => {
+    const result = await nodeWithDefaults('{"ok": true}')({}, {} as never, { memory: {} as never });
+
+    expect((result as { __reflectionCount?: number }).__reflectionCount).toBe(0);
+  });
+
+  it("never lifts the confidence above 1", async () => {
+    const result = await nodeWithDefaults('{"ok": true}')({ confidence: 0.95 }, {} as never, {
+      memory: {} as never
+    });
+
+    expect((result as { confidence?: number }).confidence).toBe(1);
   });
 });

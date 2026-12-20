@@ -45,6 +45,35 @@ describe("normalizeTodos", () => {
     expect(todos[1]?.status).toBe("pending");
   });
 
+  it("keeps a given id and the status of each row exactly as written", () => {
+    const todos = normalizeTodos({
+      todos: [
+        { id: " keep ", text: "a", status: "in_progress" },
+        { id: "two", text: "b", status: "completed" }
+      ]
+    });
+    expect(todos).toEqual([
+      { id: " keep ", text: "a", status: "in_progress" },
+      { id: "two", text: "b", status: "completed" }
+    ]);
+  });
+
+  it("stores the trimmed text", () => {
+    expect(normalizeTodos({ todos: [{ id: "a", text: "  padded  ", status: "pending" }] })[0]?.text).toBe(
+      "padded"
+    );
+  });
+
+  it("treats a non-string id as missing and a null row as a blank one", () => {
+    const todos = normalizeTodos({
+      todos: [{ id: 7, text: "numeric id", status: "pending" }, null, { text: "last" }]
+    });
+    expect(todos).toEqual([
+      { id: "todo-1", text: "numeric id", status: "pending" },
+      { id: "todo-3", text: "last", status: "pending" }
+    ]);
+  });
+
   it("yields an empty list for a missing or non-array todos field", () => {
     expect(normalizeTodos({})).toEqual([]);
     expect(normalizeTodos({ todos: "nope" })).toEqual([]);
@@ -59,6 +88,29 @@ describe("writeTodosTool", () => {
     expect(writeTodosTool.definition.requiresApproval).toBe(false);
     expect(writeTodosTool.definition.jsonSchema).toBeDefined();
     expect(writeTodosTool.definition.permissions).toEqual([]);
+  });
+
+  it("keeps the wire name and the JSON schema the Rust engine advertises", () => {
+    expect(writeTodosTool.definition.name).toBe("writeTodos");
+    expect(writeTodosTool.definition.jsonSchema).toEqual({
+      type: "object",
+      properties: {
+        todos: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string" },
+              text: { type: "string" },
+              status: { type: "string", enum: ["pending", "in_progress", "completed"] }
+            },
+            required: ["text", "status"]
+          }
+        }
+      },
+      required: ["todos"],
+      additionalProperties: false
+    });
   });
 
   it("normalizes its input through the handler", async () => {
