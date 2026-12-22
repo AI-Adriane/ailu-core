@@ -83,6 +83,41 @@ async fn equal_scores_keep_insertion_order_beyond_the_small_sort_threshold() {
 }
 
 #[tokio::test]
+async fn vector_recall_ranks_nan_last_before_applying_top_k() {
+    let store = InMemoryMemoryStore::new();
+    for (key, embedding) in [
+        ("nan", vec![f64::NAN, 0.0]),
+        ("mid", vec![1.0, 1.0]),
+        ("high", vec![1.0, 0.0]),
+    ] {
+        store.put_item(item("ns", key, embedding)).await.unwrap();
+    }
+
+    let keys = |hits: Vec<MemoryItem>| hits.into_iter().map(|i| i.key).collect::<Vec<_>>();
+    let all = store.recall_by_vector("ns", &[1.0, 0.0], 3).await.unwrap();
+    let best = store.recall_by_vector("ns", &[1.0, 0.0], 1).await.unwrap();
+    assert_eq!(keys(best), ["high"]);
+    assert_eq!(keys(all), ["high", "mid", "nan"]);
+}
+
+#[tokio::test]
+async fn vector_recall_preserves_ties_among_negative_scores_and_nans() {
+    let store = InMemoryMemoryStore::new();
+    for (key, x) in [
+        ("z", -1.0),
+        ("nan1", -f64::NAN),
+        ("a", -1.0),
+        ("nan2", f64::NAN),
+    ] {
+        store.put_item(item("ns", key, vec![x])).await.unwrap();
+    }
+
+    let hits = store.recall_by_vector("ns", &[1.0], 4).await.unwrap();
+    let keys: Vec<_> = hits.into_iter().map(|i| i.key).collect();
+    assert_eq!(keys, ["z", "a", "nan1", "nan2"]);
+}
+
+#[tokio::test]
 async fn vector_recall_returns_at_most_top_k_and_nothing_for_zero() {
     let store = InMemoryMemoryStore::new();
     for key in ["a", "b", "c"] {
