@@ -141,7 +141,9 @@ already a free string.
 A governed host files no tool request for this stop. An agent that let the run go on without its
 approval leaves the request in its output channel, but the run does not wait on it. The next
 ordinary wait files that request, as before. The only gates filed are those that other items of a
-`mapSubgraph` wait at (D7).
+`mapSubgraph` wait at (D7). There is one exception: if such an item also still lists a tool request
+in an agent's output, the filing is refused as it is today, and its gate is not filed either
+(ADR 0045, R6).
 
 ### D5. The host decides when to resume
 

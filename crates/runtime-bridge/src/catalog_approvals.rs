@@ -737,6 +737,11 @@ pub fn filing_plan(input: &FilingInput) -> FilingPlan {
             || (is_suspended(&input.state)
                 && waits_on_a_granted_call(&input.graph, subgraphs, &input.state))
     });
+    // The node that stopped on a call reads its channels again: it must not find an empty list there
+    // that it did not read the first time (ADR 0063).
+    let clear_approval_ids = clear_approval_ids
+        && (has_stashed_ids(&input.state)
+            || !channels_of(&input.state).is_some_and(waits_on_a_call));
     let refusal = if needs_approval_check(&input.state) {
         refusal_of(&input.graph, subgraphs, &input.state)
     } else {
