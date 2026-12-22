@@ -308,6 +308,22 @@ describe("@ailu-ai/knowledge — InMemoryKnowledgeStore search and traversal", (
     });
   });
 
+  it.each([
+    { k: -1, ids: [] },
+    { k: 0, ids: [] },
+    { k: 1.9, ids: ["near"] },
+    { k: NaN, ids: [] },
+    { k: 10, ids: ["near", "mid", "far"] }
+  ])("limits ranked search hits for k = $k", async ({ k, ids }) => {
+    const store = new InMemoryKnowledgeStore();
+    await store.putDocument(doc("far", "kb", "note"), [0, 1]);
+    await store.putDocument(doc("mid", "kb", "note"), [1, 1]);
+    await store.putDocument(doc("near", "kb", "note"), [1, 0]);
+
+    const hits = await store.search("kb", [1, 0], k);
+    expect(hits.map((h) => h.id)).toEqual(ids);
+  });
+
   it("ranks hits best first whatever the insertion order", async () => {
     const store = new InMemoryKnowledgeStore();
     await store.putDocument(doc("far", "kb", "note"), [0, 1]);

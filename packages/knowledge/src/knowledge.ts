@@ -230,7 +230,7 @@ export class InMemoryKnowledgeStore implements KnowledgeStore {
         }
         return Number.isNaN(b.score) ? -1 : b.score - a.score;
       })
-      .slice(0, k);
+      .slice(0, Math.max(0, Math.trunc(k)));
   }
 
   public async graph(namespace: string): Promise<KbGraph> {
