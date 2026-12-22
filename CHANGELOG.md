@@ -5,8 +5,22 @@ All notable changes to the Ailu engine are documented here. The project follows
 
 ## Unreleased
 
+### Added
+
+- A host node can stop its run on a call that may or may not have gone through. It returns
+  `recoveryNeedsReview({ callNumber })` in TypeScript or
+  `ailu.recovery_needs_review(call_number=...)` in Python. The run suspends with the reason
+  `recovery_needs_review` and the node is not done. Every resume gives the node the same channels
+  and the same effect key. `readSuspendMeta` and `explainRun` (`read_suspend_meta` and
+  `explain_run` in Python) list the calls to settle. A replay stops at the same place without
+  calling the node. `RunEvent` keeps its shape, but code that lists the known suspend reasons must
+  accept this one. See
+  [ADR 0063](docs/adr/0063-a-host-node-stops-its-run-on-an-uncertain-call.md).
+
 ### Known differences
 
+- Over the C ABI, and so in the SDKs built on it, a host node cannot return `recoveryNeedsReview`:
+  its callback returns text only. It can still return an update or an error.
 - `recursionLimit` is checked differently in TypeScript and Rust. Rust reads it as a `u32`. Its
   `validate_graph` entry points (N-API `validateGraphJson`, Python `ailu.validate_graph`, C ABI
   `ailu_validate_graph_json`) fail to parse a definition with `-1`, `2.5` or `4294967296` (`2^32`),

@@ -1,0 +1,204 @@
+# ADR 0063 — A host node stops its run on an uncertain call
+
+**Status** — Proposed
+**Date** — 2026-12-22
+
+- Extends [0045](./0045-host-nodes-in-rust-and-sdk-parity.md) (host nodes, their effect key and
+  their replay journal) and [0009](./0009-durable-timers-and-external-signals.md) (`__suspend`).
+- Relies on [0061](./0061-protected-persistence.md) (protected persistence) and
+  [0044](./0044-cooperative-run-cancellation.md) (cancellation).
+- Implements the engine side of product ADR 0223, amendment 2.
+
+## Context
+
+A host node sends a message to a third party, then its worker dies before it records the result.
+The host resumes the run from its last checkpoint, so the node runs again with the same effect
+key. Under that key the host finds a call that started and has no result. The message may have
+left.
+
+A host node has two answers today. An update says that the node is done. An error spends the
+node's attempts, then fails the run. Neither fits: the run should stop there and wait for a person.
+
+Rust code can already suspend a run without finishing the node, with `NodeOutput::interrupt`. Host
+nodes have no access to it, and it leaves three gaps:
+
+- the state version moves when the run suspends. The effect key comes from that version, so the
+  resumed node gets another key;
+- a parent whose child run suspends always gives the reason `human-gate`;
+- the checkpoint does not say why the run waits.
+
+## Decision
+
+A host node can return a typed interruption. The run suspends with the reason
+`recovery_needs_review`, the node is not done, and the checkpoint names the call. A resume enters
+the node again with the same channels and the same effect key.
+
+```mermaid
+sequenceDiagram
+    participant Host
+    participant Engine
+    participant Node as Host node
+    participant API as Third party
+
+    Host->>Engine: start
+    Engine->>Host: checkpoint (version v), node_started
+    Engine->>Node: channels, effect key K (from version v)
+    Node->>Host: record under K that call 1 starts
+    Node->>API: call 1
+    Note over Host,API: The worker dies before the result is recorded.
+
+    Host->>Engine: resume the last checkpoint
+    Engine->>Host: run_resumed, checkpoint (version v), node_started
+    Engine->>Node: same channels, same K
+    Node-->>Engine: recoveryNeedsReview({ callNumber: 1 })
+    Engine->>Host: checkpoint (version v, reason, call), run_suspended
+    Note over Host: A person settles call 1. The host records the decision under K.
+
+    Host->>Engine: resume that checkpoint
+    Engine->>Host: run_resumed, checkpoint (version v), node_started
+    Engine->>Node: same channels, same K
+    Node-->>Engine: the channel update
+    Engine->>Host: node_completed, checkpoint (version v + 1)
+```
+
+### D1. A third answer, with a type of its own
+
+```ts
+return recoveryNeedsReview({ callNumber: 1 });
+```
+
+```python
+return ailu.recovery_needs_review(call_number=1)
+```
+
+`callNumber` is the host's own number for the call within this execution of the node: a whole
+number from 0 to 2^53 − 1. The only reason is `recovery_needs_review`. The engine refuses any
+other reason, field or number, and the node then fails as on any other error, retry policy
+included. An exception keeps its meaning.
+
+The interruption crosses the native seam as an object, `{ interrupt: "<JSON>" }`, where an update
+is text. In Rust it is `HostNodeReply::Interrupt`. The SDKs only recognise the instance that their
+own function built. A model's answer or a request body that a node relays is therefore an update
+like any other, whatever keys it holds. No update and no initial data can write `__suspend`: that
+channel belongs to the engine. An instance left inside an update fails the node, so the
+interruption cannot get lost.
+
+Only a host node can give this answer. An agent's tool cannot.
+
+### D2. The node is not done
+
+The engine writes one checkpoint and emits one `run_suspended`. It applies nothing of what the
+node returned, emits neither `node_completed` nor `node_failed`, follows no edge and spends no
+retry. The channels stay as the node read them.
+
+The state version does not move. The effect key is the SHA-256 of the run ID, the node ID and that
+version, so every resume gives the node the same key, however many times it interrupts the run. The
+next pass of a loop has another version, and so another key.
+
+### D3. The checkpoint names the call
+
+```json
+{
+  "__suspend": {
+    "reason": "recovery_needs_review",
+    "calls": [
+      {
+        "runId": "run_1",
+        "nodeId": "send",
+        "occurrence": 4,
+        "callNumber": 1,
+        "effectKey": "8f2c…"
+      }
+    ]
+  }
+}
+```
+
+`occurrence` is the state version when the node was entered. Two passes of a loop differ by it, and
+two calls of one execution differ by `callNumber`. `effectKey` is the key the node was given.
+
+`readSuspendMeta` and `read_suspend_meta` return this object. `explainRun` and `explain_run` list
+the calls and the next action.
+
+Two optional fields hold what the resume gives back, so that the node reads the same channels:
+
+- `inbox`: the inputs queued with `send`, which otherwise live in memory only. The one that the
+  node had taken goes back to the head of its queue.
+- `approvalIds`: the answered approvals that the node read in `__approvalIds`. A governed host
+  clears that channel when the run stops on something else than those approvals.
+
+### D4. The same write as any other suspension
+
+The suspension goes through `persist_boundary`. Under protected persistence it is one transition,
+with the checkpoint, the event and no gate. The shape of `run_suspended` does not change: `reason`
+was already a free string.
+
+### D5. The host decides when to resume
+
+The engine never resumes on its own, and it does not check that a person settled the call. On
+resume it removes `__suspend`, puts back what D3 set aside, and runs the node. The node reads the
+decision that the host recorded under the effect key. It returns an update, throws, or interrupts
+the run again.
+
+### D6. A replay stops at the same place
+
+A recorded run journals the interruption with its reference. A replay serves it from the journal,
+without calling the host: the same stop, the same channels, the same reference. Each resume records
+a segment of its own, from the checkpoint it started from.
+
+The journal entry holds `needsReview` with the reference, and an `error`. This version reads the
+first. An older engine only knows the second, so it replays a failed step and never a finished one.
+
+### D7. Subgraphs
+
+When a child run stops for this reason, every parent suspends with the same reason and carries the
+child's `calls`, at any depth. The references keep the child's run ID. The parent's own version
+moves, as it does whenever a child suspends.
+
+In a `mapSubgraph`, one uncertain item names the reason of the parent, even when another item waits
+at a gate. `calls` lists every uncertain item. The next resume enters all the items that are not
+finished. A governed resume is refused while the approval of a gate is pending. Without an approval
+engine, the resume also passes the gate, as it does today.
+
+A child that waits on anything else still gives its parents the reason `human-gate`.
+
+### D8. Parallel branches
+
+A parallel branch cannot suspend a run, and this record does not change that. An interruption there
+fails the run with the existing error, `… a parallel branch cannot suspend`. Make the call from a
+node outside the fan-out, or from an item of a `mapSubgraph`.
+
+## Older engines
+
+Checked with the published 3.0.0 engine:
+
+| 3.0.0 reads | What it does |
+| --- | --- |
+| a checkpoint that this version wrote at such a stop | It resumes the run and enters the node with the same effect key. It loses the `inbox` and `approvalIds` that the checkpoint set aside. |
+| a journal that holds an interruption | The replay ends with a failed run. |
+| an interruption from a newer SDK | The node fails, because 3.0.0 expects text. |
+
+This version reads the checkpoints and journals of 3.0.0 as before.
+
+## Options considered
+
+- **A reserved key in the update**, like `__sleepUntil`. Data that a node relays could hold the key,
+  and an older engine would apply the update and finish the node.
+- **A typed exception.** An error crosses the seam as text, so the engine would have to find its
+  meaning in a message. An exception would then no longer always mean a failed attempt.
+- **Move the version as `NodeOutput::interrupt` does, and store the first key for the resume.** The
+  key would come from two places, and an older engine would compute another one and send again.
+
+## Limits
+
+- The host must record a call under the effect key before it makes it. Otherwise nothing tells the
+  resumed node that a call started.
+- A resumed run that is cancelled before its first step moves to the next state version (ADR 0044).
+  If the host resumes that cancelled run later, the node gets another effect key. The checkpoint of
+  the stop still names the first one.
+- When a loop goes back to a subgraph node in another process, the child run starts over with the
+  same run ID. The second pass then has the effect keys and the references of the first, so a host
+  can take its call for one it already made. 3.0.0 does the same.
+- After a resume, the inputs of `inbox` live in memory again. If the worker dies before the nodes
+  they are for have finished, they are lost, like any input queued with `send`.
+- The callbacks of the C ABI return text only, so a host over the C ABI cannot give this answer yet.

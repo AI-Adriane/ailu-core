@@ -183,10 +183,13 @@ made by the engine.
 A step can suspend the run until a date or an external event: return
 `ailu.sleep_until(wake_at, update)` or `ailu.wait_for_signal(name, wake_at=..., update=...)`, read
 why a run waits with `ailu.read_suspend_meta(state)`, and a delivered payload with
-`ailu.read_signal(state_or_node, name)`. `stream_tokens=True` on `run_catalog_graph` (or
-`GraphRunner.run`) sends agents' replies to `on_event` as `token_delta` events.
-`ailu.llm_complete(input, provider=... or tier=...)` calls a model once through the engine's
-gateway (the TypeScript `model.invoke()`).
+`ailu.read_signal(state_or_node, name)`. A step that does not know whether a call it made went
+through returns `ailu.recovery_needs_review(call_number=...)`: the run stops until you resume it,
+and the step then runs again with the same channels and the same effect key.
+
+`stream_tokens=True` on `run_catalog_graph` (or `GraphRunner.run`) sends agents' replies to
+`on_event` as `token_delta` events. `ailu.llm_complete(input, provider=... or tier=...)` calls a
+model once through the engine's gateway (the TypeScript `model.invoke()`).
 
 ### Graph builder
 

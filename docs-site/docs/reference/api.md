@@ -74,7 +74,8 @@ Everything on this page is exported by `@ailu-ai/graph-sdk`. Types are in the pa
 | `replayCatalogGraph(definition, entryState, id, replayJournal)` | Re-runs a recorded run without calling a model. |
 
 Options: `initialData`, `runId`, `approvalEngine`, `tools` (`[{ name, execute }]`), `nodes`
-(`[{ id, execute }]`, where `execute({ nodeId, channels, effectKey })` returns the update),
+(`[{ id, execute }]`, where `execute({ nodeId, channels, effectKey })` returns the update, or
+`recoveryNeedsReview(...)`),
 `approvedTools` (resume only: `[{ name, requestedBy, resolvedBy }]`), `signal` (an `AbortSignal`),
 `checkpointer` (`{ save(checkpoint) }`: keeps every checkpoint before the run goes on, see
 [Keep each checkpoint](../guides/long-running.md#keep-each-checkpoint)), `onEvent`, `providerKeys`,
@@ -99,6 +100,7 @@ graph runs the same [from Python](../guides/python.md#run-a-saved-graph).
 | `InMemoryToolRegistry` | Holds tools: `register(definition, handler)`. |
 | `writeTodosTool` | The built-in planning tool: `register(writeTodosTool.definition, writeTodosTool.handler)`. |
 | `waitForSignal(name, { wakeAt? })`, `sleepUntil(date)` | Node return values that suspend the run. |
+| `recoveryNeedsReview({ callNumber })` | Node return value that stops the run on a call that may or may not have gone through. See [Stop on a call you are not sure of](../guides/long-running.md#stop-on-a-call-you-are-not-sure-of). |
 | `readSignal(state, name)`, `readSuspendMeta(state)` | Read a delivered signal, or why a run is suspended. |
 | `council({ members, reviewers?, chair, humanGate? })` | A council graph, for `runCatalogGraph`. |
 | `components` | The [built-in components](./components.md). |
