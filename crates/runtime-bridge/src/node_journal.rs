@@ -53,17 +53,31 @@ pub struct NodeResultWire {
     /// The channel update the host returned — present when the step succeeded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update: Option<Value>,
-    /// The call the step was unsure of, replayed as the same stop on the same call (ADR 0063).
-    /// Written with an `error`, so an older engine replays a failure, not a finished step.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub needs_review: Option<CallReference>,
     /// The host's error — present when the step failed (replayed as the same failure).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
 impl NodeResultWire {
-    /// The entry of one execution.
+    fn outcome(self) -> Result<Value, String> {
+        match self.error {
+            Some(error) => Err(error),
+            None => Ok(self.update.unwrap_or(Value::Null)),
+        }
+    }
+}
+
+/// Keep the public result literal intact. The journal adds an optional sibling to its fields.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RecordedNode {
+    #[serde(flatten)]
+    pub result: NodeResultWire,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    needs_review: Option<CallReference>,
+}
+
+impl RecordedNode {
     pub fn new(node_id: &str, input_hash: String, outcome: &Result<NodeAnswer, String>) -> Self {
         let (update, needs_review, error) = match outcome {
             Ok(NodeAnswer::Update(update)) => (Some(update.clone()), None, None),
@@ -74,21 +88,20 @@ impl NodeResultWire {
             Err(error) => (None, None, Some(error.clone())),
         };
         Self {
-            node_id: node_id.to_owned(),
-            input_hash,
-            update,
+            result: NodeResultWire {
+                node_id: node_id.to_owned(),
+                input_hash,
+                update,
+                error,
+            },
             needs_review,
-            error,
         }
     }
 
-    /// What the execution came to.
-    fn outcome(&self) -> Result<NodeAnswer, String> {
-        match (&self.needs_review, &self.error, &self.update) {
-            (Some(call), _, _) => Ok(NodeAnswer::NeedsReview(call.clone())),
-            (None, Some(error), _) => Err(error.clone()),
-            (None, None, Some(update)) => Ok(NodeAnswer::Update(update.clone())),
-            (None, None, None) => Ok(NodeAnswer::Update(Value::Null)),
+    pub fn outcome(self) -> Result<NodeAnswer, String> {
+        match self.needs_review {
+            Some(call) => Ok(NodeAnswer::NeedsReview(call)),
+            None => self.result.outcome().map(NodeAnswer::Update),
         }
     }
 }
@@ -109,23 +122,30 @@ pub fn effect_key(run_id: &str, node_id: &str, version: u64) -> String {
 
 /// What the log says a replayed host node should do.
 pub enum NodeReplayOutcome {
-    /// Serve this recorded answer (or recorded failure).
-    Serve(Result<NodeAnswer, String>),
+    /// Serve this recorded update (or recorded failure).
+    Serve(Result<Value, String>),
     /// No unconsumed entry matches `(nodeId, inputHash)` — the replay diverged.
     Mismatch(String),
 }
 
 /// The replay-side log: recorded entries consumed once, matched by `(nodeId, inputHash)`.
 pub struct NodeReplayLog {
-    entries: Mutex<Vec<(NodeResultWire, bool)>>,
+    entries: Mutex<Vec<Option<RecordedNode>>>,
     /// The first divergence met, if any: the bridge refuses the replay with it once the run ends.
     divergence: Mutex<Option<String>>,
 }
 
 impl NodeReplayLog {
     pub fn new(entries: Vec<NodeResultWire>) -> Self {
+        Self::from_recording(entries.into_iter().map(|result| RecordedNode {
+            result,
+            needs_review: None,
+        }))
+    }
+
+    pub(crate) fn from_recording(entries: impl IntoIterator<Item = RecordedNode>) -> Self {
         Self {
-            entries: Mutex::new(entries.into_iter().map(|entry| (entry, false)).collect()),
+            entries: Mutex::new(entries.into_iter().map(Some).collect()),
             divergence: Mutex::new(None),
         }
     }
@@ -133,12 +153,24 @@ impl NodeReplayLog {
     /// Take the first unconsumed entry matching `(node_id, hash(channels))`. A miss is recorded
     /// as the replay's divergence.
     pub fn take_matching(&self, node_id: &str, channels: &Value) -> NodeReplayOutcome {
+        match self.take_recorded(node_id, channels) {
+            Ok(entry) => NodeReplayOutcome::Serve(entry.result.outcome()),
+            Err(message) => NodeReplayOutcome::Mismatch(message),
+        }
+    }
+
+    pub(crate) fn take_recorded(
+        &self,
+        node_id: &str,
+        channels: &Value,
+    ) -> Result<RecordedNode, String> {
         let input_hash = hash_node_input(channels);
         let mut entries = self.entries.lock().expect("node replay mutex poisoned");
-        for (entry, consumed) in entries.iter_mut() {
-            if !*consumed && entry.node_id == node_id && entry.input_hash == input_hash {
-                *consumed = true;
-                return NodeReplayOutcome::Serve(entry.outcome());
+        for slot in entries.iter_mut() {
+            if let Some(entry) = slot.take_if(|entry| {
+                entry.result.node_id == node_id && entry.result.input_hash == input_hash
+            }) {
+                return Ok(entry);
             }
         }
         let message = format!(
@@ -148,7 +180,7 @@ impl NodeReplayLog {
         if divergence.is_none() {
             *divergence = Some(message.clone());
         }
-        NodeReplayOutcome::Mismatch(message)
+        Err(message)
     }
 
     /// The first divergence this replay met, if any.

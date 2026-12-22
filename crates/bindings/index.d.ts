@@ -105,7 +105,7 @@ export interface HostNodeInterrupt {
  *
  * - `onNode(payloadJson)`: `payloadJson` is either
  *   `{ kind: "node", nodeId, input, state }` (a custom JS node handler — return the
- *   channel-update JSON, or a `Promise` resolving to it, or to a {@link HostNodeInterrupt}) or
+ *   channel-update JSON, or a `Promise` resolving to it) or
  *   `{ kind: "tool", name, input }` (a JS tool `execute` fn — return the tool-result
  *   JSON, or a `Promise` resolving to it).
  * - `onCondition(payloadJson)`: `payloadJson` is `{ name, state }`; return a boolean,
@@ -113,9 +113,7 @@ export interface HostNodeInterrupt {
  * - `onEvent(payloadJson)`: `payloadJson` is a serialized `RunEvent`; return nothing
  *   (fire-and-forget).
  */
-export type EngineNodeCallback = (
-  payloadJson: string
-) => string | Promise<string | HostNodeInterrupt>;
+export type EngineNodeCallback = (payloadJson: string) => string | Promise<string>;
 export type EngineConditionCallback = (
   payloadJson: string
 ) => boolean | string | Promise<boolean | string>;
@@ -124,7 +122,7 @@ export type EngineEventCallback = (payloadJson: string) => void;
 /** Start with the protected transition protocol and return its structured JSON result. */
 export function engineRunProtected(
   specJson: string,
-  onNode: (payloadJson: string) => Promise<string | HostNodeInterrupt>,
+  onNode: (payloadJson: string) => Promise<string>,
   onCondition: (payloadJson: string) => Promise<string>,
   onEvent: (payloadJson: string) => void,
   onTransition: (proposalJson: string) => Promise<string>,
@@ -134,7 +132,7 @@ export function engineRunProtected(
 /** Resume with the protected transition protocol and return its structured JSON result. */
 export function engineResumeProtected(
   specJson: string,
-  onNode: (payloadJson: string) => Promise<string | HostNodeInterrupt>,
+  onNode: (payloadJson: string) => Promise<string>,
   onCondition: (payloadJson: string) => Promise<string>,
   onEvent: (payloadJson: string) => void,
   onTransition: (proposalJson: string) => Promise<string>,

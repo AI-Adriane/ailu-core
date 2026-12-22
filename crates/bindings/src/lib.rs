@@ -358,7 +358,7 @@ pub fn engine_cosine_similarity(a_json: String, b_json: String) -> napi::Result<
 /// Resolves to a JSON [`ailu_runtime_bridge::spec::RunOutcome`] (final state + any pending
 /// approvals + the serialized state needed for `engine_approve_and_resume`).
 #[napi(
-    ts_args_type = "specJson: string, onNode: (payloadJson: string) => string | Promise<string | HostNodeInterrupt>, onCondition: (payloadJson: string) => boolean | string | Promise<boolean | string>, onEvent: (payloadJson: string) => void, isCancelled?: (payloadJson: string) => boolean | string | Promise<boolean | string>, onCheckpoint?: (checkpointJson: string) => string | Promise<string>",
+    ts_args_type = "specJson: string, onNode: (payloadJson: string) => string | Promise<string>, onCondition: (payloadJson: string) => boolean | string | Promise<boolean | string>, onEvent: (payloadJson: string) => void, isCancelled?: (payloadJson: string) => boolean | string | Promise<boolean | string>, onCheckpoint?: (checkpointJson: string) => string | Promise<string>",
     ts_return_type = "Promise<string>"
 )]
 pub async fn engine_run(
@@ -384,7 +384,7 @@ pub async fn engine_run(
 /// Resume a previously suspended run from its serialized state (carried in
 /// `spec_json.state`). Same callbacks as [`engine_run`].
 #[napi(
-    ts_args_type = "specJson: string, onNode: (payloadJson: string) => string | Promise<string | HostNodeInterrupt>, onCondition: (payloadJson: string) => boolean | string | Promise<boolean | string>, onEvent: (payloadJson: string) => void, isCancelled?: (payloadJson: string) => boolean | string | Promise<boolean | string>, onCheckpoint?: (checkpointJson: string) => string | Promise<string>",
+    ts_args_type = "specJson: string, onNode: (payloadJson: string) => string | Promise<string>, onCondition: (payloadJson: string) => boolean | string | Promise<boolean | string>, onEvent: (payloadJson: string) => void, isCancelled?: (payloadJson: string) => boolean | string | Promise<boolean | string>, onCheckpoint?: (checkpointJson: string) => string | Promise<string>",
     ts_return_type = "Promise<string>"
 )]
 pub async fn engine_resume(
@@ -409,7 +409,7 @@ pub async fn engine_resume(
 
 /// Start a catalog run with the awaited protected transaction callback (ADR 0061).
 #[napi(
-    ts_args_type = "specJson: string, onNode: (payloadJson: string) => Promise<string | HostNodeInterrupt>, onCondition: (payloadJson: string) => Promise<string>, onEvent: (payloadJson: string) => void, onTransition: (proposalJson: string) => Promise<string>, isCancelled?: () => Promise<string>",
+    ts_args_type = "specJson: string, onNode: (payloadJson: string) => Promise<string>, onCondition: (payloadJson: string) => Promise<string>, onEvent: (payloadJson: string) => void, onTransition: (proposalJson: string) => Promise<string>, isCancelled?: () => Promise<string>",
     ts_return_type = "Promise<string>"
 )]
 pub async fn engine_run_protected(
@@ -427,7 +427,7 @@ pub async fn engine_run_protected(
 
 /// Resume a catalog run with the awaited protected transaction callback (ADR 0061).
 #[napi(
-    ts_args_type = "specJson: string, onNode: (payloadJson: string) => Promise<string | HostNodeInterrupt>, onCondition: (payloadJson: string) => Promise<string>, onEvent: (payloadJson: string) => void, onTransition: (proposalJson: string) => Promise<string>, isCancelled?: () => Promise<string>",
+    ts_args_type = "specJson: string, onNode: (payloadJson: string) => Promise<string>, onCondition: (payloadJson: string) => Promise<string>, onEvent: (payloadJson: string) => void, onTransition: (proposalJson: string) => Promise<string>, isCancelled?: () => Promise<string>",
     ts_return_type = "Promise<string>"
 )]
 pub async fn engine_resume_protected(
@@ -455,7 +455,7 @@ async fn protected_outcome(spec_json: String, callbacks: NapiCallbacks, entry: E
 /// the resumed state's `__approvedTools` channel, then resume. Same callbacks as
 /// [`engine_run`].
 #[napi(
-    ts_args_type = "specJson: string, onNode: (payloadJson: string) => string | Promise<string | HostNodeInterrupt>, onCondition: (payloadJson: string) => boolean | string | Promise<boolean | string>, onEvent: (payloadJson: string) => void, isCancelled?: (payloadJson: string) => boolean | string | Promise<boolean | string>, onCheckpoint?: (checkpointJson: string) => string | Promise<string>",
+    ts_args_type = "specJson: string, onNode: (payloadJson: string) => string | Promise<string>, onCondition: (payloadJson: string) => boolean | string | Promise<boolean | string>, onEvent: (payloadJson: string) => void, isCancelled?: (payloadJson: string) => boolean | string | Promise<boolean | string>, onCheckpoint?: (checkpointJson: string) => string | Promise<string>",
     ts_return_type = "Promise<string>"
 )]
 pub async fn engine_approve_and_resume(
@@ -484,7 +484,7 @@ pub async fn engine_approve_and_resume(
 /// node. `specJson.state` carries the serialized suspended `GraphState`; callbacks are
 /// the same as [`engine_run`].
 #[napi(
-    ts_args_type = "specJson: string, signalName: string, payloadJson: string, onNode: (payloadJson: string) => string | Promise<string | HostNodeInterrupt>, onCondition: (payloadJson: string) => boolean | string | Promise<boolean | string>, onEvent: (payloadJson: string) => void, isCancelled?: (payloadJson: string) => boolean | string | Promise<boolean | string>, onCheckpoint?: (checkpointJson: string) => string | Promise<string>",
+    ts_args_type = "specJson: string, signalName: string, payloadJson: string, onNode: (payloadJson: string) => string | Promise<string>, onCondition: (payloadJson: string) => boolean | string | Promise<boolean | string>, onEvent: (payloadJson: string) => void, isCancelled?: (payloadJson: string) => boolean | string | Promise<boolean | string>, onCheckpoint?: (checkpointJson: string) => string | Promise<string>",
     ts_return_type = "Promise<string>"
 )]
 // The napi signature mirrors the JS call, positional: the signal, its payload, then the host's
@@ -527,7 +527,7 @@ pub async fn engine_signal(
 /// Returns the replayed run's `RunOutcome` JSON (a forked, read-only re-derivation). The
 /// caller compares the replayed governance decisions to the attested chain (verify-replay).
 #[napi(
-    ts_args_type = "specJson: string, checkpointId: string, onNode: (payloadJson: string) => string | Promise<string | HostNodeInterrupt>, onCondition: (payloadJson: string) => boolean | string | Promise<boolean | string>, onEvent: (payloadJson: string) => void",
+    ts_args_type = "specJson: string, checkpointId: string, onNode: (payloadJson: string) => string | Promise<string>, onCondition: (payloadJson: string) => boolean | string | Promise<boolean | string>, onEvent: (payloadJson: string) => void",
     ts_return_type = "Promise<string>"
 )]
 pub async fn engine_replay(

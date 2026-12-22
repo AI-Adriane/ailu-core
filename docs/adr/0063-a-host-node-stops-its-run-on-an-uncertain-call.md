@@ -7,7 +7,6 @@
   their replay journal) and [0009](./0009-durable-timers-and-external-signals.md) (`__suspend`).
 - Relies on [0061](./0061-protected-persistence.md) (protected persistence) and
   [0044](./0044-cooperative-run-cancellation.md) (cancellation).
-- Implements the engine side of product ADR 0223, amendment 2.
 
 ## Context
 
@@ -83,7 +82,13 @@ like any other, whatever keys it holds. No update and no initial data can write 
 channel belongs to the engine. An instance left inside an update fails the node, so the
 interruption cannot get lost.
 
-Only a host node can give this answer. An agent's tool cannot.
+The TypeScript helper returns an opaque record that fits the existing handler types. Only a host
+node can give this answer. An agent's tool cannot.
+
+After validation, the bridge calls `NodeOutput::needs_review(call)`. It puts the reference in
+`Interrupt.patch["__suspend"]`, a key the engine already discards from patches. The engine reads
+it only there and only for `recovery_needs_review`. With the reason alone, an ordinary interrupt
+still applies its patch and advances the state version.
 
 ### D2. The node is not done
 
@@ -188,6 +193,9 @@ This version reads the checkpoints and journals of 3.0.0 as before.
 
 ## Options considered
 
+- **Add a field to `NodeOutput` or `Interrupt`.** Existing Rust struct literals would stop compiling.
+  Widening the TypeScript return type would also make callers narrow the result of `execute`
+  before reading an update.
 - **A reserved key in the update**, like `__sleepUntil`. Data that a node relays could hold the key,
   and an older engine would apply the update and finish the node.
 - **A typed exception.** An error crosses the seam as text, so the engine would have to find its

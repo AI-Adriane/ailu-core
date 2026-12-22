@@ -25,7 +25,7 @@ import {
   type RustMapAgentConfig
 } from "./agent-node.js";
 import type { RustComponentConfig } from "./components.js";
-import { RecoveryNeedsReview } from "./durable.js";
+import { ReviewRequest } from "./durable.js";
 import {
   rustEngineAvailable,
   tryCreateRustRunner,
@@ -739,13 +739,13 @@ const messageDeltas = (message: unknown, nodeId: NodeId): StreamEvent[] => {
  * (`{ goto, update? }`) contributes only its `update` map: the engine routes by the
  * graph's edges, so an in-handler `goto` is ignored (use a conditional edge). `null` /
  * primitives yield an empty update, matching Rust's tolerant `parse_update`. An interruption
- * ({@link RecoveryNeedsReview}) passes through as it is.
+ * ({@link ReviewRequest}) passes through as it is.
  */
-const toUpdateObject = (value: unknown): Record<string, unknown> | RecoveryNeedsReview => {
+const toUpdateObject = (value: unknown): Record<string, unknown> => {
   if (value === null || typeof value !== "object") {
     return {};
   }
-  if (value instanceof RecoveryNeedsReview) {
+  if (value instanceof ReviewRequest) {
     return value;
   }
   const maybeCommand = value as { goto?: unknown; update?: unknown };

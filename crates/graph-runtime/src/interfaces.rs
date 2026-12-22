@@ -71,11 +71,6 @@ pub struct NodeOutput {
     /// signal-or-timeout (whichever resume fires first; downstream inspects which channel
     /// was populated).
     pub wait_for_signal: Option<String>,
-    /// The node does not know whether this call took effect (ADR 0063). The run suspends with
-    /// [`RECOVERY_NEEDS_REVIEW`](crate::RECOVERY_NEEDS_REVIEW) and nothing else of this output is
-    /// applied: the node is not done. Unlike [`Interrupt`], the state version does not move, so a
-    /// resume enters the node as the same occurrence, with the same channels.
-    pub needs_review: Option<CallReference>,
 }
 
 impl NodeOutput {
@@ -100,10 +95,20 @@ impl NodeOutput {
 
     /// An output that stops the run until a person has settled `call` (ADR 0063).
     pub fn needs_review(call: CallReference) -> Self {
-        NodeOutput {
-            needs_review: Some(call),
-            ..NodeOutput::default()
+        Self::interrupt(
+            crate::RECOVERY_NEEDS_REVIEW,
+            BTreeMap::from([(crate::SUSPEND_META_KEY.to_owned(), serde_json::json!(call))]),
+        )
+    }
+
+    /// The reason alone is a regular interrupt. Only the interrupt patch can carry a call.
+    pub(crate) fn take_review_call(&mut self) -> Option<CallReference> {
+        let interrupt = self.interrupt.as_mut()?;
+        if interrupt.reason != crate::RECOVERY_NEEDS_REVIEW {
+            return None;
         }
+        let call = interrupt.patch.remove(crate::SUSPEND_META_KEY)?;
+        serde_json::from_value(call).ok()
     }
 
     /// An output signalling that this attempt failed with `reason`. Its update is

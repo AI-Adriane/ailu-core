@@ -46,7 +46,6 @@ import type {
   SkillRecord
 } from "./agent-node.js";
 import { APPROVAL_IDS_CHANNEL } from "./agent-node.js";
-import type { RecoveryNeedsReview } from "./durable.js";
 
 import {
   engineApprovalPlan,
@@ -172,12 +171,7 @@ export type HostNodeInput = {
 export type HostNodeBinding = {
   /** The node's id, in the graph or one of its subgraphs. */
   id: string;
-  execute: (
-    input: HostNodeInput
-  ) =>
-    | Promise<Record<string, unknown> | RecoveryNeedsReview>
-    | Record<string, unknown>
-    | RecoveryNeedsReview;
+  execute: (input: HostNodeInput) => Promise<Record<string, unknown>> | Record<string, unknown>;
 };
 
 /** Outcome of a catalog-graph run: the terminal/suspended state and a flat status. */

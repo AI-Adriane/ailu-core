@@ -80,11 +80,19 @@ export const waitForSignal = (
   ...(options.wakeAt === undefined ? {} : { [SLEEP_UNTIL_KEY]: options.wakeAt })
 });
 
+declare const reviewBrand: unique symbol;
+
 /**
- * What {@link recoveryNeedsReview} builds. The SDK recognises the instance, so no JSON that a node
- * relays (a model's answer, a request body) can stop a run.
+ * An opaque record that fits existing handler types. Only the instance built by
+ * {@link recoveryNeedsReview} can stop a run. Relayed JSON remains a channel update.
  */
-export class RecoveryNeedsReview {
+export type RecoveryNeedsReview = Record<string, unknown> & { readonly [reviewBrand]: true };
+
+// Only the SDK sees these members. Neither name can conflict with a user's typed channels.
+export class ReviewRequest implements RecoveryNeedsReview {
+  readonly [channel: string]: unknown;
+  declare readonly [reviewBrand]: true;
+
   public constructor(public readonly callNumber: number) {}
 
   /** It is not channel data: inside an update or a tool result, it fails the node. */
@@ -105,7 +113,7 @@ export class RecoveryNeedsReview {
  * calls apart. A parallel branch cannot suspend a run: there, this fails the node.
  */
 export const recoveryNeedsReview = ({ callNumber }: { callNumber: number }): RecoveryNeedsReview =>
-  new RecoveryNeedsReview(callNumber);
+  new ReviewRequest(callNumber);
 
 /**
  * Read the suspend metadata off a (suspended) run state — the control-plane scheduler

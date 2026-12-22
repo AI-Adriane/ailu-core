@@ -17,11 +17,6 @@ All notable changes to the Ailu engine are documented here. The project follows
   accept this one. See
   [ADR 0063](docs/adr/0063-a-host-node-stops-its-run-on-an-uncertain-call.md).
 
-### Rust source compatibility
-
-- `NodeOutput` (`ailu-graph-runtime`) gains `needs_review`. A struct literal that lists every field
-  no longer compiles without it: add the field, or end the literal with `..Default::default()`.
-
 ### Fixed
 
 - `ailu-okf` now handles empty frontmatter like the TypeScript parser.

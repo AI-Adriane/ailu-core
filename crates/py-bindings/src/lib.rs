@@ -42,7 +42,9 @@ pub mod runner;
 mod py {
     use crate::core;
     use crate::model;
-    use crate::runner::{self, CancelFn, CheckpointFn, ConditionFn, EventFn, HostFns, NodeFn};
+    use crate::runner::{
+        self, CancelFn, CheckpointFn, ConditionFn, EventFn, HostFns, PythonHost, PythonNodeFn,
+    };
     use ailu_runtime_bridge::{Entry, HostNodeReply};
     use pyo3::exceptions::PyValueError;
     use pyo3::prelude::*;
@@ -77,18 +79,19 @@ mod py {
         on_event: Option<Py<PyAny>>,
         is_cancelled: Option<Py<PyAny>>,
         on_checkpoint: Option<Py<PyAny>>,
-    ) -> HostFns {
-        HostFns {
-            on_node: on_node.map(|callable| -> NodeFn {
-                Box::new(move |payload| {
-                    Python::attach(|py| {
-                        callable
-                            .call1(py, (payload,))
-                            .and_then(|result| node_reply(result.bind(py)))
-                            .map_err(|error| error.to_string())
-                    })
+    ) -> PythonHost {
+        let on_node = on_node.map(|callable| -> PythonNodeFn {
+            Box::new(move |payload| {
+                Python::attach(|py| {
+                    callable
+                        .call1(py, (payload,))
+                        .and_then(|result| node_reply(result.bind(py)))
+                        .map_err(|error| error.to_string())
                 })
-            }),
+            })
+        });
+        let callbacks = HostFns {
+            on_node: None,
             on_condition: on_condition.map(|callable| -> ConditionFn {
                 Box::new(move |payload| {
                     Python::attach(|py| {
@@ -135,12 +138,18 @@ mod py {
                     })
                 })
             }),
-        }
+        };
+        PythonHost { on_node, callbacks }
     }
 
     /// Run `entry` over `spec_json` with the GIL released; callbacks take it back.
-    fn drive(py: Python<'_>, spec_json: String, host: HostFns, entry: Entry) -> PyResult<String> {
-        to_py(py.detach(move || runner::run(&spec_json, host, entry)))
+    fn drive(
+        py: Python<'_>,
+        spec_json: String,
+        host: PythonHost,
+        entry: Entry,
+    ) -> PyResult<String> {
+        to_py(py.detach(move || runner::run_with_callbacks(&spec_json, host, entry)))
     }
 
     /// Start a run of an `EngineSpec` (JSON string). Returns the `RunOutcome` JSON.

@@ -1384,7 +1384,7 @@ impl GraphRuntime {
         let injected = self.consume_injected_input(&state.run_id, &node_id);
 
         let mut attempt: u32 = 1;
-        let output = loop {
+        let mut output = loop {
             // Build the handler future, releasing the registry borrow before awaiting.
             let future = {
                 let handler = self
@@ -1467,7 +1467,7 @@ impl GraphRuntime {
         // ADR 0063: the node does not know whether a call it made took effect. It is not done, so
         // nothing it returned is applied, and the version does not move: the resume enters it as
         // the same occurrence, with the same channels, queued input and effect key.
-        if let Some(call) = output.needs_review {
+        if let Some(call) = output.take_review_call() {
             if let Some(input) = injected {
                 self.requeue(
                     &state.run_id,
@@ -1486,7 +1486,6 @@ impl GraphRuntime {
         }
 
         // A node's update / interrupt patch never writes engine-owned channels.
-        let mut output = output;
         output.update = without_engine_owned(output.update);
         if let Some(interrupt) = output.interrupt.as_mut() {
             interrupt.patch = without_engine_owned(std::mem::take(&mut interrupt.patch));
@@ -1640,7 +1639,6 @@ impl GraphRuntime {
                 }
                 let branch = &outputs[index];
                 if branch.interrupt.is_some()
-                    || branch.needs_review.is_some()
                     || branch.sleep_until.is_some()
                     || branch.wait_for_signal.is_some()
                 {

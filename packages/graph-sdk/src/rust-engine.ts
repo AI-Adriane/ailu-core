@@ -21,7 +21,7 @@ import type {
   SkillRecord
 } from "./agent-node.js";
 import type { RustComponentConfig } from "./components.js";
-import { RECOVERY_NEEDS_REVIEW, RecoveryNeedsReview } from "./durable.js";
+import { RECOVERY_NEEDS_REVIEW, ReviewRequest } from "./durable.js";
 import type { ChannelValues, TypedGraphState } from "./typed.js";
 
 import {
@@ -57,7 +57,9 @@ import {
  * SDK's genuinely-async TS node handlers and tool `execute` fns round-trip through
  * Rust without aborting the process. `on_event` stays fire-and-forget.
  */
-export type EngineNodeCallback = (payloadJson: string) => Promise<string | { interrupt: string }>;
+export type EngineNodeCallback = (payloadJson: string) => Promise<string>;
+// The native adapter alone handles the interruption envelope (ADR 0063).
+type NativeNodeCallback = (payloadJson: string) => Promise<string | { interrupt: string }>;
 export type EngineConditionCallback = (payloadJson: string) => Promise<string>;
 export type EngineEventCallback = (payloadJson: string) => void;
 /**
@@ -75,7 +77,7 @@ export type EngineCheckpointCallback = (checkpointJson: string) => Promise<strin
 
 type ProtectedEngineEntry = (
   specJson: string,
-  onNode: EngineNodeCallback,
+  onNode: NativeNodeCallback,
   onCondition: EngineConditionCallback,
   onEvent: EngineEventCallback,
   onTransition: (proposalJson: string) => Promise<string>,
@@ -87,7 +89,7 @@ type NativeEngine = {
   engineResumeProtected?: ProtectedEngineEntry;
   engineRun(
     specJson: string,
-    onNode: EngineNodeCallback,
+    onNode: NativeNodeCallback,
     onCondition: EngineConditionCallback,
     onEvent: EngineEventCallback,
     isCancelled?: EngineCancelCallback,
@@ -95,7 +97,7 @@ type NativeEngine = {
   ): Promise<string>;
   engineResume(
     specJson: string,
-    onNode: EngineNodeCallback,
+    onNode: NativeNodeCallback,
     onCondition: EngineConditionCallback,
     onEvent: EngineEventCallback,
     isCancelled?: EngineCancelCallback,
@@ -103,7 +105,7 @@ type NativeEngine = {
   ): Promise<string>;
   engineApproveAndResume(
     specJson: string,
-    onNode: EngineNodeCallback,
+    onNode: NativeNodeCallback,
     onCondition: EngineConditionCallback,
     onEvent: EngineEventCallback,
     isCancelled?: EngineCancelCallback,
@@ -113,7 +115,7 @@ type NativeEngine = {
     specJson: string,
     signalName: string,
     payloadJson: string,
-    onNode: EngineNodeCallback,
+    onNode: NativeNodeCallback,
     onCondition: EngineConditionCallback,
     onEvent: EngineEventCallback,
     isCancelled?: EngineCancelCallback,
@@ -127,7 +129,7 @@ type NativeEngine = {
   engineReplay?(
     specJson: string,
     checkpointId: string,
-    onNode: EngineNodeCallback,
+    onNode: NativeNodeCallback,
     onCondition: EngineConditionCallback,
     onEvent: EngineEventCallback
   ): Promise<string>;
@@ -405,12 +407,12 @@ export const engineVerifyReplayDecisions = (attested: unknown, replayed: unknown
  * state, resolve to the channel update. The SDK adapts its async `NodeHandler` into
  * this directly — the Rust seam awaits the returned promise (Phase F), so a handler
  * that does real async work (I/O, an LLM call) round-trips faithfully. It may resolve to
- * a {@link RecoveryNeedsReview} instead, which stops the run (ADR 0063).
+ * a {@link ReviewRequest} instead, which stops the run (ADR 0063).
  */
 export type AsyncNodeFn<TState extends ChannelValues> = (
   state: TypedGraphState<TState>,
   context: HostNodeContext
-) => Promise<Record<string, unknown> | RecoveryNeedsReview>;
+) => Promise<Record<string, unknown>>;
 
 /**
  * What the engine says about one execution of a host node, besides its channels (ADR 0045 D1).
@@ -779,7 +781,7 @@ export class RustGraphRunner<TState extends ChannelValues> {
    * async work round-trips faithfully. A missing fn resolves to `"{}"` (an empty
    * update) rather than rejecting, matching the Rust side's tolerant `parse_update`.
    */
-  private readonly onNode: EngineNodeCallback = async (payloadJson) => {
+  private readonly onNode: NativeNodeCallback = async (payloadJson) => {
     const payload = JSON.parse(payloadJson) as NodePayload;
     if (payload.kind === "node") {
       const fn = this.parts.nodeFns.get(payload.nodeId);
@@ -790,7 +792,7 @@ export class RustGraphRunner<TState extends ChannelValues> {
         nodeId: payload.nodeId,
         effectKey: payload.effectKey
       });
-      if (result instanceof RecoveryNeedsReview) {
+      if (result instanceof ReviewRequest) {
         const { callNumber } = result;
         return { interrupt: JSON.stringify({ reason: RECOVERY_NEEDS_REVIEW, callNumber }) };
       }

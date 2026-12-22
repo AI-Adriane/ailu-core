@@ -56,9 +56,7 @@ pub mod tool_journal;
 pub mod vectors;
 
 use crate::api_key_env::{resolve_api_key_env_from_process, ApiKeyEnvError};
-use crate::node_journal::{
-    effect_key, hash_node_input, NodeAnswer, NodeReplayLog, NodeReplayOutcome, NodeResultWire,
-};
+use crate::node_journal::{effect_key, hash_node_input, NodeAnswer, NodeReplayLog, RecordedNode};
 use crate::protected_persistence::{protocol, PersistenceSpec, ProtectedSink};
 use crate::spec::{AgentSpec, ApprovedTool, EngineSpec, FsPolicyRule, RunOutcome};
 use crate::tool_journal::{hash_tool_input, ToolReplayLog, ToolReplayOutcome, ToolResultWire};
@@ -180,7 +178,7 @@ enum ReplayMode {
         /// ADR 0041 D2 — the host-tool results captured this run, in call order.
         tools: Arc<Mutex<Vec<ToolResultWire>>>,
         /// ADR 0045 D1 — the host-node results captured this run, in execution order.
-        nodes: Arc<Mutex<Vec<NodeResultWire>>>,
+        nodes: Arc<Mutex<Vec<RecordedNode>>>,
         /// ADR 0058 — the PII seam's outputs this run, in call order.
         pii_seam: Arc<Mutex<Vec<RecordedRedaction>>>,
     },
@@ -220,7 +218,7 @@ struct ReplayJournalWire {
     /// ADR 0045 D1 — host-node results. Absent (not empty) in a journal recorded before 0045, so
     /// its replay keeps calling host nodes; a record-mode run always writes it, even empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    node_results: Option<Vec<NodeResultWire>>,
+    node_results: Option<Vec<RecordedNode>>,
     /// ADR 0052 — how this run cut a seed over its context budget. Absent in a journal recorded
     /// before 2.7, whose runs cut the 2.6 way (`headCut`): its replay cuts the same way, so the
     /// rebuilt prompts match the journaled ones byte for byte. A record-mode run always writes it.
@@ -266,7 +264,7 @@ impl ReplayMode {
                 tools: Arc::new(ToolReplayLog::new(wire.tool_results)),
                 nodes: wire
                     .node_results
-                    .map(|entries| Arc::new(NodeReplayLog::new(entries))),
+                    .map(|entries| Arc::new(NodeReplayLog::from_recording(entries))),
                 budget_trim: wire.context_budget_trim.unwrap_or(BudgetTrim::HeadCut),
                 pii_seam: wire
                     .pii_seam
@@ -469,7 +467,7 @@ impl ReplayMode {
                         nodes
                             .lock()
                             .expect("record nodes mutex poisoned")
-                            .push(NodeResultWire::new(&node_id, input_hash, &outcome));
+                            .push(RecordedNode::new(&node_id, input_hash, &outcome));
                         host_node_output(&node_id, outcome)
                     })
                 })
@@ -483,11 +481,9 @@ impl ReplayMode {
                     let log = Arc::clone(&log);
                     let node_id = node_id.clone();
                     Box::pin(async move {
-                        match log.take_matching(&node_id, &channels_value(&state)) {
-                            NodeReplayOutcome::Serve(outcome) => {
-                                host_node_output(&node_id, outcome)
-                            }
-                            NodeReplayOutcome::Mismatch(message) => NodeOutput::failure(message),
+                        match log.take_recorded(&node_id, &channels_value(&state)) {
+                            Ok(entry) => host_node_output(&node_id, entry.outcome()),
+                            Err(message) => NodeOutput::failure(message),
                         }
                     })
                 })
@@ -6486,8 +6482,9 @@ mod tests {
             .node_results
             .expect("a recorded run writes nodeResults");
         assert_eq!(recorded.len(), 1);
-        assert_eq!(recorded[0].node_id, "send");
-        assert_eq!(recorded[0].update, Some(json!({ "receipt": "r-1" })));
+        let result = &recorded[0].result;
+        assert_eq!(result.node_id, "send");
+        assert_eq!(result.update, Some(json!({ "receipt": "r-1" })));
         assert!(
             !journal.contains("p-1"),
             "the input is hashed, never stored"
@@ -6511,8 +6508,9 @@ mod tests {
         assert_eq!(state.status, GraphStatus::Failed);
         let wire: ReplayJournalWire = serde_json::from_str(&journal).unwrap();
         let recorded = wire.node_results.unwrap();
-        assert_eq!(recorded[0].error.as_deref(), Some("slack 503"));
-        assert_eq!(recorded[0].update, None);
+        let result = &recorded[0].result;
+        assert_eq!(result.error.as_deref(), Some("slack 503"));
+        assert_eq!(result.update, None);
 
         let dead = NodeHost::answering(Ok("{\"receipt\":\"r-1\"}"));
         let outcome = replay_host_node_run(&entry, &journal, dead.clone())

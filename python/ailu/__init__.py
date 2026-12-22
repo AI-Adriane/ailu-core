@@ -817,11 +817,10 @@ class HostNodeInput:
     effect_key: str
 
 
-HostNode = Callable[[HostNodeInput], Union[Mapping[str, Any], RecoveryNeedsReview, None]]
-"""A host node: receives a :class:`HostNodeInput`, returns the channel update.
+HostNode = Callable[[HostNodeInput], Optional[Mapping[str, Any]]]
+"""A host node: receives a :class:`HostNodeInput`, returns the channel update."""
 
-It returns :func:`recovery_needs_review` instead to stop the run on a call it is unsure of.
-"""
+_InterruptibleHostNode = Callable[[HostNodeInput], Union[Mapping[str, Any], RecoveryNeedsReview, None]]
 
 
 def _synchronous(value: Any, what: str) -> Any:
@@ -872,14 +871,14 @@ class GraphRunner:
         spec: Mapping[str, Any],
         *,
         fan_out_limits: Optional[Mapping[str, int]] = None,
-        nodes: Optional[Mapping[str, HostNode]] = None,
+        nodes: Optional[Mapping[str, _InterruptibleHostNode]] = None,
         tools: Optional[Mapping[str, Callable[[Any], Any]]] = None,
         conditions: Optional[Mapping[str, Callable[[Dict[str, Any]], bool]]] = None,
         on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> None:
         if "graph" not in spec:
             raise ValueError("the engine spec needs a 'graph'")
-        self._nodes: Dict[str, HostNode] = dict(nodes or {})
+        self._nodes: Dict[str, _InterruptibleHostNode] = dict(nodes or {})
         self._tools: Dict[str, Callable[[Any], Any]] = dict(tools or {})
         self._conditions = dict(conditions or {})
         self._on_event = on_event
@@ -1425,7 +1424,7 @@ def _children(subgraphs: Optional[List[Mapping[str, Any]]]) -> List[Dict[str, An
 def _catalog_runner(
     definition: Mapping[str, Any],
     *,
-    nodes: Optional[Mapping[str, HostNode]],
+    nodes: Optional[Mapping[str, _InterruptibleHostNode]],
     tools: Optional[Mapping[str, Callable[[Any], Any]]],
     subgraphs: Optional[List[Mapping[str, Any]]],
     provider_keys: Optional[Mapping[str, str]],
@@ -1502,7 +1501,7 @@ def run_catalog_graph(
     *,
     initial_data: Optional[Mapping[str, Any]] = None,
     run_id: Optional[str] = None,
-    nodes: Optional[Mapping[str, HostNode]] = None,
+    nodes: Optional[Mapping[str, _InterruptibleHostNode]] = None,
     tools: Optional[Mapping[str, Callable[[Any], Any]]] = None,
     subgraphs: Optional[List[Mapping[str, Any]]] = None,
     provider_keys: Optional[Mapping[str, str]] = None,
@@ -1592,7 +1591,7 @@ def resume_catalog_graph(
     state: Mapping[str, Any],
     *,
     approved_tools: Optional[List[Mapping[str, Any]]] = None,
-    nodes: Optional[Mapping[str, HostNode]] = None,
+    nodes: Optional[Mapping[str, _InterruptibleHostNode]] = None,
     tools: Optional[Mapping[str, Callable[[Any], Any]]] = None,
     subgraphs: Optional[List[Mapping[str, Any]]] = None,
     provider_keys: Optional[Mapping[str, str]] = None,
