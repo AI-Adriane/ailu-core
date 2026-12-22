@@ -37,6 +37,25 @@ describe("MetricsCallbackHandler", () => {
     ({ ...base, runId, type: "onChainStart", input: {} }) as const;
   const chainEnd = (runId: string) => ({ ...base, runId, type: "onChainEnd", output: {} }) as const;
 
+  it("counts node and chain events and records chain duration through the manager", async () => {
+    const metrics = new MetricsCallbackHandler();
+    const manager = new InMemoryCallbackManager([metrics]);
+
+    await manager.emit(chainStart(base.runId));
+    await manager.emit({ ...base, type: "onNodeStart", input: {} });
+    vi.advanceTimersByTime(250);
+    await manager.emit({ ...base, type: "onNodeEnd", output: {} });
+    await manager.emit(chainEnd(base.runId));
+
+    expect(Object.fromEntries(metrics.counts)).toEqual({
+      onChainStart: 1,
+      onNodeStart: 1,
+      onNodeEnd: 1,
+      onChainEnd: 1
+    });
+    expect(metrics.durationsMs.get(base.runId)).toEqual([250]);
+  });
+
   it("counts each counted event type under its own name", async () => {
     const metrics = new MetricsCallbackHandler();
     expect(metrics.counts.size).toBe(0);

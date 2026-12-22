@@ -74,14 +74,16 @@ impl ArtifactFsBackend {
         artifact.as_ref()
     }
 
+    fn is_live_at(&self, name: &str, artifact: &Artifact) -> bool {
+        artifact.run_id == self.run_id && artifact.name == name && !is_tombstoned(artifact)
+    }
+
     /// Latest live (non-tombstoned) artifact for a name, if any.
     async fn latest_live(&self, name: &str) -> Option<Artifact> {
-        let artifact = self.store.read(&self.id_for(name)).await?;
-        if is_tombstoned(&artifact) {
-            None
-        } else {
-            Some(artifact)
-        }
+        self.store
+            .read(&self.id_for(name))
+            .await
+            .filter(|a| self.is_live_at(name, a))
     }
 
     /// Latest version per name across the whole run, tombstones excluded.
@@ -149,7 +151,7 @@ impl FilesystemBackend for ArtifactFsBackend {
             None => self.store.read(&id).await,
         };
         match artifact {
-            Some(a) if !is_tombstoned(&a) => Ok(to_file_content(&a, &name)),
+            Some(a) if self.is_live_at(&name, &a) => Ok(to_file_content(&a, &name)),
             _ => Err(FsError::NotFound { path: name }),
         }
     }
@@ -357,6 +359,77 @@ mod tests {
         let fs = backend();
         assert!(matches!(
             fs.read("nope.txt", None).await,
+            Err(FsError::NotFound { .. })
+        ));
+    }
+
+    async fn backends_with_shared_store() -> (ArtifactFsBackend, ArtifactFsBackend) {
+        let store = Arc::new(InMemoryArtifactStore::new());
+        let owner = ArtifactFsBackend::new(store.clone(), RunId::from("r"));
+        let other = ArtifactFsBackend::new(store, RunId::from("r:x"));
+        owner
+            .write(
+                "x:y",
+                "original".to_owned(),
+                ArtifactMediaType::TextPlain,
+                &ctx(),
+            )
+            .await
+            .unwrap();
+        (owner, other)
+    }
+
+    async fn assert_not_found_and_file_unchanged(error: FsError, owner: &ArtifactFsBackend) {
+        assert_eq!(
+            error,
+            FsError::NotFound {
+                path: "y".to_owned()
+            }
+        );
+        let latest = owner.read("x:y", None).await.unwrap();
+        assert_eq!(latest.content, "original");
+        assert_eq!(latest.version, 1);
+    }
+
+    #[tokio::test]
+    async fn read_ignores_artifacts_of_other_runs() {
+        let (owner, other) = backends_with_shared_store().await;
+        let error = other.read("y", None).await.unwrap_err();
+        assert_not_found_and_file_unchanged(error, &owner).await;
+    }
+
+    #[tokio::test]
+    async fn versioned_read_ignores_artifacts_of_other_runs() {
+        let (owner, other) = backends_with_shared_store().await;
+        let error = other.read("y", Some(1)).await.unwrap_err();
+        assert_not_found_and_file_unchanged(error, &owner).await;
+    }
+
+    #[tokio::test]
+    async fn edit_ignores_artifacts_of_other_runs() {
+        let (owner, other) = backends_with_shared_store().await;
+        let patch = EditOp::Insert {
+            after_line: 0,
+            text: "new line".to_owned(),
+        };
+        let error = other.edit("y", vec![patch], &ctx()).await.unwrap_err();
+        assert_not_found_and_file_unchanged(error, &owner).await;
+    }
+
+    #[tokio::test]
+    async fn delete_ignores_artifacts_of_other_runs() {
+        let (owner, other) = backends_with_shared_store().await;
+        let error = other.delete("y", &ctx()).await.unwrap_err();
+        assert_not_found_and_file_unchanged(error, &owner).await;
+    }
+
+    #[tokio::test]
+    async fn rename_ignores_artifacts_of_other_runs() {
+        let (owner, other) = backends_with_shared_store().await;
+        let error = other.rename("y", "z", &ctx()).await.unwrap_err();
+        assert_not_found_and_file_unchanged(error, &owner).await;
+        assert!(matches!(
+            other.read("z", None).await,
             Err(FsError::NotFound { .. })
         ));
     }

@@ -237,7 +237,11 @@ impl SkillStore for InMemorySkillStore {
                         .map(|e| (cosine_similarity(query, e), s))
                 })
                 .collect();
-            scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            // Rank NaNs last and keep insertion order for ties, including two NaNs.
+            scored.sort_by(|(a, _), (b, _)| {
+                b.partial_cmp(a)
+                    .unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()))
+            });
             selected.extend(scored.into_iter().take(k).map(|(_, s)| s.clone()));
         }
 
@@ -568,6 +572,34 @@ mod tests {
         // `ranked` is orthogonal to the query (score 0): still selectable. `pin-only` is not.
         let got = store.select(NS, &[], Some(&[1.0, 0.0]), 5).await.unwrap();
         assert_eq!(refs(&got), ["ranked@1.0.0"]);
+    }
+
+    #[tokio::test]
+    async fn select_advisory_ranks_nan_last_before_limiting_results() {
+        let store = InMemorySkillStore::from_skills(vec![
+            skill("nan", "1.0.0", "x", Some(vec![f64::NAN, 0.0])),
+            skill("mid", "1.0.0", "y", Some(vec![1.0, 1.0])),
+            skill("high", "1.0.0", "z", Some(vec![1.0, 0.0])),
+        ]);
+        let all = store.select(NS, &[], Some(&[1.0, 0.0]), 3).await.unwrap();
+        assert_eq!(refs(&all), ["high@1.0.0", "mid@1.0.0", "nan@1.0.0"]);
+        let top = store.select(NS, &[], Some(&[1.0, 0.0]), 1).await.unwrap();
+        assert_eq!(refs(&top), ["high@1.0.0"]);
+    }
+
+    #[tokio::test]
+    async fn select_advisory_preserves_ties_across_nan_scores() {
+        let store = InMemorySkillStore::from_skills(vec![
+            skill("early", "1.0.0", "a", Some(vec![-1.0, 0.0])),
+            skill("nan1", "1.0.0", "b", Some(vec![f64::NAN, 0.0])),
+            skill("late", "1.0.0", "c", Some(vec![-2.0, 0.0])),
+            skill("nan2", "1.0.0", "d", Some(vec![f64::NAN, 0.0])),
+        ]);
+        let got = store.select(NS, &[], Some(&[1.0, 0.0]), 4).await.unwrap();
+        assert_eq!(
+            refs(&got),
+            ["early@1.0.0", "late@1.0.0", "nan1@1.0.0", "nan2@1.0.0"]
+        );
     }
 
     #[tokio::test]

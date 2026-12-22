@@ -17,15 +17,49 @@ All notable changes to the Ailu engine are documented here. The project follows
   shape, but code that lists the known suspend reasons must accept this one. See
   [ADR 0063](docs/adr/0063-a-host-node-stops-its-run-on-an-uncertain-call.md).
 
-### Fixed
-
-- `ailu-okf` now handles empty frontmatter like the TypeScript parser.
-- `InMemorySearchProvider` now uses the title as the snippet when no query token matches the body.
-
 ### Known differences
 
 - Over the C ABI, and so in the SDKs built on it, a host node cannot return `recoveryNeedsReview`:
   its callback returns text only. It can still return an update or an error.
+
+## 3.0.1 — 2026-12-22
+
+### Fixed
+
+- Rust `parse_okf_document` no longer panics when the opening and closing `---` are on consecutive
+  lines. It reads an empty frontmatter, as the TypeScript parser does.
+- `InMemorySearchProvider` now uses the title as the snippet when no query token matches the body.
+- TypeScript `InMemoryKnowledgeStore.search` now returns no hits for a negative `k`. It used to drop
+  that many hits from the end of the list.
+- `NaN` scores now rank after every number in the Rust and TypeScript `InMemoryKnowledgeStore`, the
+  Rust `InMemoryMemoryStore` and the Rust `InMemorySkillStore`. Before, an item with a `NaN` score
+  could take the place of an exact match. Equal scores still keep insertion order.
+- Rust `ArtifactFsBackend` now resolves only artifacts that match its run and the requested path.
+- TypeScript `InMemoryCallbackManager.emit` now calls methods with the handler as `this`, so
+  `MetricsCallbackHandler` counts node and chain events and records chain durations.
+- `import { verifyCapsule } from "@ailu-ai/verify"`, the library use shown in the package README,
+  now works. The package declared only the `ailu-verify` bin, so Node failed to resolve the
+  package name with `ERR_MODULE_NOT_FOUND`. It now sets `main` to `dist/index.js`. Every path that
+  resolved in 3.0.0, such as `@ailu-ai/verify/dist/index.js`, still does. The library API still
+  ships without TypeScript types.
+
+### Known limits
+
+- An artifact ID joins the run ID and the artifact name with `:`, in Rust and in TypeScript. Run `r`
+  writing `x:y` and run `r:x` writing `y` therefore share the ID `r:x:y` and one version history.
+  `ArtifactFsBackend` no longer returns the other run's file, but the later write still hides the
+  earlier file from a latest read. Avoid `:` in run IDs and file names when several runs share a
+  store. The fix (#431) changes stored IDs, so it cannot ship in a patch release.
+- Other rankings that can receive a `NaN` score still treat it as a tie with every other score, so
+  one `NaN` can also misplace the items around it. They are the `semanticRetriever`, `reranker`,
+  `bm25Retriever` and `mergeRanker` components, `LlmReranker` (`LLMReranker` in TypeScript),
+  `CrossEncoderReranker`, the RAG pipeline's `InMemoryVectorStore`, `createVectorStore`,
+  `engineQueryVectors` and Python `VectorStore.query` (the last two share one Rust ranking). Keep
+  `NaN` out of embeddings, scores and ranking parameters. Embedding values too large to square
+  (above about `1e154`) can also produce one.
+
+### Known differences
+
 - `recursionLimit` is checked differently in TypeScript and Rust. Rust reads it as a `u32`. Its
   `validate_graph` entry points (N-API `validateGraphJson`, Python `ailu.validate_graph`, C ABI
   `ailu_validate_graph_json`) fail to parse a definition with `-1`, `2.5` or `4294967296` (`2^32`),
