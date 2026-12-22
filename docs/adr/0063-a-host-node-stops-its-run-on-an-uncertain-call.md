@@ -239,4 +239,6 @@ still lists a tool request: it expects that request to have been filed (D4).
   does not hold: the replay is refused (`node_input_mismatch`), as it is in 3.0.0.
 - After a resume, the inputs of `inbox` live in memory again. If the worker dies before the nodes
   they are for have finished, they are lost, like any input queued with `send`.
+- If the stop of a child run is stored but not that of its parent, the child starts over and the
+  inputs in its `inbox` are lost.
 - The callbacks of the C ABI return text only, so a host over the C ABI cannot give this answer yet.

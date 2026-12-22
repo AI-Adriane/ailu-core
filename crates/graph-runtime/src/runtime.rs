@@ -700,6 +700,13 @@ fn settle_suspension(channels: &mut BTreeMap<String, Value>) -> Inputs {
         .unwrap_or_default()
 }
 
+/// Whether the transition sink refused a checkpoint, which then exists nowhere. A failed checkpoint
+/// sink leaves it in memory, and `AlreadyCommitted` says it is stored.
+fn transition_refused(persisted: &Result<GraphState, RuntimeError>) -> bool {
+    matches!(persisted, Err(RuntimeError::Transition(error))
+        if !matches!(error, TransitionError::AlreadyCommitted(_)))
+}
+
 /// Inject a delivered signal's payload under `__signals[name]`.
 fn set_signal_payload(channels: &mut BTreeMap<String, Value>, name: &str, payload: Value) {
     let mut map = match channels.get(SIGNALS_KEY) {
@@ -1115,7 +1122,6 @@ impl GraphRuntime {
             }
             None => state.status = GraphStatus::Completed,
         }
-        self.requeue(&state.run_id, queued);
         state.updated_at = self.now_string();
 
         self.emit(RunEvent::RunResumed {
@@ -1124,8 +1130,13 @@ impl GraphRuntime {
             timestamp: self.now_string(),
         });
 
-        let state = self.persist_boundary(state, true, |_| None).await?;
-        self.run_loop(state, ctx).await
+        let run_id = state.run_id.clone();
+        let entered = self.persist_boundary(state, true, |_| None).await;
+        // A refused entry leaves the stop as the latest checkpoint, which still holds the inputs.
+        if !transition_refused(&entered) {
+            self.requeue(&run_id, queued);
+        }
+        self.run_loop(entered?, ctx).await
     }
 
     /// Patch a suspended run's channels and mark it runnable again — the seam a
@@ -1744,12 +1755,8 @@ impl GraphRuntime {
             .insert(SUSPEND_META_KEY.to_owned(), Value::Object(meta));
         let run_id = state.run_id.clone();
         let stopped = self.suspend(state, node_id, RECOVERY_NEEDS_REVIEW).await;
-        // Only here does no checkpoint hold the inputs: a failed checkpoint sink leaves it in
-        // memory, and `AlreadyCommitted` says it is stored.
-        if let Err(RuntimeError::Transition(error)) = &stopped {
-            if !matches!(error, TransitionError::AlreadyCommitted(_)) {
-                self.requeue(&run_id, inputs);
-            }
+        if transition_refused(&stopped) {
+            self.requeue(&run_id, inputs);
         }
         stopped
     }
