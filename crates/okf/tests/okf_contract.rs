@@ -273,6 +273,32 @@ fn the_body_is_trimmed_on_both_sides() {
 }
 
 #[test]
+fn empty_frontmatter_keeps_the_default_type_and_body() {
+    for (raw, body) in [
+        ("---\n---\nbody", "body"),
+        ("---\n---", ""),
+        ("---\r\n---\r\nbody", "body"),
+        ("---\r\n---", ""),
+    ] {
+        assert_eq!(
+            serde_json::to_value(parse_okf_document(raw)).unwrap(),
+            json!({"type": "document", "body": body}),
+            "{raw:?}"
+        );
+    }
+}
+
+#[test]
+fn short_documents_preserve_unicode_after_the_closing_fence() {
+    for fields in ["", "title: été\n", "tags: [雪]\n"] {
+        for body in ["", "é", "雪", "🦀"] {
+            let raw = format!("---\n{fields}---\n{body}");
+            assert_eq!(parse_okf_document(&raw).body, body, "{raw:?}");
+        }
+    }
+}
+
+#[test]
 fn a_blank_line_between_the_fences_adds_no_fields() {
     let doc = parse_okf_document("---\n\n---\nbody");
     assert_eq!(doc.doc_type, "document");

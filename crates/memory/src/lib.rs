@@ -208,7 +208,11 @@ impl MemoryStore for InMemoryMemoryStore {
                     .map(|e| (cosine_similarity(query, e), i))
             })
             .collect();
-        scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        // Rank NaNs last and keep their insertion order just like other ties.
+        scored.sort_by(|(a, _), (b, _)| {
+            b.partial_cmp(a)
+                .unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()))
+        });
         Ok(scored
             .into_iter()
             .take(top_k)
