@@ -277,10 +277,6 @@ async fn queued_inputs_go_with_the_checkpoint_and_keep_their_order() {
     }
 }
 
-/// The writes of a run that stops at its first node: its entry, the stop, the entry of the resume.
-const STOP: usize = 2;
-const RESUME: usize = 3;
-
 /// A store that keeps every checkpoint but one.
 struct FailsAt {
     write: usize,
@@ -342,95 +338,95 @@ fn with_transitions(runtime: GraphRuntime, sink: Arc<FailsAt>) -> GraphRuntime {
     )
 }
 
-/// Queue "a" and "b", run until the write that fails (at the stop, or at the resume that follows),
-/// queue "c", then resume on the same runtime: what each entry of `send` read, and the failure.
-async fn reads_around_a_failed_write(
-    install: impl FnOnce(GraphRuntime) -> GraphRuntime,
-) -> (Vec<Option<Value>>, RuntimeError) {
-    let entries = Entries::default();
-    let runtime = install(runtime(&[looping("root")], &entries, |entry, _| entry == 1));
-    let (run, send) = (RunId::from("run"), NodeId::from("send"));
-    runtime.send(&run, &send, json!("a"));
-    runtime.send(&run, &send, json!("b"));
-    let input = Channels::from([("passes".to_owned(), json!(3))]);
-    let error = match runtime.start(run.clone(), input).await {
-        Ok(_) => runtime.resume(&run).await.unwrap_err(),
-        Err(error) => error,
-    };
+/// How the store fails its one write.
+#[derive(Clone, Copy, Debug)]
+enum Failure {
+    TransitionRefused,
+    TransitionAlreadyCommitted,
+    CheckpointSink,
+}
 
-    // The stored checkpoint is the one to go on from (ADR 0061).
-    if let RuntimeError::Transition(TransitionError::AlreadyCommitted(receipt)) = &error {
-        let stored = serde_json::from_value(receipt.checkpoint.clone()).unwrap();
-        runtime.checkpointer().save(stored);
+/// Run `graphs`, whose `send` is unsure at its first two entries, to the end of its four passes
+/// while the store fails one `write`. The inputs go to `target`: "a" and "b" before the start, "c"
+/// and "d" at the first two interruptions, a stop or the failure. Gives what each entry read.
+async fn reads_around(
+    graphs: &[Value],
+    target: &str,
+    failure: Failure,
+    write: usize,
+) -> Vec<Option<Value>> {
+    let entries = Entries::default();
+    let already_committed = matches!(failure, Failure::TransitionAlreadyCommitted);
+    let sink = FailsAt::new(write, already_committed);
+    let runtime = runtime(graphs, &entries, |entry, _| entry <= 2);
+    let runtime = match failure {
+        Failure::CheckpointSink => runtime.with_checkpoint_sink(sink),
+        _ => with_transitions(runtime, sink),
+    };
+    let (run, target, send) = (
+        RunId::from("run"),
+        RunId::from(target),
+        NodeId::from("send"),
+    );
+    runtime.send(&target, &send, json!("a"));
+    runtime.send(&target, &send, json!("b"));
+    let input = Channels::from([("passes".to_owned(), json!(4))]);
+    let mut later = ["c", "d"].into_iter();
+    let mut failures = 0;
+    let mut outcome = runtime.start(run.clone(), input).await;
+    loop {
+        match &outcome {
+            Ok(state) if state.status == GraphStatus::Completed => break,
+            Ok(state) => assert_eq!(state.status, GraphStatus::Suspended),
+            Err(error) => {
+                failures += 1;
+                // The stored checkpoint is the one to go on from (ADR 0061).
+                if let RuntimeError::Transition(TransitionError::AlreadyCommitted(receipt)) = error
+                {
+                    let stored = serde_json::from_value(receipt.checkpoint.clone()).unwrap();
+                    runtime.checkpointer().save(stored);
+                }
+            }
+        }
+        if let Some(input) = later.next() {
+            runtime.send(&target, &send, json!(input));
+        }
+        outcome = runtime.resume(&run).await;
     }
-    runtime.send(&run, &send, json!("c"));
-    let done = runtime.resume(&run).await.unwrap();
-    assert_eq!(done.status, GraphStatus::Completed);
+    assert_eq!(failures, 1, "{failure:?} at write {write}");
     let entries = entries.lock().unwrap();
     let read = entries.iter().map(|(_, c)| c.get("__injected").cloned());
-    (read.collect(), error)
-}
-
-fn each_input_once() -> Vec<Option<Value>> {
-    // The first entry is the one that stopped: its input is read again by the resume.
-    ["a", "a", "b", "c"].map(|input| Some(json!(input))).into()
-}
-
-async fn check_a_refused_transition(write: usize) {
-    let sink = FailsAt::new(write, false);
-    let (read, error) = reads_around_a_failed_write(|run| with_transitions(run, sink)).await;
-    assert!(matches!(
-        error,
-        RuntimeError::Transition(TransitionError::Storage(_))
-    ));
-    assert_eq!(read, each_input_once());
-}
-
-async fn check_a_transition_already_committed(write: usize) {
-    let sink = FailsAt::new(write, true);
-    let (read, error) = reads_around_a_failed_write(|run| with_transitions(run, sink)).await;
-    assert!(matches!(
-        error,
-        RuntimeError::Transition(TransitionError::AlreadyCommitted(_))
-    ));
-    assert_eq!(read, each_input_once());
-}
-
-async fn check_a_failed_checkpoint_sink(write: usize) {
-    let sink = FailsAt::new(write, false);
-    let (read, error) = reads_around_a_failed_write(|run| run.with_checkpoint_sink(sink)).await;
-    assert!(matches!(error, RuntimeError::CheckpointSaveFailed(..)));
-    assert_eq!(read, each_input_once());
+    read.collect()
 }
 
 #[tokio::test]
-async fn a_stop_the_transition_sink_refused_keeps_its_inputs() {
-    check_a_refused_transition(STOP).await;
-}
-
-#[tokio::test]
-async fn a_stop_already_committed_does_not_queue_its_inputs_twice() {
-    check_a_transition_already_committed(STOP).await;
-}
-
-#[tokio::test]
-async fn a_stop_the_checkpoint_sink_did_not_keep_does_not_queue_its_inputs_twice() {
-    check_a_failed_checkpoint_sink(STOP).await;
-}
-
-#[tokio::test]
-async fn a_resume_the_transition_sink_refused_does_not_queue_its_inputs_twice() {
-    check_a_refused_transition(RESUME).await;
-}
-
-#[tokio::test]
-async fn a_resume_already_committed_keeps_its_inputs() {
-    check_a_transition_already_committed(RESUME).await;
-}
-
-#[tokio::test]
-async fn a_resume_the_checkpoint_sink_did_not_keep_keeps_its_inputs() {
-    check_a_failed_checkpoint_sink(RESUME).await;
+async fn one_failed_write_around_a_stop_changes_nothing_of_what_the_node_reads() {
+    let root = [looping("root")];
+    let nested = [parent("root", "child"), looping("child")];
+    // The first two entries are the ones that stopped: a resume reads their input again.
+    let expected = ["a", "a", "a", "b", "c", "d"].map(|input| Some(json!(input)));
+    let mut wrong = Vec::new();
+    // Every write from the first stop to the entry of the second resume. A root run writes its
+    // entry, then a stop and the entry of a resume, twice. With a child, each is written by both.
+    for (graphs, target, writes) in [
+        (&root[..], "run", 2..=5),
+        (&nested[..], "run:child", 2..=10),
+    ] {
+        for write in writes {
+            for failure in [
+                Failure::TransitionRefused,
+                Failure::TransitionAlreadyCommitted,
+                Failure::CheckpointSink,
+            ] {
+                let read = reads_around(graphs, target, failure, write).await;
+                if read != expected {
+                    let read: Vec<Value> = read.into_iter().map(|input| json!(input)).collect();
+                    wrong.push(format!("{target}, {failure:?}, {write}: {}", json!(read)));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[tokio::test]
