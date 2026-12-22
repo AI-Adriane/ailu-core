@@ -17,6 +17,11 @@ All notable changes to the Ailu engine are documented here. The project follows
   shape, but code that lists the known suspend reasons must accept this one. See
   [ADR 0063](docs/adr/0063-a-host-node-stops-its-run-on-an-uncertain-call.md).
 
+### Fixed
+
+- A `mapSubgraph` node now stops the run with `CheckpointSaveFailed` when the checkpoint of one of
+  its items cannot be saved. It used to record that item as failed and go on.
+
 ### Known differences
 
 - Over the C ABI, and so in the SDKs built on it, a host node cannot return `recoveryNeedsReview`:

@@ -1918,7 +1918,8 @@ impl GraphRuntime {
     /// A per-item child FAILURE (or a runtime error resuming/starting it) is captured as
     /// `{ "error": ... }` at that array index — it does NOT fail the whole node (deliberate
     /// deviation from `execute_subgraph`'s single-child behavior, matching `map_node_handler`'s
-    /// existing per-spawn convention: one bad item shouldn't sink the rest).
+    /// existing per-spawn convention: one bad item shouldn't sink the rest). A checkpoint that could
+    /// not be kept is no failure of the item: it stops the run (ADR 0049).
     async fn execute_map_subgraph(
         &self,
         node: &NodeDefinition,
@@ -2096,6 +2097,8 @@ impl GraphRuntime {
                 Ok(child_state) => {
                     project_output(&child_state.channels, node.output_mapping.as_ref())
                 }
+                // ADR 0049: a run never goes on past a checkpoint the host could not keep.
+                Err(error @ RuntimeError::CheckpointSaveFailed(..)) => return Err(error),
                 Err(error) => serde_json::json!({ "error": error.to_string() }),
             };
             clear_subgraph_state(&mut state.channels, child_run_id);
