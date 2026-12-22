@@ -754,6 +754,8 @@ pub struct GraphRuntime {
     /// What a node stopped on a call (ADR 0063) had read from its queue, `None` for nothing, until
     /// the same execution runs again: the same run, node and state version.
     given_back: Mutex<HashMap<(RunId, NodeId, u64), Option<Value>>>,
+    /// The run and state version of the parent at its last entry into each child run.
+    parent_entries: Mutex<HashMap<RunId, (RunId, u64)>>,
     seq: AtomicU64,
     /// The wall-clock seam (ADR 0038, replay-as-evidence). Defaults to `SystemClock` (live
     /// runs unchanged); a replay injects a `RecordedClock` so re-execution reproduces the
@@ -788,6 +790,7 @@ impl GraphRuntime {
             subgraphs: HashMap::new(),
             inbox: Mutex::new(HashMap::new()),
             given_back: Mutex::new(HashMap::new()),
+            parent_entries: Mutex::new(HashMap::new()),
             seq: AtomicU64::new(0),
             clock: Arc::new(SystemClock),
             steps: Mutex::new(HashMap::new()),
@@ -1774,12 +1777,15 @@ impl GraphRuntime {
         // carries the child's suspended snapshot in `__subgraphStates` (written on the
         // suspend path below); reseed it here so the in-process AND cross-call paths both
         // resume the child rather than restarting it.
+        let finished = self.finished_child(&state, &child_run_id);
         let resume_child = self.restore_child(&state, &child_run_id, child_ctx.graph)?;
 
         // Re-attach to a suspended child if one exists; otherwise start it fresh.
         // The recursive child run is boxed to break the async-recursion cycle
         // (execute_node → execute_subgraph → start/resume → run_loop → execute_node).
-        let child_state = if resume_child {
+        let child_state = if let Some(finished) = finished {
+            finished
+        } else if resume_child {
             Box::pin(self.resume_with_ctx(&child_run_id, child_ctx, None)).await?
         } else {
             Box::pin(self.start_with_ctx(child_run_id.clone(), child_initial, child_ctx)).await?
@@ -1988,9 +1994,13 @@ impl GraphRuntime {
                         child_initial.insert(key.clone(), value.clone());
                     }
                 }
+                let finished = self.finished_child(&state, child_run_id);
                 let already_checkpointed =
                     self.restore_child(&state, child_run_id, child_ctx.graph);
                 child_budgets.run(pending_index, async move {
+                    if let Some(finished) = finished {
+                        return (index, Ok(finished));
+                    }
                     let result = match already_checkpointed {
                         Ok(true) => {
                             Box::pin(self.resume_with_ctx(child_run_id, child_ctx, None)).await
@@ -2159,6 +2169,23 @@ impl GraphRuntime {
             }
         }
         self.persist_checkpoint(state).await
+    }
+
+    /// The state of a child that finished during this same execution of its parent's node, whose
+    /// checkpoint was then lost: the child does not run again. A protected child goes back to the
+    /// snapshot that its parent holds instead.
+    fn finished_child(&self, parent: &GraphState, child: &RunId) -> Option<GraphState> {
+        let entry = (parent.run_id.clone(), parent.version);
+        let last_entry = self
+            .parent_entries
+            .lock()
+            .expect("parent-entries mutex poisoned")
+            .insert(child.clone(), entry.clone());
+        if self.transitions.is_some() || last_entry != Some(entry) {
+            return None;
+        }
+        let state = self.checkpointer.load(child)?.graph_state;
+        (state.status == GraphStatus::Completed).then_some(state)
     }
 
     fn restore_child(
