@@ -22,6 +22,10 @@ All notable changes to the Ailu engine are documented here. The project follows
 - `NodeOutput` (`ailu-graph-runtime`) gains `needs_review`. A struct literal that lists every field
   no longer compiles without it: add the field, or end the literal with `..Default::default()`.
 
+### Fixed
+
+- `ailu-okf` now handles empty frontmatter like the TypeScript parser.
+
 ### Known differences
 
 - Over the C ABI, and so in the SDKs built on it, a host node cannot return `recoveryNeedsReview`:
