@@ -243,9 +243,15 @@ describe("InMemorySearchProvider", () => {
       expect(hits[0]!.snippet).toBe("customers can request a refund here");
     });
 
-    it("falls back to the title when the body is empty", async () => {
+    it.each([
+      ["empty", ""],
+      ["whitespace only", " \t\n"],
+      ["unrelated", "Onboarding steps for new users"],
+      ["unrelated and exactly 160 characters long", filler(160)],
+      ["unrelated and longer than 160 characters", filler(161)]
+    ])("falls back to the title when the body is %s", async (_, text) => {
       const p = new InMemorySearchProvider();
-      await p.index([doc({ type: "graph", id: "g1", title: "Refund flow", text: "" })]);
+      await p.index([doc({ type: "graph", id: "g1", title: "Refund flow", text })]);
 
       const hits = await p.search("refund", { tenantId: "t1" });
 
