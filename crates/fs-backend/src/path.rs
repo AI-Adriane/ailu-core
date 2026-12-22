@@ -82,4 +82,24 @@ mod tests {
             Err(FsError::InvalidPath { .. })
         ));
     }
+
+    #[test]
+    fn rejection_reasons_name_the_offending_form() {
+        for (raw, reason) in [
+            ("a\0b", "null byte"),
+            ("a\\b", "backslash separator"),
+            ("/abs", "absolute path"),
+            ("a/../b", "parent traversal (..)"),
+            ("", "empty path"),
+            ("./.", "empty path"),
+        ] {
+            assert_eq!(
+                normalize_path(raw),
+                Err(FsError::InvalidPath {
+                    reason: reason.to_owned()
+                }),
+                "{raw:?}"
+            );
+        }
+    }
 }
