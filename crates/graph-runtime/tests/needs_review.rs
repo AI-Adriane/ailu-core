@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::future::{ready, Future};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ailu_graph_core::{GraphState, GraphStatus, NodeId, RunId};
@@ -276,59 +277,74 @@ async fn queued_inputs_go_with_the_checkpoint_and_keep_their_order() {
     }
 }
 
-/// A store that keeps every checkpoint but a stop.
-struct StopFails {
-    /// Whether the stop was in fact stored, by an earlier try whose answer was lost.
+/// The writes of a run that stops at its first node: its entry, the stop, the entry of the resume.
+const STOP: usize = 2;
+const RESUME: usize = 3;
+
+/// A store that keeps every checkpoint but one.
+struct FailsAt {
+    write: usize,
+    writes: AtomicUsize,
+    /// Whether that one was in fact stored, by an earlier try whose answer was lost.
     already_committed: bool,
 }
 
-impl TransitionSink for StopFails {
-    fn commit(&self, boundary: TransitionBoundary) -> TransitionFuture {
-        let checkpoint = &boundary.checkpoint;
-        Box::pin(ready(
-            if checkpoint.graph_state.status != GraphStatus::Suspended {
-                Ok(boundary)
-            } else if self.already_committed {
-                Err(TransitionError::AlreadyCommitted(Box::new(
-                    TransitionReceipt {
-                        cursor: TransitionCursor {
-                            root_control_revision: "1".to_owned(),
-                            target_revision: None,
-                        },
-                        checkpoint: serde_json::to_value(checkpoint).unwrap(),
-                    },
-                )))
-            } else {
-                Err(TransitionError::Storage("store unavailable".to_owned()))
-            },
-        ))
+impl FailsAt {
+    fn new(write: usize, already_committed: bool) -> Arc<Self> {
+        Arc::new(Self {
+            write,
+            writes: AtomicUsize::new(0),
+            already_committed,
+        })
+    }
+
+    fn fails(&self) -> bool {
+        self.writes.fetch_add(1, Ordering::SeqCst) + 1 == self.write
     }
 }
 
-impl CheckpointSink for StopFails {
-    fn keep(
-        &self,
-        checkpoint: Checkpoint,
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> {
-        Box::pin(ready(match checkpoint.graph_state.status {
-            GraphStatus::Suspended => Err("store unavailable".to_owned()),
-            _ => Ok(()),
+impl TransitionSink for FailsAt {
+    fn commit(&self, boundary: TransitionBoundary) -> TransitionFuture {
+        Box::pin(ready(if !self.fails() {
+            Ok(boundary)
+        } else if self.already_committed {
+            Err(TransitionError::AlreadyCommitted(Box::new(
+                TransitionReceipt {
+                    cursor: TransitionCursor {
+                        root_control_revision: "1".to_owned(),
+                        target_revision: None,
+                    },
+                    checkpoint: serde_json::to_value(&boundary.checkpoint).unwrap(),
+                },
+            )))
+        } else {
+            Err(TransitionError::Storage("store unavailable".to_owned()))
         }))
     }
 }
 
-fn with_transitions(runtime: GraphRuntime, already_committed: bool) -> GraphRuntime {
+impl CheckpointSink for FailsAt {
+    fn keep(&self, _: Checkpoint) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> {
+        Box::pin(ready(if self.fails() {
+            Err("store unavailable".to_owned())
+        } else {
+            Ok(())
+        }))
+    }
+}
+
+fn with_transitions(runtime: GraphRuntime, sink: Arc<FailsAt>) -> GraphRuntime {
     runtime.with_transition_sink(
         RunId::from("run"),
         TransitionMode::PerNode,
-        Arc::new(StopFails { already_committed }),
+        sink,
         Arc::new(TransitionEvents::new(Box::new(|_| {}))),
     )
 }
 
-/// Queue "a" and "b", start a run whose first stop fails, queue "c", then resume on the same
-/// runtime: what each entry of `send` read, and why the stop failed.
-async fn reads_around_a_failed_stop(
+/// Queue "a" and "b", run until the write that fails (at the stop, or at the resume that follows),
+/// queue "c", then resume on the same runtime: what each entry of `send` read, and the failure.
+async fn reads_around_a_failed_write(
     install: impl FnOnce(GraphRuntime) -> GraphRuntime,
 ) -> (Vec<Option<Value>>, RuntimeError) {
     let entries = Entries::default();
@@ -337,7 +353,10 @@ async fn reads_around_a_failed_stop(
     runtime.send(&run, &send, json!("a"));
     runtime.send(&run, &send, json!("b"));
     let input = Channels::from([("passes".to_owned(), json!(3))]);
-    let error = runtime.start(run.clone(), input).await.unwrap_err();
+    let error = match runtime.start(run.clone(), input).await {
+        Ok(_) => runtime.resume(&run).await.unwrap_err(),
+        Err(error) => error,
+    };
 
     // The stored checkpoint is the one to go on from (ADR 0061).
     if let RuntimeError::Transition(TransitionError::AlreadyCommitted(receipt)) = &error {
@@ -357,10 +376,9 @@ fn each_input_once() -> Vec<Option<Value>> {
     ["a", "a", "b", "c"].map(|input| Some(json!(input))).into()
 }
 
-#[tokio::test]
-async fn queued_inputs_survive_a_stop_the_transition_sink_did_not_commit() {
-    let (read, error) =
-        reads_around_a_failed_stop(|runtime| with_transitions(runtime, false)).await;
+async fn check_a_refused_transition(write: usize) {
+    let sink = FailsAt::new(write, false);
+    let (read, error) = reads_around_a_failed_write(|run| with_transitions(run, sink)).await;
     assert!(matches!(
         error,
         RuntimeError::Transition(TransitionError::Storage(_))
@@ -368,9 +386,9 @@ async fn queued_inputs_survive_a_stop_the_transition_sink_did_not_commit() {
     assert_eq!(read, each_input_once());
 }
 
-#[tokio::test]
-async fn a_stop_already_committed_does_not_queue_its_inputs_twice() {
-    let (read, error) = reads_around_a_failed_stop(|runtime| with_transitions(runtime, true)).await;
+async fn check_a_transition_already_committed(write: usize) {
+    let sink = FailsAt::new(write, true);
+    let (read, error) = reads_around_a_failed_write(|run| with_transitions(run, sink)).await;
     assert!(matches!(
         error,
         RuntimeError::Transition(TransitionError::AlreadyCommitted(_))
@@ -378,15 +396,41 @@ async fn a_stop_already_committed_does_not_queue_its_inputs_twice() {
     assert_eq!(read, each_input_once());
 }
 
-#[tokio::test]
-async fn a_stop_the_checkpoint_sink_did_not_keep_does_not_queue_its_inputs_twice() {
-    let sink = Arc::new(StopFails {
-        already_committed: false,
-    });
-    let (read, error) =
-        reads_around_a_failed_stop(|runtime| runtime.with_checkpoint_sink(sink)).await;
+async fn check_a_failed_checkpoint_sink(write: usize) {
+    let sink = FailsAt::new(write, false);
+    let (read, error) = reads_around_a_failed_write(|run| run.with_checkpoint_sink(sink)).await;
     assert!(matches!(error, RuntimeError::CheckpointSaveFailed(..)));
     assert_eq!(read, each_input_once());
+}
+
+#[tokio::test]
+async fn a_stop_the_transition_sink_refused_keeps_its_inputs() {
+    check_a_refused_transition(STOP).await;
+}
+
+#[tokio::test]
+async fn a_stop_already_committed_does_not_queue_its_inputs_twice() {
+    check_a_transition_already_committed(STOP).await;
+}
+
+#[tokio::test]
+async fn a_stop_the_checkpoint_sink_did_not_keep_does_not_queue_its_inputs_twice() {
+    check_a_failed_checkpoint_sink(STOP).await;
+}
+
+#[tokio::test]
+async fn a_resume_the_transition_sink_refused_does_not_queue_its_inputs_twice() {
+    check_a_refused_transition(RESUME).await;
+}
+
+#[tokio::test]
+async fn a_resume_already_committed_keeps_its_inputs() {
+    check_a_transition_already_committed(RESUME).await;
+}
+
+#[tokio::test]
+async fn a_resume_the_checkpoint_sink_did_not_keep_keeps_its_inputs() {
+    check_a_failed_checkpoint_sink(RESUME).await;
 }
 
 #[tokio::test]
