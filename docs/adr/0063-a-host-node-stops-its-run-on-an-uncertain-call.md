@@ -160,6 +160,11 @@ at a gate. `calls` lists every uncertain item. The next resume enters all the it
 finished. A governed resume is refused while the approval of a gate is pending. Without an approval
 engine, the resume also passes the gate, as it does today.
 
+If an item is cancelled while another stops on an uncertain call, the cancellation wins (ADR 0044):
+the parent ends `cancelled` and emits no `run_suspended`. The host finds the reference in the state
+of the stopped child, which the parent's checkpoint keeps in `__subgraphStates` under the run ID of
+that child. `readSuspendMeta` reads it there.
+
 A child that waits on anything else still gives its parents the reason `human-gate`.
 
 ### D8. Parallel branches
@@ -176,6 +181,7 @@ Checked with the published 3.0.0 engine:
 | --- | --- |
 | a checkpoint that this version wrote at such a stop | It resumes the run and enters the node with the same effect key. It loses the `inbox` and `approvalIds` that the checkpoint set aside. |
 | a journal that holds an interruption | It replays the interruption as a failed attempt. The run fails, or takes the error edge of the node. If the node has attempts left, the next one finds no entry and the replay is refused (`node_input_mismatch`). In a `mapSubgraph`, the item ends in error and the parent goes on, so the replay can end with a completed run. |
+| a journal recorded by the resume of such a stop | The replay starts from the checkpoint of the stop, and 3.0.0 leaves `__suspend` in the channels of that run. The node finds no entry at its first attempt and the replay is refused (`node_input_mismatch`). If the node is in a child run, it is served as recorded, and the refusal comes at the next host node of the top run, if there is one. |
 | an interruption from a newer SDK | The node fails, because 3.0.0 expects text. |
 
 This version reads the checkpoints and journals of 3.0.0 as before.
@@ -209,6 +215,9 @@ This version reads the checkpoints and journals of 3.0.0 as before.
 - Two items of a `mapSubgraph` that have the same channels share one key in the replay journal
   (ADR 0045). A replay serves that key in the order of the recorded answers, so it can give the
   stop, and its reference, to the other item.
+- A replay only queues the inputs that the checkpoint of a stop set aside (D3), not those that the
+  host gave with `inbox` at the start of the run or with a resume. If a node read one of these, D6
+  does not hold: the replay is refused (`node_input_mismatch`), as it is in 3.0.0.
 - After a resume, the inputs of `inbox` live in memory again. If the worker dies before the nodes
   they are for have finished, they are lost, like any input queued with `send`.
 - The callbacks of the C ABI return text only, so a host over the C ABI cannot give this answer yet.
