@@ -18,6 +18,11 @@ All notable changes to the Ailu engine are documented here. The project follows
 - Rust `ArtifactFsBackend` now resolves only artifacts that match its run and the requested path.
 - TypeScript `InMemoryCallbackManager.emit` now calls methods with the handler as `this`, so
   `MetricsCallbackHandler` counts node and chain events and records chain durations.
+- `import { verifyCapsule } from "@ailu-ai/verify"`, the library use shown in the package README,
+  now works. The package declared only the `ailu-verify` bin, so Node failed to resolve the
+  package name with `ERR_MODULE_NOT_FOUND`. It now sets `main` to `dist/index.js`. Every path that
+  resolved in 3.0.0, such as `@ailu-ai/verify/dist/index.js`, still does. The library API still
+  ships without TypeScript types.
 
 ### Known limits
 
