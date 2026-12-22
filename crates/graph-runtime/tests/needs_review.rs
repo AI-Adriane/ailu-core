@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::future::{pending, ready, Future};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ailu_graph_core::{GraphState, GraphStatus, NodeId, RunId};
@@ -404,20 +404,21 @@ enum Failure {
 
 /// Run `graphs`, whose `send` is unsure at its first two entries, to the end of its four passes
 /// while the store fails one `write`. The inputs go to `target`: "a" and "b" before the start, "c"
-/// and "d" at the first two interruptions, a stop or the failure. Gives what each entry read.
+/// and "d" at the first two interruptions, a stop or the failure. Gives what each entry read, or
+/// `None` when the run has fewer writes.
 async fn reads_around(
     graphs: &[Value],
     target: &str,
     failure: Failure,
     write: usize,
-) -> Vec<Option<Value>> {
+) -> Option<Vec<(u64, Channels)>> {
     let entries = Entries::default();
     let already_committed = matches!(failure, Failure::TransitionAlreadyCommitted);
     let sink = FailsAt::new(write, already_committed);
     let runtime = runtime(graphs, &entries, |entry, _| entry <= 2);
     let runtime = match failure {
-        Failure::CheckpointSink => runtime.with_checkpoint_sink(sink),
-        _ => with_transitions(runtime, sink),
+        Failure::CheckpointSink => runtime.with_checkpoint_sink(sink.clone()),
+        _ => with_transitions(runtime, sink.clone()),
     };
     let (run, target, send) = (
         RunId::from("run"),
@@ -428,56 +429,67 @@ async fn reads_around(
     runtime.send(&target, &send, json!("b"));
     let input = Channels::from([("passes".to_owned(), json!(4))]);
     let mut later = ["c", "d"].into_iter();
-    let mut failures = 0;
     let mut outcome = runtime.start(run.clone(), input).await;
     loop {
         match &outcome {
             Ok(state) if state.status == GraphStatus::Completed => break,
             Ok(state) => assert_eq!(state.status, GraphStatus::Suspended),
-            Err(error) => {
-                failures += 1;
-                // The stored checkpoint is the one to go on from (ADR 0061).
-                if let RuntimeError::Transition(TransitionError::AlreadyCommitted(receipt)) = error
-                {
-                    let stored = serde_json::from_value(receipt.checkpoint.clone()).unwrap();
-                    runtime.checkpointer().save(stored);
+            // The stored checkpoint is the one to go on from (ADR 0061).
+            Err(RuntimeError::Transition(TransitionError::AlreadyCommitted(receipt))) => {
+                let stored: Checkpoint =
+                    serde_json::from_value(receipt.checkpoint.clone()).unwrap();
+                let ended = stored.graph_state.status == GraphStatus::Completed;
+                if ended && stored.run_id == run {
+                    break;
                 }
+                runtime.checkpointer().save(stored);
             }
+            Err(_) => {}
         }
         if let Some(input) = later.next() {
             runtime.send(&target, &send, json!(input));
         }
         outcome = runtime.resume(&run).await;
     }
-    assert_eq!(failures, 1, "{failure:?} at write {write}");
-    injected(&entries)
+    let entries = entries.lock().unwrap().clone();
+    (sink.writes.load(Ordering::SeqCst) >= write).then_some(entries)
 }
 
 #[tokio::test]
-async fn one_failed_write_around_a_stop_changes_nothing_of_what_the_node_reads() {
+async fn whichever_write_fails_a_node_reads_the_same_at_the_same_version() {
     let root = [looping("root")];
     let nested = [parent("root", "child"), looping("child")];
-    // The first two entries are the ones that stopped: a resume reads their input again.
-    let expected = ["a", "a", "a", "b", "c", "d"].map(|input| Some(json!(input)));
+    let inputs = ["a", "b", "c", "d"].map(|input| json!(input));
     let mut wrong = Vec::new();
-    // Every write from the first stop to the entry of the second resume. A root run writes its
-    // entry, then a stop and the entry of a resume, twice. With a child, each is written by both.
-    for (graphs, target, writes) in [
-        (&root[..], "run", 2..=5),
-        (&nested[..], "run:child", 2..=10),
-    ] {
-        for write in writes {
-            for failure in [
-                Failure::TransitionRefused,
-                Failure::TransitionAlreadyCommitted,
-                Failure::CheckpointSink,
-            ] {
-                let read = reads_around(graphs, target, failure, write).await;
-                if read != expected {
-                    let read: Vec<Value> = read.into_iter().map(|input| json!(input)).collect();
-                    wrong.push(format!("{target}, {failure:?}, {write}: {}", json!(read)));
+    for (graphs, target) in [(&root[..], "run"), (&nested[..], "run:child")] {
+        for failure in [
+            Failure::TransitionRefused,
+            Failure::TransitionAlreadyCommitted,
+            Failure::CheckpointSink,
+        ] {
+            // The first write is the entry of the run: without it, there is nothing to resume.
+            let mut write = 2;
+            while let Some(entries) = reads_around(graphs, target, failure, write).await {
+                let mut passes = BTreeMap::new();
+                let same = entries
+                    .iter()
+                    .all(|(version, read)| passes.entry(version).or_insert(read) == &read);
+                let read: Vec<_> = passes.values().map(|c| c.get("__injected")).collect();
+                if !same || read != inputs.each_ref().map(Some) {
+                    let entry =
+                        |(version, c): &(u64, Channels)| json!([version, c.get("__injected")]);
+                    let entries: Vec<Value> = entries.iter().map(entry).collect();
+                    wrong.push(format!(
+                        "{target}, {failure:?}, {write}: {}",
+                        json!(entries)
+                    ));
                 }
+                write += 1;
             }
+            assert!(
+                write > 10,
+                "{target}, {failure:?}: the last write is {write}"
+            );
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -581,55 +593,34 @@ async fn a_stop_abandoned_during_its_write_loses_no_input() {
     assert_eq!(injected(&entries), read);
 }
 
-/// A store that fails its first writes of a checkpoint of `run` that has this `status`.
-struct Unreliable {
-    run: &'static str,
-    status: GraphStatus,
-    failures: AtomicUsize,
-    /// Whether it never answers, instead of an error.
-    hangs: bool,
-    /// The run of each `completed` checkpoint it kept.
-    completed: Mutex<Vec<String>>,
-}
+/// A store that refuses, once each, the checkpoints of a run in a status.
+#[derive(Default)]
+struct Refuses(Mutex<Vec<(&'static str, GraphStatus)>>);
 
-impl Unreliable {
-    fn new(run: &'static str, status: GraphStatus, failures: usize, hangs: bool) -> Arc<Self> {
-        Arc::new(Self {
-            run,
-            status,
-            failures: AtomicUsize::new(failures),
-            hangs,
-            completed: Mutex::default(),
-        })
+impl Refuses {
+    fn next(&self, run: &'static str, status: GraphStatus) {
+        self.0.lock().unwrap().push((run, status));
     }
 }
 
-impl CheckpointSink for Unreliable {
+impl CheckpointSink for Refuses {
     fn keep(
         &self,
         checkpoint: Checkpoint,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> {
         let state = checkpoint.graph_state;
-        let left = self.failures.load(Ordering::SeqCst);
-        if left > 0 && state.run_id.as_str() == self.run && state.status == self.status {
-            self.failures.store(left - 1, Ordering::SeqCst);
-            if self.hangs {
-                return Box::pin(pending());
+        let mut refused = self.0.lock().unwrap();
+        let found = refused
+            .iter()
+            .position(|(run, status)| *run == state.run_id.as_str() && *status == state.status);
+        Box::pin(ready(match found {
+            Some(index) => {
+                refused.remove(index);
+                Err("store unavailable".to_owned())
             }
-            return Box::pin(ready(Err("store unavailable".to_owned())));
-        }
-        if state.status == GraphStatus::Completed {
-            self.completed.lock().unwrap().push(state.run_id.0);
-        }
-        Box::pin(ready(Ok(())))
+            None => Ok(()),
+        }))
     }
-}
-
-/// Each run that said its end, in order.
-fn ends(runtime: &GraphRuntime) -> Vec<String> {
-    let events = events(runtime).into_iter();
-    let ends = events.filter_map(|event| event.strip_prefix("run_completed ").map(str::to_owned));
-    ends.collect()
 }
 
 /// `send`, once.
@@ -638,111 +629,177 @@ fn single(id: &str) -> Value {
     graph(id, json!([node]), json!([]))
 }
 
-#[tokio::test]
-async fn an_item_that_finished_does_not_run_again_after_the_stop_of_another_was_not_kept() {
-    let entries = Entries::default();
-    let runtime = runtime(&[mapped(), single("item")], &entries, |entry, state| {
-        entry <= 2 && state.channels["n"] == json!(1)
-    });
-    let store = Unreliable::new("run:item:1", GraphStatus::Suspended, 1, false);
-    let runtime = runtime.with_checkpoint_sink(store.clone());
-    let run = RunId::from("run");
-    let input = Channels::from([("items".to_owned(), json!([{ "n": 0 }, { "n": 1 }]))]);
-    let started = runtime.start(run.clone(), input).await;
-    assert!(
-        matches!(started, Err(RuntimeError::CheckpointSaveFailed(..))),
-        "{started:?}"
-    );
-    let done = runtime.resume(&run).await.unwrap();
-    assert_eq!(done.status, GraphStatus::Completed);
-    for item in [0, 1] {
-        assert_eq!(done.channels["results"][item]["pass"], json!(1));
-    }
-    let entries = entries.lock().unwrap();
-    let entered = |item: u64| {
-        let entries = entries.iter().filter(|(_, c)| c["n"] == json!(item));
-        entries.count()
+/// `first`, then `second`, for a `send` and a human gate.
+fn gated(id: &str, first: &str, second: &str) -> Value {
+    let node = |id: &str| {
+        let node_type = if id == "send" { "action" } else { "human-gate" };
+        json!({ "id": id, "type": node_type, "label": id })
     };
-    assert_eq!((entered(0), entered(1)), (1, 2));
-    // The first item ended before the failure, and its end was kept then: it is not said again.
-    let ended = ["run:item:0", "run:item:1", "run"];
-    assert_eq!(*store.completed.lock().unwrap(), ended);
-    assert_eq!(ends(&runtime), ended);
+    let edge = json!({ "id": "e", "from": first, "to": second, "type": "default" });
+    graph(id, json!([node(first), node(second)]), json!([edge]))
+}
+
+fn two_items() -> Channels {
+    Channels::from([("items".to_owned(), json!([{ "n": 0 }, { "n": 1 }]))])
+}
+
+/// What `send` was entered with for the item `n`.
+fn entries_of(entries: &Entries, n: u64) -> Vec<(u64, Channels)> {
+    let entries = entries.lock().unwrap();
+    let of_item = entries.iter().filter(|(_, c)| c["n"] == json!(n));
+    of_item.cloned().collect()
 }
 
 #[tokio::test]
-async fn a_run_whose_last_checkpoint_was_not_kept_only_has_its_end_left_to_keep_and_say() {
-    let root = [single("root")];
-    let nested = [parent("root", "child"), single("child")];
-    let mapped = [mapped(), single("item")];
-    let mut wrong = Vec::new();
-    for (graphs, failing, ended) in [
-        (&root[..], "run", &["run"][..]),
-        (&nested[..], "run:child", &["run:child", "run"][..]),
-        (&nested[..], "run", &["run:child", "run"][..]),
-        (&mapped[..], "run:item:0", &["run:item:0", "run"][..]),
+async fn a_refused_stop_of_an_item_waits_in_its_parent_and_a_finished_item_does_not_run_again() {
+    let direct = [mapped(), single("item")];
+    let nested = [mapped(), parent("item", "child"), single("child")];
+    let (item, child) = ("run:item:1", "run:item:1:child");
+    for (graphs, uncertain, refused, said) in [
+        (&direct[..], item, &[item][..], &["run item"][..]),
+        (&direct[..], item, &[item, "run"][..], &[][..]),
+        (
+            &nested[..],
+            child,
+            &[child][..],
+            &["run:item:1 child", "run item"][..],
+        ),
+        (&nested[..], child, &[child, item, "run"][..], &[][..]),
     ] {
-        // The host gives up on a store that hangs, which drops the run during its write.
-        for (failures, hangs) in [(1, false), (2, false), (1, true), (2, true)] {
-            let case = format!("{failing} of {ended:?}, {failures} failures, hangs: {hangs}");
+        for cancelled in [false, true] {
+            let case = format!("{refused:?} refused, cancelled: {cancelled}");
             let entries = Entries::default();
-            let store = Unreliable::new(failing, GraphStatus::Completed, failures, hangs);
-            let runtime =
-                runtime(graphs, &entries, |_, _| false).with_checkpoint_sink(store.clone());
+            let store = Arc::new(Refuses::default());
+            for run in refused {
+                store.next(run, GraphStatus::Suspended);
+            }
+            let cancel = Arc::new(AtomicBool::new(false));
+            let asked = Arc::clone(&cancel);
+            let runtime = runtime(graphs, &entries, |entry, state| {
+                entry <= 2 && state.channels["n"] == json!(1)
+            })
+            .with_checkpoint_sink(store)
+            .with_cancel_check(Arc::new(move || asked.load(Ordering::SeqCst)));
             let run = RunId::from("run");
-            let input = Channels::from([("items".to_owned(), json!([{ "n": 0 }]))]);
-            let failed = tokio::select! {
-                biased;
-                started = runtime.start(run.clone(), input) => started.is_err(),
-                () = ready(()) => hangs,
+
+            let started = runtime.start(run.clone(), two_items()).await;
+            let stopped = if refused.contains(&"run") {
+                assert!(
+                    matches!(started, Err(RuntimeError::CheckpointSaveFailed(..))),
+                    "{case}: {started:?}"
+                );
+                runtime.checkpointer().load(&run).unwrap().graph_state
+            } else {
+                started.unwrap_or_else(|error| panic!("{case}: {error:?}"))
             };
-            assert!(failed, "{case}");
-            for _ in 1..failures {
-                let failed = tokio::select! {
-                    biased;
-                    resumed = runtime.resume(&run) => resumed.is_err(),
-                    () = ready(()) => hangs,
-                };
-                assert!(failed, "{case}");
+            assert_eq!(stopped.status, GraphStatus::Suspended, "{case}");
+            assert_eq!(wait(&stopped), review(&[call(uncertain, 0)]), "{case}");
+            // A run whose stop was refused does not say it.
+            let said = said.iter();
+            let said = said.map(|stop| format!("run_suspended {stop} recovery_needs_review"));
+            assert_eq!(stops(&runtime), said.collect::<Vec<_>>(), "{case}");
+
+            if cancelled {
+                cancel.store(true, Ordering::SeqCst);
+                let state = runtime.resume(&run).await.unwrap();
+                assert_eq!(state.status, GraphStatus::Cancelled, "{case}");
+                cancel.store(false, Ordering::SeqCst);
             }
             let done = runtime.resume(&run).await.unwrap();
             assert_eq!(done.status, GraphStatus::Completed, "{case}");
-            let entered = entries.lock().unwrap().len();
-            let kept = store.completed.lock().unwrap().clone();
-            let said = ends(&runtime);
-            if entered != 1 || kept != ended || said != ended {
-                wrong.push(format!(
-                    "{case}: entered {entered}, kept {kept:?}, said {said:?}"
-                ));
+            for item in [0, 1] {
+                assert_eq!(done.channels["results"][item]["pass"], json!(1), "{case}");
             }
+            assert_eq!(entries_of(&entries, 0).len(), 1, "{case}");
+            let unsure = entries_of(&entries, 1);
+            assert_eq!(unsure.len(), 2, "{case}");
+            assert_eq!(unsure[0], unsure[1], "{case}");
         }
     }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[tokio::test]
-async fn an_item_that_finished_does_not_run_again_after_the_stop_of_another_was_abandoned() {
-    let entries = Entries::default();
-    let runtime = runtime(&[mapped(), single("item")], &entries, |entry, state| {
-        entry <= 2 && state.channels["n"] == json!(1)
-    });
-    let store = Unreliable::new("run:item:1", GraphStatus::Suspended, 1, true);
-    let runtime = runtime.with_checkpoint_sink(store.clone());
-    let run = RunId::from("run");
-    let input = Channels::from([("items".to_owned(), json!([{ "n": 0 }, { "n": 1 }]))]);
-    tokio::select! {
-        biased;
-        started = runtime.start(run.clone(), input) => panic!("{started:?}"),
-        () = ready(()) => {}
+async fn an_item_that_could_not_be_entered_again_still_waits_on_its_call() {
+    for another_process in [false, true] {
+        let entries = Entries::default();
+        let build = || {
+            runtime(
+                &[mapped(), gated("item", "send", "review")],
+                &entries,
+                |entry, state| entry == 1 && state.channels["n"] == json!(0),
+            )
+        };
+        let store = Arc::new(Refuses::default());
+        let runtime = build().with_checkpoint_sink(store.clone());
+        let (run, item) = (RunId::from("run"), RunId::from("run:item:0"));
+        for input in ["a", "b"] {
+            runtime.send(&item, &NodeId::from("send"), json!(input));
+        }
+        let stopped = runtime.start(run.clone(), two_items()).await.unwrap();
+        let uncertain = review(&[call("run:item:0", 0)]);
+        assert_eq!(wait(&stopped), uncertain);
+
+        // The host resumes for the other item, which waits at its gate.
+        store.next("run:item:0", GraphStatus::Running);
+        let waiting = runtime.resume(&run).await.unwrap();
+        assert_eq!(waiting.status, GraphStatus::Suspended);
+        assert_eq!(wait(&waiting), uncertain);
+        assert_eq!(entries_of(&entries, 0).len(), 1);
+
+        let next = if another_process { build() } else { runtime };
+        let gate = resume_elsewhere(&next, &waiting).await;
+        assert_eq!(gate.status, GraphStatus::Suspended);
+        assert_eq!(wait(&gate), None);
+        let read = entries_of(&entries, 0);
+        assert_eq!(read.len(), 2);
+        assert_eq!(read[0], read[1], "the same version, channels and input");
+        assert_eq!(read[0].1["__injected"], json!("a"));
+
+        let done = resume_elsewhere(&next, &gate).await;
+        assert_eq!(done.status, GraphStatus::Completed);
+        for item in [0, 1] {
+            assert_eq!(done.channels["results"][item]["pass"], json!(1));
+        }
+        assert_eq!(entries_of(&entries, 1).len(), 1);
     }
+}
+
+#[tokio::test]
+async fn an_item_whose_gate_was_refused_ends_in_error_and_its_action_never_runs() {
+    let entries = Entries::default();
+    let store = Arc::new(Refuses::default());
+    store.next("run:item:0", GraphStatus::Suspended);
+    let graphs = [mapped(), gated("item", "review", "send")];
+    let runtime = runtime(&graphs, &entries, |_, _| false).with_checkpoint_sink(store);
+    let run = RunId::from("run");
+    let stopped = runtime.start(run.clone(), two_items()).await.unwrap();
+    assert_eq!(stopped.status, GraphStatus::Suspended);
+    // The gate of the other item is answered.
     let done = runtime.resume(&run).await.unwrap();
     assert_eq!(done.status, GraphStatus::Completed);
-    let entries = entries.lock().unwrap();
-    let first = entries.iter().filter(|(_, c)| c["n"] == json!(0));
-    assert_eq!(first.count(), 1);
-    let ended = ["run:item:0", "run:item:1", "run"];
-    assert_eq!(*store.completed.lock().unwrap(), ended);
-    assert_eq!(ends(&runtime), ended);
+    let error = done.channels["results"][0]["error"].as_str().unwrap();
+    assert!(error.contains("store unavailable"), "{error}");
+    assert_eq!(done.channels["results"][1]["pass"], json!(1));
+    assert!(entries_of(&entries, 0).is_empty());
+}
+
+#[tokio::test]
+async fn an_item_refused_after_its_call_was_settled_ends_in_error() {
+    let entries = Entries::default();
+    let store = Arc::new(Refuses::default());
+    let graphs = [mapped(), single("item")];
+    let runtime =
+        runtime(&graphs, &entries, |entry, _| entry == 1).with_checkpoint_sink(store.clone());
+    let run = RunId::from("run");
+    let input = Channels::from([("items".to_owned(), json!([{ "n": 0 }]))]);
+    let stopped = runtime.start(run.clone(), input).await.unwrap();
+    assert_eq!(wait(&stopped), review(&[call("run:item:0", 0)]));
+    store.next("run:item:0", GraphStatus::Completed);
+    let done = runtime.resume(&run).await.unwrap();
+    assert_eq!(done.status, GraphStatus::Completed);
+    let error = done.channels["results"][0]["error"].as_str().unwrap();
+    assert!(error.contains("store unavailable"), "{error}");
+    assert_eq!(entries_of(&entries, 0).len(), 2);
 }
 
 #[tokio::test]
@@ -876,30 +933,6 @@ async fn one_unsure_item_names_the_reason_whatever_its_siblings_wait_on() {
         assert_eq!(state.status, GraphStatus::Completed);
         assert_eq!(state.channels["results"].as_array().unwrap().len(), 3);
     }
-}
-
-#[tokio::test]
-async fn an_item_whose_stop_was_not_kept_is_not_finished() {
-    let entries = Entries::default();
-    // The writes: the entry of the run, the entry of the item, the stop of the item.
-    let runtime = runtime(&[mapped(), looping("item")], &entries, |entry, _| {
-        entry == 1
-    })
-    .with_checkpoint_sink(FailsAt::new(3, false));
-    let run = RunId::from("run");
-    let input = Channels::from([("items".to_owned(), json!([{ "n": 0 }]))]);
-    let started = runtime.start(run.clone(), input).await;
-    assert!(
-        matches!(started, Err(RuntimeError::CheckpointSaveFailed(..))),
-        "{started:?}"
-    );
-
-    let done = runtime.resume(&run).await.unwrap();
-    assert_eq!(done.status, GraphStatus::Completed);
-    assert_eq!(done.channels["results"][0]["pass"], json!(2));
-    let entries = entries.lock().unwrap();
-    assert_eq!(entries.len(), 3);
-    assert_eq!(entries[0], entries[1]);
 }
 
 #[tokio::test]
