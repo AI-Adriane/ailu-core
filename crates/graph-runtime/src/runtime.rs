@@ -685,28 +685,6 @@ fn review_calls(channels: &BTreeMap<String, Value>) -> Option<Vec<Value>> {
     })
 }
 
-/// Drop the suspend metadata once the suspension is resolved. A review wait (ADR 0063) gives back
-/// what it set aside: the answered approval ids, and the queued inputs, returned for the caller to
-/// requeue.
-fn settle_suspension(channels: &mut BTreeMap<String, Value>) -> Inputs {
-    let Some(Value::Object(mut meta)) = channels.remove(SUSPEND_META_KEY) else {
-        return Inputs::new();
-    };
-    if let Some(ids) = meta.remove("approvalIds") {
-        channels.insert(APPROVAL_IDS_CHANNEL.to_owned(), ids);
-    }
-    meta.remove("inbox")
-        .and_then(|inbox| serde_json::from_value(inbox).ok())
-        .unwrap_or_default()
-}
-
-/// Whether the transition sink refused a checkpoint, which then exists nowhere. A failed checkpoint
-/// sink leaves it in memory, and `AlreadyCommitted` says it is stored.
-fn transition_refused(persisted: &Result<GraphState, RuntimeError>) -> bool {
-    matches!(persisted, Err(RuntimeError::Transition(error))
-        if !matches!(error, TransitionError::AlreadyCommitted(_)))
-}
-
 /// Inject a delivered signal's payload under `__signals[name]`.
 fn set_signal_payload(channels: &mut BTreeMap<String, Value>, name: &str, payload: Value) {
     let mut map = match channels.get(SIGNALS_KEY) {
@@ -756,6 +734,20 @@ pub type CancelCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 /// A run's queued inputs ([`GraphRuntime::send`]), by node id, oldest first.
 type Inputs = BTreeMap<String, Vec<Value>>;
 
+/// The inputs a run has yet to read. A node reads those [`GIVEN_BACK`] before those [`SENT`].
+type Inbox = [Inputs; 2];
+
+/// Inputs held by the checkpoint of a stop (ADR 0063).
+const GIVEN_BACK: usize = 0;
+/// Inputs that no checkpoint holds.
+const SENT: usize = 1;
+
+fn append(queue: &mut Inputs, inputs: Inputs) {
+    for (node_id, inputs) in inputs {
+        queue.entry(node_id).or_default().extend(inputs);
+    }
+}
+
 struct ProtectedTransitions {
     root: RunId,
     mode: TransitionMode,
@@ -775,7 +767,7 @@ pub struct GraphRuntime {
     subgraphs: HashMap<String, SubgraphEntry>,
     /// Dynamic-message inbox (`send`): FIFO inputs queued per run then node, each
     /// consumed by the target node's next execution (the reserved `__injected` channel).
-    inbox: Mutex<HashMap<String, Inputs>>,
+    inbox: Mutex<HashMap<String, Inbox>>,
     seq: AtomicU64,
     /// The wall-clock seam (ADR 0038, replay-as-evidence). Defaults to `SystemClock` (live
     /// runs unchanged); a replay injects a `RecordedClock` so re-execution reproduces the
@@ -836,32 +828,39 @@ impl GraphRuntime {
             .lock()
             .expect("inbox mutex poisoned")
             .entry(run_id.0.clone())
-            .or_default()
+            .or_default()[SENT]
             .entry(node_id.0.clone())
             .or_default()
             .push(input);
     }
 
-    /// Pop the next queued input for a node (FIFO), if any.
-    fn consume_injected_input(&self, run_id: &RunId, node_id: &NodeId) -> Option<Value> {
-        let mut inbox = self.inbox.lock().expect("inbox mutex poisoned");
-        let queue = inbox.get_mut(&run_id.0)?.get_mut(&node_id.0)?;
-        if queue.is_empty() {
-            None
-        } else {
-            Some(queue.remove(0))
-        }
+    /// Pop the next queued input for a node (FIFO), if any, with the queue it came from.
+    fn consume_injected_input(&self, run_id: &RunId, node_id: &NodeId) -> Option<(usize, Value)> {
+        let mut inboxes = self.inbox.lock().expect("inbox mutex poisoned");
+        let queues = inboxes.get_mut(&run_id.0)?;
+        queues.iter_mut().enumerate().find_map(|(index, queue)| {
+            let queue = queue
+                .get_mut(&node_id.0)
+                .filter(|queue| !queue.is_empty())?;
+            Some((index, queue.remove(0)))
+        })
     }
 
-    /// Put inputs back at the head of a run's queues, ahead of any sent since.
-    fn requeue(&self, run_id: &RunId, inputs: Inputs) {
-        let mut inbox = self.inbox.lock().expect("inbox mutex poisoned");
-        let queues = inbox.entry(run_id.0.clone()).or_default();
-        for (node_id, mut inputs) in inputs {
-            let queue = queues.entry(node_id).or_default();
-            inputs.append(queue);
-            *queue = inputs;
+    /// Drop the suspend metadata once the suspension is resolved. A review wait (ADR 0063) gives
+    /// back what it set aside: the answered approval ids, and the queued inputs. These replace the
+    /// ones given back before, so entering the same stop again leaves the same queue.
+    fn settle_suspension(&self, run_id: &RunId, channels: &mut BTreeMap<String, Value>) {
+        let review = review_calls(channels).is_some();
+        let Some(meta) = channels.remove(SUSPEND_META_KEY).filter(|_| review) else {
+            return;
+        };
+        if let Some(ids) = meta.get("approvalIds") {
+            channels.insert(APPROVAL_IDS_CHANNEL.to_owned(), ids.clone());
         }
+        let given_back = meta.get("inbox").cloned().unwrap_or_default();
+        let mut inboxes = self.inbox.lock().expect("inbox mutex poisoned");
+        inboxes.entry(run_id.0.clone()).or_default()[GIVEN_BACK] =
+            serde_json::from_value(given_back).unwrap_or_default();
     }
 
     /// Register the subgraphs that `subgraph`-type nodes resolve into, keyed by
@@ -1068,7 +1067,7 @@ impl GraphRuntime {
             && (is_gate || matches!(suspend_reason.as_deref(), Some("timer") | Some("signal")));
 
         // The suspension is being resolved — drop its metadata before continuing.
-        let queued = settle_suspension(&mut state.channels);
+        self.settle_suspension(&state.run_id, &mut state.channels);
 
         let next = if let Some(revision) = revision {
             let gate = &state.current_node_id;
@@ -1130,13 +1129,8 @@ impl GraphRuntime {
             timestamp: self.now_string(),
         });
 
-        let run_id = state.run_id.clone();
-        let entered = self.persist_boundary(state, true, |_| None).await;
-        // A refused entry leaves the stop as the latest checkpoint, which still holds the inputs.
-        if !transition_refused(&entered) {
-            self.requeue(&run_id, queued);
-        }
-        self.run_loop(entered?, ctx).await
+        let state = self.persist_boundary(state, true, |_| None).await?;
+        self.run_loop(state, ctx).await
     }
 
     /// Patch a suspended run's channels and mark it runnable again — the seam a
@@ -1256,8 +1250,7 @@ impl GraphRuntime {
         state.run_id = self.create_fork_run_id(run_id);
         // ADR 0063: a review wait runs its node again, so a fork enters it as a resume does.
         if review_calls(&state.channels).is_some() {
-            let queued = settle_suspension(&mut state.channels);
-            self.requeue(&state.run_id, queued);
+            self.settle_suspension(&state.run_id, &mut state.channels);
         }
         state.status = GraphStatus::Running;
         state.checkpoint_id = None;
@@ -1404,7 +1397,10 @@ impl GraphRuntime {
                     .nodes
                     .resolve(&node_id)
                     .ok_or_else(|| RuntimeError::NoHandler(node_id.0.clone()))?;
-                handler(with_injected(&state, injected.as_ref()))
+                handler(with_injected(
+                    &state,
+                    injected.as_ref().map(|(_, input)| input),
+                ))
             };
             let output = future.await;
 
@@ -1481,11 +1477,11 @@ impl GraphRuntime {
         // nothing it returned is applied, and the version does not move: the resume enters it as
         // the same occurrence, with the same channels, queued input and effect key.
         if let Some(call) = output.take_review_call() {
-            if let Some(input) = injected {
-                self.requeue(
-                    &state.run_id,
-                    Inputs::from([(node_id.0.clone(), vec![input])]),
-                );
+            if let Some((queue, input)) = injected {
+                let mut inboxes = self.inbox.lock().expect("inbox mutex poisoned");
+                let inbox = inboxes.entry(state.run_id.0.clone()).or_default();
+                let queue = inbox[queue].entry(node_id.0.clone()).or_default();
+                queue.insert(0, input);
             }
             // Approvals already answered are no request of this wait, so a governed host clears
             // the channel. The node read them, so they are set aside for its resume.
@@ -1725,8 +1721,8 @@ impl GraphRuntime {
     }
 
     /// Suspend until a person has settled `calls` (ADR 0063). The checkpoint also takes what the
-    /// resume must give back ([`settle_suspension`]): the run's queued inputs, which otherwise live
-    /// in memory only, and the `answered` approval ids the interrupted node read.
+    /// resume must give back ([`Self::settle_suspension`]): the run's queued inputs, which otherwise
+    /// live in memory only, and the `answered` approval ids the interrupted node read.
     async fn suspend_for_review(
         &self,
         mut state: GraphState,
@@ -1737,26 +1733,36 @@ impl GraphRuntime {
         let mut meta = serde_json::Map::new();
         meta.insert("reason".to_owned(), Value::from(RECOVERY_NEEDS_REVIEW));
         meta.insert("calls".to_owned(), Value::Array(calls));
-        let mut inputs = self
-            .inbox
-            .lock()
-            .expect("inbox mutex poisoned")
-            .remove(&state.run_id.0)
-            .unwrap_or_default();
-        inputs.retain(|_, queue| !queue.is_empty());
-        if !inputs.is_empty() {
-            meta.insert("inbox".to_owned(), serde_json::json!(inputs));
-        }
         if !answered.is_empty() {
             meta.insert("approvalIds".to_owned(), Value::Array(answered));
         }
+        let run_id = state.run_id.clone();
+        let before = {
+            let mut inboxes = self.inbox.lock().expect("inbox mutex poisoned");
+            let inbox = inboxes.entry(run_id.0.clone()).or_default();
+            let before = inbox.clone();
+            let sent = std::mem::take(&mut inbox[SENT]);
+            append(&mut inbox[GIVEN_BACK], sent);
+            inbox[GIVEN_BACK].retain(|_, queue| !queue.is_empty());
+            if !inbox[GIVEN_BACK].is_empty() {
+                meta.insert("inbox".to_owned(), serde_json::json!(inbox[GIVEN_BACK]));
+            }
+            before
+        };
         state
             .channels
             .insert(SUSPEND_META_KEY.to_owned(), Value::Object(meta));
-        let run_id = state.run_id.clone();
         let stopped = self.suspend(state, node_id, RECOVERY_NEEDS_REVIEW).await;
-        if transition_refused(&stopped) {
-            self.requeue(&run_id, inputs);
+        // The transition sink refused the checkpoint, so it exists nowhere: each input returns to
+        // its place, ahead of any sent since. A failed checkpoint sink leaves the checkpoint in
+        // memory, and `AlreadyCommitted` says it is stored.
+        if matches!(&stopped, Err(RuntimeError::Transition(error))
+            if !matches!(error, TransitionError::AlreadyCommitted(_)))
+        {
+            let mut inboxes = self.inbox.lock().expect("inbox mutex poisoned");
+            let inbox = inboxes.entry(run_id.0).or_default();
+            let [_, since] = std::mem::replace(inbox, before);
+            append(&mut inbox[SENT], since);
         }
         stopped
     }
