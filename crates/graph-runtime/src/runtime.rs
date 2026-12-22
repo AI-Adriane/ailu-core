@@ -845,7 +845,7 @@ impl GraphRuntime {
 
     /// Drop the suspend metadata once the suspension is resolved. A stop on a call (ADR 0063) gives
     /// back what its node had read: the answered approval ids, the queued input, or its absence.
-    fn settle_suspension(&self, state: &mut GraphState) {
+    fn settle_suspension(&self, state: &mut GraphState, graph: &GraphDefinition) {
         let stopped_on_a_call = review_calls(&state.channels).is_some();
         let meta = state.channels.remove(SUSPEND_META_KEY);
         let Some(Value::Object(mut meta)) = meta.filter(|_| stopped_on_a_call) else {
@@ -853,6 +853,12 @@ impl GraphRuntime {
         };
         if let Some(ids) = meta.remove("approvalIds") {
             state.channels.insert(APPROVAL_IDS_CHANNEL.to_owned(), ids);
+        }
+        // A graph that declares this channel started with it empty.
+        if graph.channels.contains_key(SUSPEND_META_KEY) {
+            state
+                .channels
+                .insert(SUSPEND_META_KEY.to_owned(), Value::Null);
         }
         let input = meta.remove("injected");
         self.give_back(&state.run_id, &state.current_node_id, state.version, input);
@@ -1062,7 +1068,7 @@ impl GraphRuntime {
             && (is_gate || matches!(suspend_reason.as_deref(), Some("timer") | Some("signal")));
 
         // The suspension is being resolved — drop its metadata before continuing.
-        self.settle_suspension(&mut state);
+        self.settle_suspension(&mut state, ctx.graph);
 
         let next = if let Some(revision) = revision {
             let gate = &state.current_node_id;
@@ -1245,7 +1251,7 @@ impl GraphRuntime {
         state.run_id = self.create_fork_run_id(run_id);
         // ADR 0063: a review wait runs its node again, so a fork enters it as a resume does.
         if review_calls(&state.channels).is_some() {
-            self.settle_suspension(&mut state);
+            self.settle_suspension(&mut state, &self.graph);
         }
         state.status = GraphStatus::Running;
         state.checkpoint_id = None;
@@ -1772,12 +1778,12 @@ impl GraphRuntime {
             node.input_mapping.as_ref(),
         ));
 
+        let finished = self.finished_child(&state, &child_run_id);
         // Across a napi boundary every call rebuilds the checkpointer, so a child that
         // suspended on a prior call is absent from `self.checkpointer`. The parent state
         // carries the child's suspended snapshot in `__subgraphStates` (written on the
         // suspend path below); reseed it here so the in-process AND cross-call paths both
         // resume the child rather than restarting it.
-        let finished = self.finished_child(&state, &child_run_id);
         let resume_child = self.restore_child(&state, &child_run_id, child_ctx.graph)?;
 
         // Re-attach to a suspended child if one exists; otherwise start it fresh.
@@ -2171,8 +2177,8 @@ impl GraphRuntime {
         self.persist_checkpoint(state).await
     }
 
-    /// The state of a child that finished during this same execution of its parent's node, whose
-    /// checkpoint was then lost: the child does not run again. A protected child goes back to the
+    /// The state of a child that finished during this same execution of its parent's node, before a
+    /// checkpoint was lost: the child does not run again. A protected child goes back to the
     /// snapshot that its parent holds instead.
     fn finished_child(&self, parent: &GraphState, child: &RunId) -> Option<GraphState> {
         let entry = (parent.run_id.clone(), parent.version);
