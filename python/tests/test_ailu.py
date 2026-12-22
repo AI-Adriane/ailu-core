@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import subprocess
 import sys
 import warnings
 
@@ -1676,6 +1677,239 @@ def test_a_step_that_waits_for_a_signal_reads_its_payload_after_delivery():
     assert seen == [{"amount": 42}]
     assert ailu.read_signal(done["state"], "paid") == {"amount": 42}
     assert ailu.read_signal(done["state"], "other") is None
+
+
+# ---------------------------------------------------------------------------
+# A step that does not know whether a call took effect (ADR 0063).
+# ---------------------------------------------------------------------------
+
+_SEND_TWICE = {
+    "id": "send-twice",
+    "version": "1",
+    "name": "send-twice",
+    "channels": {"pass": {"type": "number", "reducer": "replace", "default": 0}},
+    "nodes": [
+        {
+            "id": "send",
+            "type": "action",
+            "label": "send",
+            "retryPolicy": {"maxAttempts": 3, "backoffMs": 0},
+        }
+    ],
+    "edges": [
+        {"id": "e", "from": "send", "to": "send", "type": "conditional", "condition": "again"}
+    ],
+    "entryNodeId": "send",
+}
+
+# One worker: it starts the run, or resumes the state it is given, and its step gives the replies
+# it is told to give: the number of a call it is unsure of, or None once the call is settled.
+_WORKER = """
+import json, sys
+import ailu
+
+asked = json.load(sys.stdin)
+received, events = [], []
+
+def send(node):
+    received.append([node.channels, node.effect_key])
+    unsure_of = asked["replies"].pop(0)
+    if unsure_of is not None:
+        return ailu.recovery_needs_review(call_number=unsure_of)
+    return {"pass": node.channels["pass"] + 1}
+
+runner = ailu.GraphRunner(
+    {"graph": asked["graph"]},
+    nodes={"send": send},
+    conditions={"again": lambda channels: channels["pass"] < 2},
+    on_event=events.append,
+)
+state = asked["state"]
+outcome = runner.run({"order": "o-1"}, run_id="run-1") if state is None else runner.resume(state)
+json.dump({"outcome": outcome, "received": received, "events": events}, sys.stdout)
+"""
+
+
+def _worker(replies, state):
+    asked = json.dumps({"graph": _SEND_TWICE, "replies": replies, "state": state})
+    package = os.path.dirname(os.path.dirname(os.path.abspath(ailu.__file__)))
+    environment = {**os.environ, "PYTHONPATH": package}
+    done = subprocess.run(
+        [sys.executable, "-c", _WORKER],
+        input=asked, env=environment, capture_output=True, text=True, timeout=60,
+    )
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)
+
+
+def test_an_unsure_step_stops_the_run_and_every_worker_that_resumes_it_reads_the_same():
+    workers, state = [], None
+    for replies in [[1], [2], [None, 1], [None]]:
+        workers.append(_worker(replies, state))
+        state = workers[-1]["outcome"]["state"]
+    statuses = [worker["outcome"]["status"] for worker in workers]
+    assert statuses == ["suspended", "suspended", "suspended", "completed"]
+
+    # The step is neither done nor failed, no retry is spent, and the channels are as it found them.
+    events = [(event["type"], event.get("reason")) for event in workers[0]["events"]]
+    assert events == [("node_started", None), ("run_suspended", "recovery_needs_review")]
+    channels = dict(workers[0]["outcome"]["state"]["channels"])
+    assert channels.pop("__suspend")["reason"] == ailu.RECOVERY_NEEDS_REVIEW
+    assert channels == {"order": "o-1", "pass": 0}
+
+    # Two interruptions in a row, then the call is settled: the step read the same all along. The
+    # next pass of the loop has a key of its own.
+    [first], [second], [settled, next_pass], [last] = (worker["received"] for worker in workers)
+    assert first == second == settled
+    assert next_pass == last
+    assert next_pass[1] != first[1]
+
+    calls = [
+        ailu.read_suspend_meta(worker["outcome"]["state"])["calls"] for worker in workers[:3]
+    ]
+    assert calls == [
+        [{"runId": "run-1", "nodeId": "send", "occurrence": occurrence, "callNumber": call_number,
+          "effectKey": key}]
+        for occurrence, call_number, key in [(0, 1, first[1]), (0, 2, first[1]), (1, 1, last[1])]
+    ]
+
+
+def _unsure_until(settled):
+    """A ``send`` unsure of its call 1 until ``settled`` holds a value; keeps what it received."""
+    received = []
+
+    def send(node):
+        received.append(node)
+        return {"receipt": "r-1"} if settled else ailu.recovery_needs_review(call_number=1)
+
+    return send, received
+
+
+def test_a_replay_of_an_unsure_step_stops_again_without_calling_it():
+    send, received = _unsure_until([])
+    runner = ailu.GraphRunner({"graph": _SEND}, nodes={"send": send})
+    saved = os.environ.get("AILU_LLM_RECORD")
+    os.environ["AILU_LLM_RECORD"] = "1"
+    try:
+        started = runner.run({"proposal": "p-1"}, run_id="run-unsure")
+        resumed = runner.resume(started["state"])
+    finally:
+        if saved is None:
+            del os.environ["AILU_LLM_RECORD"]
+        else:
+            os.environ["AILU_LLM_RECORD"] = saved
+    for entry, recorded in [(started["entryState"], started), (started["state"], resumed)]:
+        replayed = runner.replay(entry, "audit", recorded["replayJournal"])
+        assert replayed["status"] == "suspended"
+        assert replayed["state"]["channels"] == recorded["state"]["channels"]
+    assert len(received) == 2, "a replay must never call a step"
+
+
+def test_an_unsure_step_of_a_child_run_names_the_reason_of_every_parent():
+    def over(graph_id, child, **extra):
+        graph = _catalog_graph(
+            [{"id": child, "type": "subgraph", "label": child, "subgraphId": child, **extra}]
+        )
+        return {**graph, "id": graph_id}
+
+    settled, events = [], []
+    send, received = _unsure_until(settled)
+    leaf = {**_SEND, "id": "leaf"}
+    options = {
+        "subgraphs": [over("middle", "leaf"), leaf], "nodes": {"send": send},
+        "on_event": events.append,
+    }
+    root = over("root", "middle")
+    stopped = ailu.run_catalog_graph(root, run_id="run-nested", **options)
+    runs = ["run-nested:middle:leaf", "run-nested:middle", "run-nested"]
+    suspended = [event for event in events if event["type"] == "run_suspended"]
+    assert [(event["runId"], event["reason"]) for event in suspended] == [
+        (run, "recovery_needs_review") for run in runs
+    ]
+    [call] = ailu.read_suspend_meta(stopped["state"])["calls"]
+    assert (call["runId"], call["nodeId"]) == (runs[0], "send")
+    assert ailu.explain_run(stopped["state"])["suspended"]["calls"] == [call]
+    settled.append(True)
+    assert ailu.resume_catalog_graph(root, stopped["state"], **options)["status"] == "completed"
+    assert received[0] == received[1]
+
+
+def test_an_unsure_item_names_the_reason_when_another_waits_at_a_gate():
+    item = _graph(
+        [("send", "action"), ("review", "human-gate")],
+        [{"from": "send", "to": "review", "type": "default"}],
+        "send",
+    )
+    each = {
+        "id": "each", "type": "subgraph", "label": "each", "subgraphId": "g",
+        "mapSubgraph": {"overChannel": "items", "joinAt": "out"},
+    }
+    root = {**_catalog_graph([each]), "id": "root"}
+    for name in ["items", "out"]:
+        root["channels"][name] = {"type": "json", "reducer": "replace"}
+
+    def send(node):
+        if node.channels["proposal"] == "unsure":
+            return ailu.recovery_needs_review(call_number=1)
+        return {"receipt": "r-1"}
+
+    stopped = ailu.run_catalog_graph(
+        root, run_id="run-items", subgraphs=[item], nodes={"send": send},
+        initial_data={"items": [{"proposal": "sent"}, {"proposal": "unsure"}]},
+    )
+    meta = ailu.read_suspend_meta(stopped["state"])
+    assert meta["reason"] == "recovery_needs_review"
+    assert [call["runId"] for call in meta["calls"]] == ["run-items:each:1"]
+
+
+def test_an_unsure_step_after_a_gate_reads_the_same_approvals_when_it_runs_again():
+    engine = ailu.InMemoryApprovalEngine()
+    settled = []
+    send, received = _unsure_until(settled)
+    options = {"nodes": {"send": send}, "approval_engine": engine}
+    waiting = ailu.run_catalog_graph(_GATED_SEND, run_id="run-governed", **options)
+    [request] = engine.get_pending()
+    engine.approve(request["id"], "alice")
+    stopped = ailu.resume_catalog_graph(_GATED_SEND, waiting["state"], **options)
+    assert ailu.read_suspend_meta(stopped["state"])["reason"] == "recovery_needs_review"
+    assert engine.get_pending() == []
+    settled.append(True)
+    done = ailu.resume_catalog_graph(_GATED_SEND, stopped["state"], **options)
+    assert done["status"] == "completed"
+    assert received[0].channels["__approvalIds"] == [request["id"]]
+    assert received[0] == received[1]
+
+
+def test_only_the_step_itself_can_say_that_a_call_needs_a_review():
+    def status(reply, runner=ailu.GraphRunner):
+        return runner({"graph": _SEND}, nodes={"send": lambda node: reply}).run()["status"]
+
+    # A call number that is not a whole number JavaScript reads back, or another reason.
+    for call_number in [-1, 1.5, True, "1", None, 2**53]:
+        unsure = ailu.recovery_needs_review(call_number=call_number)
+        assert status(unsure) == "failed", call_number
+
+    class OtherReason(ailu.GraphRunner):
+        def _on_node(self, payload_json):
+            return {"interrupt": json.dumps({"reason": "signal", "callNumber": 1})}
+
+    assert status({}, OtherReason) == "failed"
+    # Data that looks like one is an update; one left inside an update fails the step.
+    lookalike = {"reason": "recovery_needs_review", "callNumber": 1, "interrupt": "{}"}
+    assert status(lookalike) == "completed"
+    assert status({"receipt": ailu.recovery_needs_review(call_number=1)}) == "failed"
+
+
+def test_an_unsure_parallel_branch_fails_the_run_with_a_clear_error():
+    graph = _graph([(name, "action") for name in ["split", "send", "other", "join"]], [], "split")
+    graph["nodes"][0]["fanOut"] = {"parallelTo": ["send", "other"], "joinAt": "join"}
+    events = []
+    send, _ = _unsure_until([])
+    outcome = ailu.run_catalog_graph(graph, nodes={"send": send}, on_event=events.append)
+    assert outcome["status"] == "failed"
+    assert events[-1]["type"] == "run_failed"
+    assert "'send'" in events[-1]["error"]
+    assert events[-1]["error"].endswith("a parallel branch cannot suspend")
 
 
 def test_stream_tokens_streams_an_agent_reply_as_token_delta_events():

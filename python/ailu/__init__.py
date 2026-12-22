@@ -70,6 +70,8 @@ __all__ = [
     "cosine_similarity",
     "sleep_until",
     "wait_for_signal",
+    "recovery_needs_review",
+    "RecoveryNeedsReview",
     "read_suspend_meta",
     "read_signal",
     "ApprovalEngine",
@@ -560,6 +562,8 @@ SUSPEND_META_KEY = "__suspend"
 """Channel holding why a run is suspended (``reason``, ``wakeAt``, ``awaitingSignal``)."""
 SIGNALS_KEY = "__signals"
 """Channel holding the payloads of delivered signals, by name."""
+RECOVERY_NEEDS_REVIEW = "recovery_needs_review"
+"""The suspend reason of a run that :func:`recovery_needs_review` stopped (ADR 0063)."""
 
 
 def sleep_until(wake_at: str, update: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
@@ -589,6 +593,36 @@ def wait_for_signal(
     return out
 
 
+@dataclass(frozen=True)
+class RecoveryNeedsReview:
+    """What :func:`recovery_needs_review` builds.
+
+    The runner recognises the instance, so no data that a step relays (a model's
+    answer, a request body) can stop a run. It is not a mapping: inside an update
+    or a tool result, it fails the step.
+    """
+
+    call_number: int
+
+
+def recovery_needs_review(*, call_number: int) -> RecoveryNeedsReview:
+    """Return this from a host node that does not know whether a call took effect (ADR 0063).
+
+    The run stops, and the step is not done: no update applies, no edge is
+    followed and no retry is spent. The run suspends with the reason
+    ``"recovery_needs_review"``, and :func:`read_suspend_meta` gives the call to
+    settle.
+
+    The engine never resumes on its own. Once a person has settled the call,
+    resume the run: the step runs again with the same channels and the same
+    ``effect_key``, so it finds what it recorded under that key.
+    ``call_number`` is a whole number, zero or more, that the step picks to tell
+    its calls apart. A parallel branch cannot suspend a run: there, this fails
+    the step.
+    """
+    return RecoveryNeedsReview(call_number)
+
+
 def _channels(state: Any) -> Mapping[str, Any]:
     if isinstance(state, HostNodeInput):
         return state.channels
@@ -597,11 +631,14 @@ def _channels(state: Any) -> Mapping[str, Any]:
 
 
 def read_suspend_meta(state: Any) -> Optional[Dict[str, Any]]:
-    """Why a run is suspended: ``{"reason", "wakeAt"?, "awaitingSignal"?}``.
+    """Why a run is suspended: ``{"reason", "wakeAt"?, "awaitingSignal"?, "calls"?}``.
 
-    ``reason`` is ``"human-gate"``, ``"interrupt"``, ``"timer"`` or
-    ``"signal"``. ``None`` when the state carries no suspension. ``state`` is a
-    run state (or a :class:`HostNodeInput`).
+    ``reason`` is ``"human-gate"``, ``"interrupt"``, ``"timer"``, ``"signal"``
+    or ``"recovery_needs_review"``. For the last one, ``calls`` holds the calls to
+    settle, each ``{"runId", "nodeId", "occurrence", "callNumber", "effectKey"}``:
+    ``occurrence`` is the run's state version when the step was entered, so two
+    passes of a loop differ. ``None`` when the state carries no suspension.
+    ``state`` is a run state (or a :class:`HostNodeInput`).
     """
     raw = _channels(state).get(SUSPEND_META_KEY)
     if isinstance(raw, Mapping) and isinstance(raw.get("reason"), str):
@@ -740,7 +777,7 @@ def explain_run(
 
     Returns:
         ``{"runId", "status", "currentNode", "summary", "channels"}``, plus
-        ``"suspended"`` (``reason``, ``node``, ``awaitingSignal``/``wakeAt``,
+        ``"suspended"`` (``reason``, ``node``, ``awaitingSignal``/``wakeAt``/``calls``,
         ``nextAction``) for a suspended run, ``"failure"`` for a failed one
         when the events say what failed, and ``"recentEvents"`` (the last 20,
         type and node) when events are given. Channel names only, never their
@@ -780,8 +817,11 @@ class HostNodeInput:
     effect_key: str
 
 
-HostNode = Callable[[HostNodeInput], Optional[Mapping[str, Any]]]
-"""A host node: receives a :class:`HostNodeInput`, returns the channel update."""
+HostNode = Callable[[HostNodeInput], Union[Mapping[str, Any], RecoveryNeedsReview, None]]
+"""A host node: receives a :class:`HostNodeInput`, returns the channel update.
+
+It returns :func:`recovery_needs_review` instead to stop the run on a call it is unsure of.
+"""
 
 
 def _synchronous(value: Any, what: str) -> Any:
@@ -803,7 +843,8 @@ class GraphRunner:
     reads them) — plus your functions:
 
     * ``nodes``: ``{node_id: fn(HostNodeInput) -> dict}``. A plain action node
-      whose step is your code; its return value is the channel update. The
+      whose step is your code; its return value is the channel update, or
+      :func:`recovery_needs_review` to stop the run on a call it is unsure of. The
       engine journals each execution when recording (``AILU_LLM_RECORD=1``) and
       a replay serves the journal instead of calling it again.
     * ``tools``: ``{name: fn(input) -> result}``. A tool an agent may call.
@@ -1009,7 +1050,7 @@ class GraphRunner:
             raise RunError(str(error)) from error
         return json.loads(result)
 
-    def _on_node(self, payload_json: str) -> str:
+    def _on_node(self, payload_json: str) -> Union[str, Dict[str, str]]:
         payload = json.loads(payload_json)
         if payload.get("kind") == "node":
             node_id = payload.get("nodeId")
@@ -1031,6 +1072,9 @@ class GraphRunner:
             )
             if update is None:
                 return "{}"
+            if isinstance(update, RecoveryNeedsReview):
+                interruption = {"reason": RECOVERY_NEEDS_REVIEW, "callNumber": update.call_number}
+                return {"interrupt": json.dumps(interruption)}
             if not isinstance(update, Mapping):
                 kind = type(update).__name__
                 raise TypeError(f"host node {node_id!r} must return a dict of updates, not {kind}")
