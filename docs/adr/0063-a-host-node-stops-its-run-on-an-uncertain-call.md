@@ -128,18 +128,34 @@ the calls and the next action.
 Three optional fields hold what the resume gives back, so that the node reads the same channels:
 
 - `injected`: the input that the node had taken from its queue (`send`). The resume gives it back,
-  or gives nothing if the node had read nothing. One execution of a node, which is a run, a node and
-  a state version, thus always reads the same input. The rest of the queue is not in the checkpoint.
+  or gives nothing if the node had read nothing. The rest of the queue is not in the checkpoint.
 - `approvalIds`: the answered approvals that the node read in `__approvalIds`. A governed host
   clears that channel when the run stops on something else than those approvals.
 - `previous`: what `__suspend` held before the stop. Only a graph that declares this channel can have
   a value there, and it is always `null`.
+
+One execution of a node is a run, a node and a state version. On the same runtime, it reads the same
+input each time it runs, until its result is recorded. In another process, the input comes from the
+checkpoint of the stop. A process that dies after the first checkpoint of the resume loses it, like
+the rest of the queue.
 
 ### D4. The same write as any other suspension
 
 The suspension goes through `persist_boundary`. Under protected persistence it is one transition,
 with the checkpoint and the event. The shape of `run_suspended` does not change: `reason` was
 already a free string.
+
+The host's store can refuse a checkpoint (ADR 0049). ADR 0049 D1 says that a run never continues past
+such a checkpoint. A child run stopped on a call is an exception, because the next checkpoint of its
+parent holds the same state:
+
+- If the checkpoint of the stop is refused, the parent waits on the call as usual. The child emits no
+  `run_suspended`. The run fails with `CheckpointSaveFailed` only if the checkpoint of the top run is
+  refused.
+- If an item of a `mapSubgraph` waits on a call and a checkpoint is refused before the stopped node
+  runs again, the item still waits, with the state that its parent holds.
+
+Any other refusal in an item gives `{ error }` in its place, as in 3.0.0.
 
 A governed host files no tool request for this stop. An agent that let the run go on without its
 approval leaves the request in its output channel, but the run does not wait on it. The next
@@ -224,10 +240,13 @@ still lists a tool request: it expects that request to have been filed (D4).
   checkpoint does not count attempts.
 - In Rust, `GraphRuntime::update_state` advances the state version, so a host that injects the
   decision with it before `resume` gives the node another effect key. Record the decision under the
-  effect key and call `resume` alone. The TypeScript and Python resumes do not use `update_state`.
+  effect key and call `resume` alone. The node also reads the same queued input again, now under that
+  other key. The TypeScript and Python resumes do not use `update_state`.
 - A resumed run that is cancelled before its first step moves to the next state version (ADR 0044).
-  If the host resumes that cancelled run later, the node gets another effect key. The checkpoint of
-  the stop still names the first one.
+  If the host resumes that cancelled run later, the node gets another effect key and reads the next
+  input of its queue. The checkpoint of the stop still names the first key. For an item of a
+  `mapSubgraph`, D4 does not hold then: if the store refuses the checkpoint of that cancellation, or
+  the first one after it, the item ends in error.
 - When a loop goes back to a subgraph node in another process, the child run starts over with the
   same run ID. The second pass then has the effect keys and the references of the first, so a host
   can take its call for one it already made. 3.0.0 does the same.
