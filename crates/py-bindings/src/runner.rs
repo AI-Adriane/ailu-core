@@ -156,7 +156,7 @@ mod tests {
                 seen.lock()
                     .unwrap()
                     .push(serde_json::from_str(&payload).unwrap());
-                Ok(HostNodeReply::Update("{\"receipt\":\"r-1\"}".to_owned()))
+                Ok("{\"receipt\":\"r-1\"}".to_owned())
             })),
             ..HostFns::default()
         };
@@ -202,7 +202,7 @@ mod tests {
         let events = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&events);
         let host = HostFns {
-            on_node: Some(Box::new(|_| Ok(HostNodeReply::Update("{}".to_owned())))),
+            on_node: Some(Box::new(|_| Ok("{}".to_owned()))),
             on_event: Some(Box::new(move |_| {
                 counted.fetch_add(1, Ordering::SeqCst);
             })),
@@ -240,9 +240,7 @@ mod tests {
         let kept = Arc::new(Mutex::new(Vec::<Value>::new()));
         let store = Arc::clone(&kept);
         let host = HostFns {
-            on_node: Some(Box::new(|_| {
-                Ok(HostNodeReply::Update("{\"receipt\":\"r-1\"}".to_owned()))
-            })),
+            on_node: Some(Box::new(|_| Ok("{\"receipt\":\"r-1\"}".to_owned()))),
             on_checkpoint: Some(Box::new(move |checkpoint| {
                 store
                     .lock()
@@ -267,7 +265,7 @@ mod tests {
         assert_eq!(kept[1]["id"], result["state"]["checkpointId"]);
 
         let down = HostFns {
-            on_node: Some(Box::new(|_| Ok(HostNodeReply::Update("{}".to_owned())))),
+            on_node: Some(Box::new(|_| Ok("{}".to_owned()))),
             on_checkpoint: Some(Box::new(|_| Err("OSError: store down".to_owned()))),
             ..HostFns::default()
         };

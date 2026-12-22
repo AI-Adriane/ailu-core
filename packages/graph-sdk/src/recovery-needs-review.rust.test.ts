@@ -1,6 +1,7 @@
 import { createRequire } from "node:module";
 import { setImmediate as flushNativeEvents } from "node:timers/promises";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, expectTypeOf, it } from "vitest";
+import type { EngineNodeCallback, engineRunProtected } from "@ailu-ai/napi";
 import { InMemoryApprovalEngine } from "../../approval-engine/src/in-memory-approval-engine.js";
 
 import {
@@ -13,12 +14,15 @@ import {
   rustEngineAvailable,
   RECOVERY_NEEDS_REVIEW,
   type CatalogRunOutcome,
+  type ChannelUpdate,
+  type Command,
   type GraphDefinition,
   type GraphState,
   type HostNodeBinding,
   type HostNodeInput,
   type RunEvent,
-  type RunId
+  type RunId,
+  type TypedNodeHandler
 } from "./index.js";
 
 /**
@@ -72,6 +76,24 @@ const elsewhere = ({ state }: CatalogRunOutcome) => JSON.parse(JSON.stringify(st
 const calls = ({ state }: CatalogRunOutcome) => readSuspendMeta(state)?.calls;
 const reasons = (events: RunEvent[]) =>
   events.flatMap((event) => (event.type === "run_suspended" ? [[event.runId, event.reason]] : []));
+
+it("keeps the existing host, builder and native callback results", async () => {
+  const node: HostNodeBinding = { id: "send", execute: () => ({ receipt: "r-1" }) };
+  const update: Record<string, unknown> = await node.execute({
+    nodeId: node.id,
+    channels: {},
+    effectKey: "key"
+  });
+  expect(update.receipt).toBe("r-1");
+
+  type Channels = { receipt: string; callNumber: string };
+  type Update = (Partial<Channels> & Record<string, unknown>) | Command;
+  expectTypeOf<ChannelUpdate<Channels>>().toEqualTypeOf<Update>();
+  expectTypeOf<TypedNodeHandler<Channels>>().returns.toEqualTypeOf<Promise<Update>>();
+  expectTypeOf(unsure(1)).toExtend<ChannelUpdate<Channels>>();
+  expectTypeOf<EngineNodeCallback>().returns.toEqualTypeOf<string | Promise<string>>();
+  expectTypeOf<Parameters<typeof engineRunProtected>[1]>().returns.toEqualTypeOf<Promise<string>>();
+});
 
 const native = rustEngineAvailable() ? describe : describe.skip;
 
@@ -250,6 +272,21 @@ native("@ailu-ai/graph-sdk — a call that needs a review (ADR 0063)", () => {
     // Left inside an update, it would be lost and the node done: the node fails instead.
     const nested = await runCatalogGraph(passes, scripted({ receipt: unsure(1) }));
     expect(nested.status).toBe("failed");
+  });
+
+  it("ignores a review patch in initial data and in relayed JSON", async () => {
+    const call = { runId: "run", nodeId: "send", occurrence: 0, callNumber: 7, effectKey: "key" };
+    const patch = { __suspend: call };
+    const relayed = { reason: RECOVERY_NEEDS_REVIEW, patch, ...patch };
+    const send = scripted(relayed);
+    const outcome = await runCatalogGraph(graph("relay", [{ id: "send" }]), {
+      initialData: patch,
+      ...send
+    });
+    expect(send.received[0]?.channels).not.toHaveProperty("__suspend");
+    expect(outcome.status).toBe("completed");
+    expect(outcome.state.channels).not.toHaveProperty("__suspend");
+    expect(outcome.state.channels.patch).toEqual(patch);
   });
 
   it("refuses another reason at the native seam", async () => {

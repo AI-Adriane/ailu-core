@@ -165,11 +165,12 @@ mod tests {
     use super::*;
 
     fn entry(node_id: &str, channels: &Value, update: Value) -> NodeResultWire {
-        NodeResultWire::new(
-            node_id,
-            hash_node_input(channels),
-            &Ok(NodeAnswer::Update(update)),
-        )
+        NodeResultWire {
+            node_id: node_id.to_owned(),
+            input_hash: hash_node_input(channels),
+            update: Some(update),
+            error: None,
+        }
     }
 
     #[test]
@@ -188,11 +189,12 @@ mod tests {
     fn serves_matching_entries_once_in_occurrence_order() {
         let channels = json!({ "proposal": "p-1" });
         let log = NodeReplayLog::new(vec![
-            NodeResultWire::new(
-                "send",
-                hash_node_input(&channels),
-                &Err("upstream 503".to_owned()),
-            ),
+            NodeResultWire {
+                node_id: "send".to_owned(),
+                input_hash: hash_node_input(&channels),
+                update: None,
+                error: Some("upstream 503".to_owned()),
+            },
             entry("send", &channels, json!({ "receipt": "ts-1" })),
         ]);
         match log.take_matching("send", &channels) {
@@ -200,8 +202,8 @@ mod tests {
             _ => panic!("expected the recorded failure first"),
         }
         match log.take_matching("send", &channels) {
-            NodeReplayOutcome::Serve(Ok(answer)) => {
-                assert_eq!(answer, NodeAnswer::Update(json!({ "receipt": "ts-1" })))
+            NodeReplayOutcome::Serve(Ok(update)) => {
+                assert_eq!(update, json!({ "receipt": "ts-1" }))
             }
             _ => panic!("expected the recorded success second"),
         }

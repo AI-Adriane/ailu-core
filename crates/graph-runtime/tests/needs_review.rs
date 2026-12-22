@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use ailu_graph_core::{GraphState, GraphStatus, NodeId, RunId};
 use ailu_graph_runtime::{
     sync_handler, CallReference, Checkpoint, CheckpointId, Checkpointer, ConditionRegistry,
-    GraphRuntime, InMemoryConditionRegistry, InMemoryNodeRegistry, NodeOutput, NodeRegistry,
-    APPROVAL_IDS_CHANNEL, SUSPEND_META_KEY,
+    GraphRuntime, InMemoryConditionRegistry, InMemoryNodeRegistry, Interrupt, NodeOutput,
+    NodeRegistry, APPROVAL_IDS_CHANNEL, RECOVERY_NEEDS_REVIEW, SUSPEND_META_KEY,
 };
 use serde_json::{json, Value};
 
@@ -137,6 +137,51 @@ async fn resume_elsewhere(runtime: &GraphRuntime, state: &GraphState) -> GraphSt
         created_at: "0".to_owned(),
     });
     runtime.resume(&state.run_id).await.unwrap()
+}
+
+#[test]
+fn the_call_travels_only_in_the_interrupt_patch() {
+    let reference = call("run", 0);
+    let output = NodeOutput::needs_review(serde_json::from_value(reference.clone()).unwrap());
+    assert!(output.update.is_empty());
+    let interrupt = output.interrupt.expect("review is an interrupt");
+    assert_eq!(interrupt.reason, RECOVERY_NEEDS_REVIEW);
+    assert_eq!(interrupt.patch[SUSPEND_META_KEY], reference);
+}
+
+#[tokio::test]
+async fn the_reason_alone_still_applies_the_patch_and_advances_the_version() {
+    // Spell out both public structs so an added field breaks this compatibility check.
+    let mut nodes = InMemoryNodeRegistry::new();
+    nodes.register(
+        NodeId::from("send"),
+        sync_handler(|_| NodeOutput {
+            update: Channels::new(),
+            goto: None,
+            interrupt: Some(Interrupt {
+                reason: RECOVERY_NEEDS_REVIEW.to_owned(),
+                patch: Channels::from([("pass".to_owned(), json!(7))]),
+            }),
+            failure: None,
+            failure_category: None,
+            sleep_until: None,
+            wait_for_signal: None,
+        }),
+    );
+    let graph = serde_json::from_value(looping("root")).unwrap();
+    let runtime = GraphRuntime::new(graph, nodes, InMemoryConditionRegistry::new());
+    let stopped = runtime
+        .start(RunId::from("run"), Channels::new())
+        .await
+        .unwrap();
+    assert_eq!(stopped.status, GraphStatus::Suspended);
+    assert_eq!(stopped.version, 1);
+    assert_eq!(stopped.channels["pass"], json!(7));
+    assert_eq!(wait(&stopped), None);
+    assert_eq!(
+        stops(&runtime),
+        ["run_suspended run send recovery_needs_review"]
+    );
 }
 
 #[tokio::test]
