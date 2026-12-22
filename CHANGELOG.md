@@ -39,6 +39,12 @@ All notable changes to the Ailu engine are documented here. The project follows
   `NaN` out of embeddings, scores and ranking parameters. Embedding values too large to square
   (above about `1e154`) can also produce one.
 
+### Added
+
+- `@ailu-ai/config` adds `parseEnvWithOptionalRedis` and `getEnvWithOptionalRedis` for deployments
+  without Redis. Both return `AppEnvWithOptionalRedis`, where `REDIS_URL` is `string | undefined`.
+  An empty string still fails validation. `AppEnv`, `parseEnv` and `getEnv` still require `REDIS_URL`.
+
 ### Known differences
 
 - `recursionLimit` is checked differently in TypeScript and Rust. Rust reads it as a `u32`. Its
@@ -53,6 +59,8 @@ All notable changes to the Ailu engine are documented here. The project follows
   refused when the engine reads it. Until then, check the value yourself: an integer that fits in a
   `u32`. Both sides accept `5`; `0` is accepted by Rust but not by the TypeScript schema. Aligned in
   4.0.0, with the removal of the deprecated TypeScript fallbacks (ADR 0045, M5).
+
+- Only TypeScript has readers that allow an omitted `REDIS_URL`. Rust's `ailu-config` still requires it.
 
 ## 3.0.0 — 2026-12-17
 
