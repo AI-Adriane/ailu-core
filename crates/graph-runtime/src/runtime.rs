@@ -35,13 +35,13 @@ pub const SUBGRAPH_RUNS_KEY: &str = "__subgraphRuns";
 /// `"human-gate" | "interrupt" | "timer" | "signal"`. The control-plane scheduler
 /// reads `wakeAt` to know when to resume a timer; `awaitingSignal` names the signal a
 /// `resume_with_signal` must deliver. Cleared on resume. A [`RECOVERY_NEEDS_REVIEW`] wait
-/// keeps `{ reason, calls, injected?, approvalIds? }` instead.
+/// keeps `{ reason, calls, injected?, approvalIds?, previous? }` instead.
 pub const SUSPEND_META_KEY: &str = "__suspend";
 
 /// The reason of a run stopped by a node that does not know whether a call it made took effect
 /// (ADR 0063). Under [`SUSPEND_META_KEY`], `calls` holds each [`CallReference`] to settle, own or
-/// from a child run; `injected` and `approvalIds` hold what the resume puts back so the node reads
-/// what it read the first time.
+/// from a child run; `injected`, `approvalIds` and `previous` hold what the resume puts back so the
+/// node reads what it read the first time.
 pub const RECOVERY_NEEDS_REVIEW: &str = "recovery_needs_review";
 
 /// Channel holding delivered external-signal payloads, keyed by signal name
@@ -849,7 +849,7 @@ impl GraphRuntime {
 
     /// Drop the suspend metadata once the suspension is resolved. A stop on a call (ADR 0063) gives
     /// back what its node had read: the answered approval ids, the queued input, or its absence.
-    fn settle_suspension(&self, state: &mut GraphState, graph: &GraphDefinition) {
+    fn settle_suspension(&self, state: &mut GraphState) {
         let stopped_on_a_call = review_calls(&state.channels).is_some();
         let meta = state.channels.remove(SUSPEND_META_KEY);
         let Some(Value::Object(mut meta)) = meta.filter(|_| stopped_on_a_call) else {
@@ -858,11 +858,8 @@ impl GraphRuntime {
         if let Some(ids) = meta.remove("approvalIds") {
             state.channels.insert(APPROVAL_IDS_CHANNEL.to_owned(), ids);
         }
-        // A graph that declares this channel started with it empty.
-        if graph.channels.contains_key(SUSPEND_META_KEY) {
-            state
-                .channels
-                .insert(SUSPEND_META_KEY.to_owned(), Value::Null);
+        if let Some(previous) = meta.remove("previous") {
+            state.channels.insert(SUSPEND_META_KEY.to_owned(), previous);
         }
         let input = meta.remove("injected");
         self.give_back(&state.run_id, &state.current_node_id, state.version, input);
@@ -1059,12 +1056,14 @@ impl GraphRuntime {
         let mut state = checkpoint.graph_state;
 
         // Nothing is left to run: keep the last checkpoint, then say the end.
-        if state.status == GraphStatus::Completed && revision.is_none() {
-            let unkept = self.unkept_ends.lock();
-            if unkept.expect("unkept-ends mutex poisoned").contains(run_id) {
-                let state = self.persist_checkpoint(state).await?;
-                return self.run_loop(state, ctx).await;
-            }
+        let unkept_end = self
+            .unkept_ends
+            .lock()
+            .expect("unkept-ends mutex poisoned")
+            .contains(run_id);
+        if unkept_end && state.status == GraphStatus::Completed && revision.is_none() {
+            let state = self.persist_checkpoint(state).await?;
+            return self.run_loop(state, ctx).await;
         }
 
         // Resume ADVANCES past the suspended node for a human gate (it has no handler to
@@ -1081,7 +1080,7 @@ impl GraphRuntime {
             && (is_gate || matches!(suspend_reason.as_deref(), Some("timer") | Some("signal")));
 
         // The suspension is being resolved — drop its metadata before continuing.
-        self.settle_suspension(&mut state, ctx.graph);
+        self.settle_suspension(&mut state);
 
         let next = if let Some(revision) = revision {
             let gate = &state.current_node_id;
@@ -1264,7 +1263,7 @@ impl GraphRuntime {
         state.run_id = self.create_fork_run_id(run_id);
         // ADR 0063: a review wait runs its node again, so a fork enters it as a resume does.
         if review_calls(&state.channels).is_some() {
-            self.settle_suspension(&mut state, &self.graph);
+            self.settle_suspension(&mut state);
         }
         state.status = GraphStatus::Running;
         state.checkpoint_id = None;
@@ -1749,6 +1748,10 @@ impl GraphRuntime {
     ) -> Result<GraphState, RuntimeError> {
         meta.insert("reason".to_owned(), Value::from(RECOVERY_NEEDS_REVIEW));
         meta.insert("calls".to_owned(), Value::Array(calls));
+        // A graph that declares this channel can read it, so its value is set aside too.
+        if let Some(previous) = state.channels.remove(SUSPEND_META_KEY) {
+            meta.insert("previous".to_owned(), previous);
+        }
         state
             .channels
             .insert(SUSPEND_META_KEY.to_owned(), Value::Object(meta));

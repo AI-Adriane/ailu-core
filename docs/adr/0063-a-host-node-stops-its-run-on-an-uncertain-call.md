@@ -125,13 +125,15 @@ two calls of one execution differ by `callNumber`. `effectKey` is the key the no
 `readSuspendMeta` and `read_suspend_meta` return this object. `explainRun` and `explain_run` list
 the calls and the next action.
 
-Two optional fields hold what the resume gives back, so that the node reads the same channels:
+Three optional fields hold what the resume gives back, so that the node reads the same channels:
 
 - `injected`: the input that the node had taken from its queue (`send`). The resume gives it back,
   or gives nothing if the node had read nothing. One execution of a node, which is a run, a node and
   a state version, thus always reads the same input. The rest of the queue is not in the checkpoint.
 - `approvalIds`: the answered approvals that the node read in `__approvalIds`. A governed host
   clears that channel when the run stops on something else than those approvals.
+- `previous`: what `__suspend` held before the stop. Only a graph that declares this channel can have
+  a value there, and it is always `null`.
 
 ### D4. The same write as any other suspension
 
