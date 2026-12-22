@@ -17,7 +17,7 @@
 //! and live event observation via `on_event` (the TS `stream()` modes stay
 //! deferred; embedders build them on top of this callback).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -754,8 +754,11 @@ pub struct GraphRuntime {
     /// What a node stopped on a call (ADR 0063) had read from its queue, `None` for nothing, until
     /// the same execution runs again: the same run, node and state version.
     given_back: Mutex<HashMap<(RunId, NodeId, u64), Option<Value>>>,
-    /// The run and state version of the parent at its last entry into each child run.
-    parent_entries: Mutex<HashMap<RunId, (RunId, u64)>>,
+    /// The runs whose `Completed` checkpoint the sink has not kept yet: only their end is left.
+    unkept_ends: Mutex<HashSet<RunId>>,
+    /// The `mapSubgraph` items that finished, with the state version their parent entered the node
+    /// at, until the node has read them all.
+    finished_items: Mutex<HashMap<RunId, u64>>,
     seq: AtomicU64,
     /// The wall-clock seam (ADR 0038, replay-as-evidence). Defaults to `SystemClock` (live
     /// runs unchanged); a replay injects a `RecordedClock` so re-execution reproduces the
@@ -790,7 +793,8 @@ impl GraphRuntime {
             subgraphs: HashMap::new(),
             inbox: Mutex::new(HashMap::new()),
             given_back: Mutex::new(HashMap::new()),
-            parent_entries: Mutex::new(HashMap::new()),
+            unkept_ends: Mutex::new(HashSet::new()),
+            finished_items: Mutex::new(HashMap::new()),
             seq: AtomicU64::new(0),
             clock: Arc::new(SystemClock),
             steps: Mutex::new(HashMap::new()),
@@ -1053,6 +1057,15 @@ impl GraphRuntime {
             .load(run_id)
             .ok_or_else(|| RuntimeError::NoCheckpoint(run_id.0.clone()))?;
         let mut state = checkpoint.graph_state;
+
+        // Nothing is left to run: keep the last checkpoint, then say the end.
+        if state.status == GraphStatus::Completed && revision.is_none() {
+            let unkept = self.unkept_ends.lock();
+            if unkept.expect("unkept-ends mutex poisoned").contains(run_id) {
+                let state = self.persist_checkpoint(state).await?;
+                return self.run_loop(state, ctx).await;
+            }
+        }
 
         // Resume ADVANCES past the suspended node for a human gate (it has no handler to
         // re-run) and for a durable timer / external signal (one-shot — the wait is
@@ -1778,7 +1791,6 @@ impl GraphRuntime {
             node.input_mapping.as_ref(),
         ));
 
-        let finished = self.finished_child(&state, &child_run_id);
         // Across a napi boundary every call rebuilds the checkpointer, so a child that
         // suspended on a prior call is absent from `self.checkpointer`. The parent state
         // carries the child's suspended snapshot in `__subgraphStates` (written on the
@@ -1789,9 +1801,7 @@ impl GraphRuntime {
         // Re-attach to a suspended child if one exists; otherwise start it fresh.
         // The recursive child run is boxed to break the async-recursion cycle
         // (execute_node → execute_subgraph → start/resume → run_loop → execute_node).
-        let child_state = if let Some(finished) = finished {
-            finished
-        } else if resume_child {
+        let child_state = if resume_child {
             Box::pin(self.resume_with_ctx(&child_run_id, child_ctx, None)).await?
         } else {
             Box::pin(self.start_with_ctx(child_run_id.clone(), child_initial, child_ctx)).await?
@@ -2000,12 +2010,20 @@ impl GraphRuntime {
                         child_initial.insert(key.clone(), value.clone());
                     }
                 }
-                let finished = self.finished_child(&state, child_run_id);
+                // It finished at this same entry, before the checkpoint of another item was lost.
+                let parent_version = state.version;
+                let finished = self
+                    .finished_items
+                    .lock()
+                    .expect("finished-items mutex poisoned")
+                    .get(child_run_id)
+                    .filter(|version| **version == parent_version)
+                    .and_then(|_| self.checkpointer.load(child_run_id));
                 let already_checkpointed =
                     self.restore_child(&state, child_run_id, child_ctx.graph);
                 child_budgets.run(pending_index, async move {
                     if let Some(finished) = finished {
-                        return (index, Ok(finished));
+                        return (index, Ok(finished.graph_state));
                     }
                     let result = match already_checkpointed {
                         Ok(true) => {
@@ -2021,6 +2039,15 @@ impl GraphRuntime {
                         }
                         Err(error) => Err(error),
                     };
+                    // A protected item goes back to the snapshot that its parent holds instead.
+                    if self.transitions.is_none()
+                        && matches!(&result, Ok(child) if child.status == GraphStatus::Completed)
+                    {
+                        self.finished_items
+                            .lock()
+                            .expect("finished-items mutex poisoned")
+                            .insert(child_run_id.clone(), parent_version);
+                    }
                     (index, result)
                 })
             })
@@ -2086,6 +2113,14 @@ impl GraphRuntime {
             clear_subgraph_state(&mut state.channels, child_run_id);
             join_slots[index] = Some(element);
             finished.push(index);
+        }
+
+        {
+            let finished_items = self.finished_items.lock();
+            let mut finished_items = finished_items.expect("finished-items mutex poisoned");
+            for child_run_id in &child_run_ids {
+                finished_items.remove(child_run_id);
+            }
         }
 
         if any_suspended || any_cancelled {
@@ -2175,23 +2210,6 @@ impl GraphRuntime {
             }
         }
         self.persist_checkpoint(state).await
-    }
-
-    /// The state of a child that finished during this same execution of its parent's node, before a
-    /// checkpoint was lost: the child does not run again. A protected child goes back to the
-    /// snapshot that its parent holds instead.
-    fn finished_child(&self, parent: &GraphState, child: &RunId) -> Option<GraphState> {
-        let entry = (parent.run_id.clone(), parent.version);
-        let last_entry = self
-            .parent_entries
-            .lock()
-            .expect("parent-entries mutex poisoned")
-            .insert(child.clone(), entry.clone());
-        if self.transitions.is_some() || last_entry != Some(entry) {
-            return None;
-        }
-        let state = self.checkpointer.load(child)?.graph_state;
-        (state.status == GraphStatus::Completed).then_some(state)
     }
 
     fn restore_child(
@@ -2351,9 +2369,15 @@ impl GraphRuntime {
             let state = checkpoint.graph_state.clone();
             self.checkpointer.save(checkpoint.clone());
             if let Some(sink) = &self.checkpoint_sink {
+                // Noted before the write, which can fail or be abandoned.
+                let unkept_ends = || self.unkept_ends.lock().expect("unkept-ends mutex poisoned");
+                if state.status == GraphStatus::Completed {
+                    unkept_ends().insert(state.run_id.clone());
+                }
                 sink.keep(checkpoint)
                     .await
                     .map_err(|reason| RuntimeError::CheckpointSaveFailed(id, reason))?;
+                unkept_ends().remove(&state.run_id);
             }
             if let Some(event) = after_checkpoint(&state) {
                 self.events.emit(event);
