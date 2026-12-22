@@ -408,15 +408,10 @@ mod tests {
 
     #[test]
     fn aggregates_all_issues_in_one_error() {
-        // Missing NODE_ENV, DATABASE_URL, REDIS_URL, JWT_SECRET => 4 issues.
         let result = parse_env(&HashMap::new());
         let err = result.expect_err("empty map must error");
         let keys: Vec<&str> = err.issues().iter().map(|i| i.key.as_str()).collect();
-        assert!(keys.contains(&"NODE_ENV"));
-        assert!(keys.contains(&"DATABASE_URL"));
-        assert!(keys.contains(&"REDIS_URL"));
-        assert!(keys.contains(&"JWT_SECRET"));
-        assert_eq!(err.issues().len(), 4);
+        assert_eq!(keys, ["NODE_ENV", "DATABASE_URL", "JWT_SECRET"]);
     }
 
     #[test]

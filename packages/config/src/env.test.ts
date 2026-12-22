@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ConfigValidationError } from "./errors.js";
 import { parseEnv } from "./env.js";
@@ -17,6 +17,7 @@ describe("parseEnv", () => {
 
     expect(env.PORT).toBe(4000);
     expect(env.NODE_ENV).toBe("local");
+    expect(env.REDIS_URL).toBe("redis://localhost:6379");
     expect(env.LOG_LEVEL).toBe("debug");
   });
 
@@ -78,5 +79,47 @@ describe("parseEnv", () => {
     });
 
     expect(env.WORKER_TOKEN).toBe("prod-worker-secret");
+  });
+});
+
+describe("REDIS_URL", () => {
+  const required = {
+    NODE_ENV: "local",
+    DATABASE_URL: "postgres://db.test/ailu",
+    JWT_SECRET: "test-only"
+  };
+
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("parseEnv returns undefined when REDIS_URL is absent", () => {
+    expect(parseEnv(required).REDIS_URL).toBeUndefined();
+  });
+
+  it.each(["cache.test:6379", "   "])("preserves the non-empty value %j", (value) => {
+    expect(parseEnv({ ...required, REDIS_URL: value }).REDIS_URL).toBe(value);
+  });
+
+  it("rejects an empty REDIS_URL", () => {
+    expect(() => parseEnv({ ...required, REDIS_URL: "" })).toThrowError(ConfigValidationError);
+  });
+
+  it("keeps the Redis address out of validation errors", () => {
+    const source = { ...required, REDIS_URL: "redis://cache.test", DATABASE_URL: "" };
+    expect(() => parseEnv(source)).toThrowError(
+      expect.objectContaining({ message: expect.not.stringContaining("cache.test") })
+    );
+  });
+
+  it("getEnv accepts a missing REDIS_URL after rejecting an empty one", async () => {
+    vi.resetModules();
+    const config = await import("./index.js");
+    for (const [key, value] of Object.entries(required)) {
+      vi.stubEnv(key, value);
+    }
+    vi.stubEnv("REDIS_URL", "");
+    expect(config.getEnv).toThrowError(config.ConfigValidationError);
+
+    vi.stubEnv("REDIS_URL", undefined);
+    expect(config.getEnv().REDIS_URL).toBeUndefined();
   });
 });

@@ -48,7 +48,7 @@ impl Drop for EnvGuard {
 fn a_failed_parse_is_not_cached_and_a_successful_one_is() {
     let _guard = EnvGuard::clear();
 
-    // 1. Nothing set: the four required keys are reported, and nothing is cached.
+    // 1. Nothing set: the required keys are reported, and nothing is cached.
     let err = get_env().expect_err("empty environment must be rejected");
     let missing: Vec<_> = err
         .issues()
@@ -60,7 +60,6 @@ fn a_failed_parse_is_not_cached_and_a_successful_one_is() {
         [
             ("NODE_ENV", ConfigIssueKind::MissingRequired),
             ("DATABASE_URL", ConfigIssueKind::MissingRequired),
-            ("REDIS_URL", ConfigIssueKind::MissingRequired),
             ("JWT_SECRET", ConfigIssueKind::MissingRequired),
         ]
     );
@@ -69,7 +68,6 @@ fn a_failed_parse_is_not_cached_and_a_successful_one_is() {
     std::env::set_var("NODE_ENV", "staging");
     std::env::set_var("PORT", "4100");
     std::env::set_var("DATABASE_URL", "postgres://db.test/ailu");
-    std::env::set_var("REDIS_URL", "redis://cache.test");
     std::env::set_var("JWT_SECRET", "test-jwt-secret");
     std::env::set_var("LOG_LEVEL", "warn");
     let first = get_env().expect("fixed environment must parse");
@@ -79,6 +77,7 @@ fn a_failed_parse_is_not_cached_and_a_successful_one_is() {
     assert_eq!(first.log_level, LogLevel::Warn);
 
     // 3. The success is cached: later changes, even invalid ones, are not seen.
+    std::env::set_var("REDIS_URL", "redis://cache.test");
     std::env::set_var("PORT", "4200");
     std::env::set_var("NODE_ENV", "production");
     let second = get_env().expect("cached environment must be returned");
