@@ -19,11 +19,9 @@ All notable changes to the Ailu engine are documented here. The project follows
 
 ### Fixed
 
-- A `mapSubgraph` node now stops the run with `CheckpointSaveFailed` when the checkpoint of one of
-  its items cannot be saved. It used to record that item as failed and go on.
-- When only the last checkpoint of a run could not be saved, a resume on the same Rust
-  `GraphRuntime` now saves that checkpoint again, then emits `run_completed`. It used to run the
-  last node a second time. This applies to a top-level run, a `subgraph` and a `mapSubgraph` item.
+- In Rust, a node that runs again at the same state version on the same `GraphRuntime`, after a
+  checkpoint that could not be saved, reads the same queued input (`send`). It used to read the next
+  one.
 
 ### Known differences
 
