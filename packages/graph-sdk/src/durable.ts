@@ -11,6 +11,9 @@ import type { GraphState } from "@ailu-ai/graph-core";
  *
  * Both are reserved-key markers the Rust engine recognises across the napi seam; they
  * run on the Rust engine (the production runtime), not the TypeScript dev fallback.
+ *
+ * {@link recoveryNeedsReview} (ADR 0063) is not one of them: it applies no update, and the
+ * node runs again on resume.
  */
 
 /** Reserved handler-return key requesting a durable-timer suspension. */
@@ -21,15 +24,34 @@ export const WAIT_FOR_SIGNAL_KEY = "__waitForSignal";
 export const SUSPEND_META_KEY = "__suspend";
 /** Channel key carrying delivered signal payloads, keyed by signal name. */
 export const SIGNALS_KEY = "__signals";
+/** The suspend reason of a run that {@link recoveryNeedsReview} stopped (ADR 0063). */
+export const RECOVERY_NEEDS_REVIEW = "recovery_needs_review";
+
+/** The external call a suspended run waits on a person to settle (ADR 0063). */
+export type CallReference = {
+  runId: string;
+  nodeId: string;
+  /** The run's state version when the node was entered: two passes of a loop differ. */
+  occurrence: number;
+  /** The number the host node gave the call: two calls of one execution differ. */
+  callNumber: number;
+  /** The `effectKey` the host node was given. The resumed node is given the same one. */
+  effectKey: string;
+};
 
 /** Why a run is suspended, with any timer / signal scheduler hints. */
 export type SuspendMeta = {
-  /** `"human-gate" | "interrupt" | "timer" | "signal"`. */
+  /** `"human-gate" | "interrupt" | "timer" | "signal" | "recovery_needs_review"`. */
   reason: string;
   /** For a durable timer (or signal-or-timeout): when to resume. Opaque to the engine. */
   wakeAt?: string;
   /** For a signal wait: the signal name a `signal(...)` must deliver. */
   awaitingSignal?: string;
+  /**
+   * For `"recovery_needs_review"`: the calls to settle, one per uncertain node. A run that waits
+   * on a subgraph carries the references of its child runs.
+   */
+  calls?: CallReference[];
 };
 
 /**
@@ -59,9 +81,36 @@ export const waitForSignal = (
 });
 
 /**
+ * What {@link recoveryNeedsReview} builds. The SDK recognises the instance, so no JSON that a node
+ * relays (a model's answer, a request body) can stop a run.
+ */
+export class RecoveryNeedsReview {
+  public constructor(public readonly callNumber: number) {}
+
+  /** It is not channel data: inside an update or a tool result, it fails the node. */
+  public toJSON(): never {
+    throw new TypeError("recoveryNeedsReview() must be the whole return value of a host node");
+  }
+}
+
+/**
+ * Host-node return: stop the run, because the node does not know whether its call `callNumber`
+ * took effect (ADR 0063). The node is not done: no update applies, no edge is followed and no
+ * retry is spent. The run suspends with the reason `"recovery_needs_review"`, and
+ * {@link readSuspendMeta} gives the call to settle.
+ *
+ * The engine never resumes on its own. Once a person has settled the call, resume the run: the
+ * node runs again with the same channels and the same `effectKey`, so it finds what it recorded
+ * under that key. `callNumber` is a whole number, zero or more, that the node picks to tell its
+ * calls apart. A parallel branch cannot suspend a run: there, this fails the node.
+ */
+export const recoveryNeedsReview = ({ callNumber }: { callNumber: number }): RecoveryNeedsReview =>
+  new RecoveryNeedsReview(callNumber);
+
+/**
  * Read the suspend metadata off a (suspended) run state — the control-plane scheduler
  * uses `wakeAt` to know when to resume a timer and `awaitingSignal` to route a signal.
- * Returns `undefined` when the run is not suspended on a timer / signal.
+ * Returns `undefined` when the run is not suspended on a timer, a signal or a call to settle.
  */
 export const readSuspendMeta = (state: Pick<GraphState, "channels">): SuspendMeta | undefined => {
   const raw = (state.channels as Record<string, unknown>)[SUSPEND_META_KEY];

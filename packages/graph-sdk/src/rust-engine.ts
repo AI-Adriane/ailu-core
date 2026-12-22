@@ -21,6 +21,7 @@ import type {
   SkillRecord
 } from "./agent-node.js";
 import type { RustComponentConfig } from "./components.js";
+import { RECOVERY_NEEDS_REVIEW, RecoveryNeedsReview } from "./durable.js";
 import type { ChannelValues, TypedGraphState } from "./typed.js";
 
 import {
@@ -50,12 +51,13 @@ import {
  * Boundary contract (napi 2.16, Phase F): the Rust seam now **awaits** the JS
  * callback's returned `Promise` — `call_async::<Promise<T>>(..).await?.await?` drives
  * a returned thenable to its resolved value. So `on_node` returns a `Promise<string>`
- * (channel-update / tool-result JSON) and `on_condition` returns a `Promise<string>`
+ * (channel-update / tool-result JSON), or `{ interrupt }` when a host node stops the run
+ * (ADR 0063), and `on_condition` returns a `Promise<string>`
  * (a boolean-ish string the Rust side reads with `parse_bool`). This is what lets the
  * SDK's genuinely-async TS node handlers and tool `execute` fns round-trip through
  * Rust without aborting the process. `on_event` stays fire-and-forget.
  */
-export type EngineNodeCallback = (payloadJson: string) => Promise<string>;
+export type EngineNodeCallback = (payloadJson: string) => Promise<string | { interrupt: string }>;
 export type EngineConditionCallback = (payloadJson: string) => Promise<string>;
 export type EngineEventCallback = (payloadJson: string) => void;
 /**
@@ -402,12 +404,13 @@ export const engineVerifyReplayDecisions = (attested: unknown, replayed: unknown
  * An async node-update producer for the Rust seam: given the (channels-only) typed
  * state, resolve to the channel update. The SDK adapts its async `NodeHandler` into
  * this directly — the Rust seam awaits the returned promise (Phase F), so a handler
- * that does real async work (I/O, an LLM call) round-trips faithfully.
+ * that does real async work (I/O, an LLM call) round-trips faithfully. It may resolve to
+ * a {@link RecoveryNeedsReview} instead, which stops the run (ADR 0063).
  */
 export type AsyncNodeFn<TState extends ChannelValues> = (
   state: TypedGraphState<TState>,
   context: HostNodeContext
-) => Promise<Record<string, unknown>>;
+) => Promise<Record<string, unknown> | RecoveryNeedsReview>;
 
 /**
  * What the engine says about one execution of a host node, besides its channels (ADR 0045 D1).
@@ -783,12 +786,15 @@ export class RustGraphRunner<TState extends ChannelValues> {
       if (fn === undefined) {
         return "{}";
       }
-      return JSON.stringify(
-        await fn(this.liftState(payload.state), {
-          nodeId: payload.nodeId,
-          effectKey: payload.effectKey
-        })
-      );
+      const result = await fn(this.liftState(payload.state), {
+        nodeId: payload.nodeId,
+        effectKey: payload.effectKey
+      });
+      if (result instanceof RecoveryNeedsReview) {
+        const { callNumber } = result;
+        return { interrupt: JSON.stringify({ reason: RECOVERY_NEEDS_REVIEW, callNumber }) };
+      }
+      return JSON.stringify(result);
     }
     const tool = this.parts.toolFns.get(payload.name);
     if (tool === undefined) {

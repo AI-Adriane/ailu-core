@@ -4,6 +4,7 @@ import {
   createGraph,
   readSignal,
   readSuspendMeta,
+  recoveryNeedsReview,
   rustEngineAvailable,
   sleepUntil,
   waitForSignal,
@@ -102,5 +103,28 @@ describeIfRust("@ailu-ai/graph-sdk — durable timers + signals (Rust engine)", 
     const resumed = await app.resume(suspended.runId);
     expect(resumed.status).toBe("completed");
     expect(resumed.channels.viaSignal).toBe(false);
+  });
+
+  it("a node unsure of a call stops the run, then runs again on resume (ADR 0063)", async () => {
+    let settled = false;
+    const app = createGraph({ name: "unsure" })
+      .channel("receipt", { type: "string", default: "" })
+      .node("send", async () =>
+        settled ? { receipt: "r-1" } : recoveryNeedsReview({ callNumber: 0 })
+      )
+      .compile();
+
+    const suspended = await app.run({}, { runId: "run_unsure_built" as RunId });
+    expect(suspended.status).toBe("suspended");
+    expect(suspended.channels.receipt).toBe("");
+    expect(readSuspendMeta(suspended)).toMatchObject({
+      reason: "recovery_needs_review",
+      calls: [{ runId: "run_unsure_built", nodeId: "send", occurrence: 0, callNumber: 0 }]
+    });
+
+    settled = true;
+    const resumed = await app.resume(suspended.runId);
+    expect(resumed.status).toBe("completed");
+    expect(resumed.channels.receipt).toBe("r-1");
   });
 });

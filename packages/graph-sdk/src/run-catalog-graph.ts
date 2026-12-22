@@ -46,6 +46,7 @@ import type {
   SkillRecord
 } from "./agent-node.js";
 import { APPROVAL_IDS_CHANNEL } from "./agent-node.js";
+import type { RecoveryNeedsReview } from "./durable.js";
 
 import {
   engineApprovalPlan,
@@ -164,13 +165,19 @@ export type HostNodeInput = {
 
 /**
  * A host node (ADR 0045 D2.3): a plain action or tool node of a catalog graph whose step is the
- * caller's code. `execute` returns the channel update. The engine journals each execution in record
+ * caller's code. `execute` returns the channel update, or `recoveryNeedsReview(...)` to stop the
+ * run until a person has settled a call (ADR 0063). The engine journals each execution in record
  * mode, and a replay serves the journal — it never calls `execute` again.
  */
 export type HostNodeBinding = {
   /** The node's id, in the graph or one of its subgraphs. */
   id: string;
-  execute: (input: HostNodeInput) => Promise<Record<string, unknown>> | Record<string, unknown>;
+  execute: (
+    input: HostNodeInput
+  ) =>
+    | Promise<Record<string, unknown> | RecoveryNeedsReview>
+    | Record<string, unknown>
+    | RecoveryNeedsReview;
 };
 
 /** Outcome of a catalog-graph run: the terminal/suspended state and a flat status. */
