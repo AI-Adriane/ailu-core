@@ -35,12 +35,12 @@ pub const SUBGRAPH_RUNS_KEY: &str = "__subgraphRuns";
 /// `"human-gate" | "interrupt" | "timer" | "signal"`. The control-plane scheduler
 /// reads `wakeAt` to know when to resume a timer; `awaitingSignal` names the signal a
 /// `resume_with_signal` must deliver. Cleared on resume. A [`RECOVERY_NEEDS_REVIEW`] wait
-/// keeps `{ reason, calls, inbox?, approvalIds? }` instead.
+/// keeps `{ reason, calls, injected?, approvalIds? }` instead.
 pub const SUSPEND_META_KEY: &str = "__suspend";
 
 /// The reason of a run stopped by a node that does not know whether a call it made took effect
 /// (ADR 0063). Under [`SUSPEND_META_KEY`], `calls` holds each [`CallReference`] to settle, own or
-/// from a child run; `inbox` and `approvalIds` hold what the resume puts back so the node reads
+/// from a child run; `injected` and `approvalIds` hold what the resume puts back so the node reads
 /// what it read the first time.
 pub const RECOVERY_NEEDS_REVIEW: &str = "recovery_needs_review";
 
@@ -731,23 +731,6 @@ struct GraphCtx<'a> {
 /// precisely what keeps checkpoint-per-node meaningful.
 pub type CancelCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
-/// A run's queued inputs ([`GraphRuntime::send`]), by node id, oldest first.
-type Inputs = BTreeMap<String, Vec<Value>>;
-
-/// The inputs a run has yet to read. A node reads those [`GIVEN_BACK`] before those [`SENT`].
-type Inbox = [Inputs; 2];
-
-/// Inputs held by the checkpoint of a stop (ADR 0063).
-const GIVEN_BACK: usize = 0;
-/// Inputs that no checkpoint holds.
-const SENT: usize = 1;
-
-fn append(queue: &mut Inputs, inputs: Inputs) {
-    for (node_id, inputs) in inputs {
-        queue.entry(node_id).or_default().extend(inputs);
-    }
-}
-
 struct ProtectedTransitions {
     root: RunId,
     mode: TransitionMode,
@@ -765,9 +748,12 @@ pub struct GraphRuntime {
     /// Subgraphs reachable from `subgraph`-type nodes, keyed by their graph id.
     /// Child runs share this runtime's registries, checkpointer and event bus.
     subgraphs: HashMap<String, SubgraphEntry>,
-    /// Dynamic-message inbox (`send`): FIFO inputs queued per run then node, each
+    /// Dynamic-message inbox (`send`): FIFO inputs queued per `<runId>|<nodeId>`, each
     /// consumed by the target node's next execution (the reserved `__injected` channel).
-    inbox: Mutex<HashMap<String, Inbox>>,
+    inbox: Mutex<HashMap<String, Vec<Value>>>,
+    /// What a node stopped on a call (ADR 0063) had read from its queue, `None` for nothing, until
+    /// the same execution runs again: the same run, node and state version.
+    given_back: Mutex<HashMap<(RunId, NodeId, u64), Option<Value>>>,
     seq: AtomicU64,
     /// The wall-clock seam (ADR 0038, replay-as-evidence). Defaults to `SystemClock` (live
     /// runs unchanged); a replay injects a `RecordedClock` so re-execution reproduces the
@@ -801,6 +787,7 @@ impl GraphRuntime {
             events: InMemoryEventBus::new(),
             subgraphs: HashMap::new(),
             inbox: Mutex::new(HashMap::new()),
+            given_back: Mutex::new(HashMap::new()),
             seq: AtomicU64::new(0),
             clock: Arc::new(SystemClock),
             steps: Mutex::new(HashMap::new()),
@@ -824,43 +811,48 @@ impl GraphRuntime {
     /// primitive map-reduce / dynamic-dispatch seam: pre-queue N inputs for a worker node
     /// (typically inside a cycle) and each pass processes the next one.
     pub fn send(&self, run_id: &RunId, node_id: &NodeId, input: Value) {
+        let key = format!("{}|{}", run_id.0, node_id.0);
         self.inbox
             .lock()
             .expect("inbox mutex poisoned")
-            .entry(run_id.0.clone())
-            .or_default()[SENT]
-            .entry(node_id.0.clone())
+            .entry(key)
             .or_default()
             .push(input);
     }
 
-    /// Pop the next queued input for a node (FIFO), if any, with the queue it came from.
-    fn consume_injected_input(&self, run_id: &RunId, node_id: &NodeId) -> Option<(usize, Value)> {
-        let mut inboxes = self.inbox.lock().expect("inbox mutex poisoned");
-        let queues = inboxes.get_mut(&run_id.0)?;
-        queues.iter_mut().enumerate().find_map(|(index, queue)| {
-            let queue = queue
-                .get_mut(&node_id.0)
-                .filter(|queue| !queue.is_empty())?;
-            Some((index, queue.remove(0)))
-        })
+    /// Pop the next queued input for a node (FIFO), if any.
+    fn consume_injected_input(&self, run_id: &RunId, node_id: &NodeId) -> Option<Value> {
+        let key = format!("{}|{}", run_id.0, node_id.0);
+        let mut inbox = self.inbox.lock().expect("inbox mutex poisoned");
+        let queue = inbox.get_mut(&key)?;
+        if queue.is_empty() {
+            None
+        } else {
+            Some(queue.remove(0))
+        }
     }
 
-    /// Drop the suspend metadata once the suspension is resolved. A review wait (ADR 0063) gives
-    /// back what it set aside: the answered approval ids, and the queued inputs. These replace the
-    /// ones given back before, so entering the same stop again leaves the same queue.
-    fn settle_suspension(&self, run_id: &RunId, channels: &mut BTreeMap<String, Value>) {
-        let review = review_calls(channels).is_some();
-        let Some(meta) = channels.remove(SUSPEND_META_KEY).filter(|_| review) else {
+    /// Keep what an execution read, for when it runs again.
+    fn give_back(&self, run_id: &RunId, node_id: &NodeId, version: u64, input: Option<Value>) {
+        self.given_back
+            .lock()
+            .expect("given-back mutex poisoned")
+            .insert((run_id.clone(), node_id.clone(), version), input);
+    }
+
+    /// Drop the suspend metadata once the suspension is resolved. A stop on a call (ADR 0063) gives
+    /// back what its node had read: the answered approval ids, the queued input, or its absence.
+    fn settle_suspension(&self, state: &mut GraphState) {
+        let stopped_on_a_call = review_calls(&state.channels).is_some();
+        let meta = state.channels.remove(SUSPEND_META_KEY);
+        let Some(Value::Object(mut meta)) = meta.filter(|_| stopped_on_a_call) else {
             return;
         };
-        if let Some(ids) = meta.get("approvalIds") {
-            channels.insert(APPROVAL_IDS_CHANNEL.to_owned(), ids.clone());
+        if let Some(ids) = meta.remove("approvalIds") {
+            state.channels.insert(APPROVAL_IDS_CHANNEL.to_owned(), ids);
         }
-        let given_back = meta.get("inbox").cloned().unwrap_or_default();
-        let mut inboxes = self.inbox.lock().expect("inbox mutex poisoned");
-        inboxes.entry(run_id.0.clone()).or_default()[GIVEN_BACK] =
-            serde_json::from_value(given_back).unwrap_or_default();
+        let input = meta.remove("injected");
+        self.give_back(&state.run_id, &state.current_node_id, state.version, input);
     }
 
     /// Register the subgraphs that `subgraph`-type nodes resolve into, keyed by
@@ -1067,7 +1059,7 @@ impl GraphRuntime {
             && (is_gate || matches!(suspend_reason.as_deref(), Some("timer") | Some("signal")));
 
         // The suspension is being resolved — drop its metadata before continuing.
-        self.settle_suspension(&state.run_id, &mut state.channels);
+        self.settle_suspension(&mut state);
 
         let next = if let Some(revision) = revision {
             let gate = &state.current_node_id;
@@ -1250,7 +1242,7 @@ impl GraphRuntime {
         state.run_id = self.create_fork_run_id(run_id);
         // ADR 0063: a review wait runs its node again, so a fork enters it as a resume does.
         if review_calls(&state.channels).is_some() {
-            self.settle_suspension(&state.run_id, &mut state.channels);
+            self.settle_suspension(&mut state);
         }
         state.status = GraphStatus::Running;
         state.checkpoint_id = None;
@@ -1387,7 +1379,14 @@ impl GraphRuntime {
         // ONCE per execution and reused across retry attempts (a deliberate simplification
         // over the TS port, which re-consumes per attempt). The injected value is visible
         // only to the handler — it is never persisted into the run's channels.
-        let injected = self.consume_injected_input(&state.run_id, &node_id);
+        let execution = (state.run_id.clone(), node_id.clone(), state.version);
+        let given_back = self
+            .given_back
+            .lock()
+            .expect("given-back mutex poisoned")
+            .remove(&execution);
+        let injected =
+            given_back.unwrap_or_else(|| self.consume_injected_input(&state.run_id, &node_id));
 
         let mut attempt: u32 = 1;
         let mut output = loop {
@@ -1397,10 +1396,7 @@ impl GraphRuntime {
                     .nodes
                     .resolve(&node_id)
                     .ok_or_else(|| RuntimeError::NoHandler(node_id.0.clone()))?;
-                handler(with_injected(
-                    &state,
-                    injected.as_ref().map(|(_, input)| input),
-                ))
+                handler(with_injected(&state, injected.as_ref()))
             };
             let output = future.await;
 
@@ -1477,20 +1473,20 @@ impl GraphRuntime {
         // nothing it returned is applied, and the version does not move: the resume enters it as
         // the same occurrence, with the same channels, queued input and effect key.
         if let Some(call) = output.take_review_call() {
-            if let Some((queue, input)) = injected {
-                let mut inboxes = self.inbox.lock().expect("inbox mutex poisoned");
-                let inbox = inboxes.entry(state.run_id.0.clone()).or_default();
-                let queue = inbox[queue].entry(node_id.0.clone()).or_default();
-                queue.insert(0, input);
+            self.give_back(&state.run_id, &node_id, state.version, injected.clone());
+            let mut read = serde_json::Map::new();
+            if let Some(input) = injected {
+                read.insert("injected".to_owned(), input);
             }
             // Approvals already answered are no request of this wait, so a governed host clears
             // the channel. The node read them, so they are set aside for its resume.
-            let answered = match state.channels.get_mut(APPROVAL_IDS_CHANNEL) {
-                Some(Value::Array(ids)) => std::mem::take(ids),
-                _ => Vec::new(),
-            };
+            if let Some(Value::Array(ids)) = state.channels.get_mut(APPROVAL_IDS_CHANNEL) {
+                if !ids.is_empty() {
+                    read.insert("approvalIds".to_owned(), Value::Array(std::mem::take(ids)));
+                }
+            }
             return self
-                .suspend_for_review(state, &node_id, vec![serde_json::json!(call)], answered)
+                .suspend_for_review(state, &node_id, vec![serde_json::json!(call)], read)
                 .await;
         }
 
@@ -1720,51 +1716,21 @@ impl GraphRuntime {
         Ok(persisted)
     }
 
-    /// Suspend until a person has settled `calls` (ADR 0063). The checkpoint also takes what the
-    /// resume must give back ([`Self::settle_suspension`]): the run's queued inputs, which otherwise
-    /// live in memory only, and the `answered` approval ids the interrupted node read.
+    /// Suspend until a person has settled `calls` (ADR 0063). `meta` is what the interrupted node
+    /// read that the resume must give back ([`Self::settle_suspension`]); empty for a parent.
     async fn suspend_for_review(
         &self,
         mut state: GraphState,
         node_id: &NodeId,
         calls: Vec<Value>,
-        answered: Vec<Value>,
+        mut meta: serde_json::Map<String, Value>,
     ) -> Result<GraphState, RuntimeError> {
-        let mut meta = serde_json::Map::new();
         meta.insert("reason".to_owned(), Value::from(RECOVERY_NEEDS_REVIEW));
         meta.insert("calls".to_owned(), Value::Array(calls));
-        if !answered.is_empty() {
-            meta.insert("approvalIds".to_owned(), Value::Array(answered));
-        }
-        let run_id = state.run_id.clone();
-        let before = {
-            let mut inboxes = self.inbox.lock().expect("inbox mutex poisoned");
-            let inbox = inboxes.entry(run_id.0.clone()).or_default();
-            let before = inbox.clone();
-            let sent = std::mem::take(&mut inbox[SENT]);
-            append(&mut inbox[GIVEN_BACK], sent);
-            inbox[GIVEN_BACK].retain(|_, queue| !queue.is_empty());
-            if !inbox[GIVEN_BACK].is_empty() {
-                meta.insert("inbox".to_owned(), serde_json::json!(inbox[GIVEN_BACK]));
-            }
-            before
-        };
         state
             .channels
             .insert(SUSPEND_META_KEY.to_owned(), Value::Object(meta));
-        let stopped = self.suspend(state, node_id, RECOVERY_NEEDS_REVIEW).await;
-        // The transition sink refused the checkpoint, so it exists nowhere: each input returns to
-        // its place, ahead of any sent since. A failed checkpoint sink leaves the checkpoint in
-        // memory, and `AlreadyCommitted` says it is stored.
-        if matches!(&stopped, Err(RuntimeError::Transition(error))
-            if !matches!(error, TransitionError::AlreadyCommitted(_)))
-        {
-            let mut inboxes = self.inbox.lock().expect("inbox mutex poisoned");
-            let inbox = inboxes.entry(run_id.0).or_default();
-            let [_, since] = std::mem::replace(inbox, before);
-            append(&mut inbox[SENT], since);
-        }
-        stopped
+        self.suspend(state, node_id, RECOVERY_NEEDS_REVIEW).await
     }
 
     /// Run a `subgraph`-type node: resolve the registered child graph, map the
@@ -1858,7 +1824,7 @@ impl GraphRuntime {
             // of the child still reads "human-gate" here.
             if let Some(calls) = review_calls(&child_state.channels) {
                 return self
-                    .suspend_for_review(state, &node_id, calls, Vec::new())
+                    .suspend_for_review(state, &node_id, calls, serde_json::Map::new())
                     .await;
             }
             return self.suspend(state, &node_id, "human-gate").await;
@@ -2156,7 +2122,7 @@ impl GraphRuntime {
             // wait on.
             if let Some(calls) = to_review {
                 return self
-                    .suspend_for_review(state, &node_id, calls, Vec::new())
+                    .suspend_for_review(state, &node_id, calls, serde_json::Map::new())
                     .await;
             }
             return self.suspend(state, &node_id, "human-gate").await;

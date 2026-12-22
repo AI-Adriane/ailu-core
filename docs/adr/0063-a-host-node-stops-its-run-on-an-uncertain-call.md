@@ -127,8 +127,9 @@ the calls and the next action.
 
 Two optional fields hold what the resume gives back, so that the node reads the same channels:
 
-- `inbox`: the inputs queued with `send`, which otherwise live in memory only. The one that the
-  node had taken goes back to the head of its queue.
+- `injected`: the input that the node had taken from its queue (`send`). The resume gives it back,
+  or gives nothing if the node had read nothing. One execution of a node, which is a run, a node and
+  a state version, thus always reads the same input. The rest of the queue is not in the checkpoint.
 - `approvalIds`: the answered approvals that the node read in `__approvalIds`. A governed host
   clears that channel when the run stops on something else than those approvals.
 
@@ -191,7 +192,7 @@ Checked with the published 3.0.0 engine:
 
 | 3.0.0 reads | What it does |
 | --- | --- |
-| a checkpoint that this version wrote at such a stop | It resumes the run and enters the node with the same effect key. It loses the `inbox` and `approvalIds` that the checkpoint set aside. |
+| a checkpoint that this version wrote at such a stop | It resumes the run and enters the node with the same effect key. It ignores the `injected` input and the `approvalIds` that the checkpoint set aside: the node reads the next input of its queue, if there is one. |
 | a journal that holds an interruption | It replays the interruption as a failed attempt. The run fails, or takes the error edge of the node. If the node has attempts left, the next one finds no entry and the replay is refused (`node_input_mismatch`). In a `mapSubgraph`, the item ends in error and the parent goes on, so the replay can end with a completed run. |
 | a journal recorded by the resume of such a stop | The replay starts from the checkpoint of the stop, and 3.0.0 leaves `__suspend` in the channels of that run. The node finds no entry at its first attempt and the replay is refused (`node_input_mismatch`). If the node is in a child run, it is served as recorded, and the refusal comes at the next host node of the top run, if there is one. |
 | an interruption from a newer SDK | The node fails, because 3.0.0 expects text. |
@@ -219,11 +220,6 @@ still lists a tool request: it expects that request to have been filed (D4).
   resumed node that a call started.
 - Each resume gives the node all its attempts again, even if some had failed before the stop. The
   checkpoint does not count attempts.
-- If the node was entered with no queued input, the resume reads one that the host queues for it in
-  the meantime (`send`, or `inbox` in the spec of the resume). The effect key has not changed, so
-  the node could repeat its call with other data under the same key. The host must instead record
-  what the node needs to know under that key, next to the decision, and queue an input only once
-  the node has finished, for its next pass.
 - In Rust, `GraphRuntime::update_state` advances the state version, so a host that injects the
   decision with it before `resume` gives the node another effect key. Record the decision under the
   effect key and call `resume` alone. The TypeScript and Python resumes do not use `update_state`.
@@ -236,12 +232,11 @@ still lists a tool request: it expects that request to have been filed (D4).
 - Two items of a `mapSubgraph` that have the same channels share one key in the replay journal
   (ADR 0045). A replay serves that key in the order of the recorded answers, so it can give the
   stop, and its reference, to the other item.
-- A replay only queues the inputs that the checkpoint of a stop set aside (D3), not those that the
+- A replay only gives back the input that the checkpoint of a stop set aside (D3), not those that the
   host gave with `inbox` at the start of the run or with a resume. If a node read one of these, D6
   does not hold: the replay is refused (`node_input_mismatch`), as it is in 3.0.0.
-- After a resume, the inputs of `inbox` live in memory again. If the worker dies before the nodes
-  they are for have finished, they are lost, like any input queued with `send`.
-- If the stop of a child run is stored but not that of its parent, the child starts again from what
-  its parent holds: its beginning, or an older stop. The inputs queued since then are lost. Only a
-  child that starts over in the same `GraphRuntime` still reads them.
+- The inputs that no node has read yet live in memory only, as at any other wait of 3.0.0. A host
+  that resumes in another process queues them again.
+- A child run that starts over reads the rest of its queue, not the inputs it had already read. Only
+  the execution that stopped reads its input again.
 - The callbacks of the C ABI return text only, so a host over the C ABI cannot give this answer yet.
