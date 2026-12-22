@@ -711,6 +711,234 @@ mod tests {
     }
 
     #[test]
+    fn format_inspect_labels_every_node_type_edge_type_and_reducer() {
+        let mut graph = demo_graph();
+        graph.channels.clear();
+        for (name, reducer) in [("r", ChannelReducer::Replace), ("m", ChannelReducer::Merge)] {
+            graph.channels.insert(
+                s(name),
+                ChannelDefinition {
+                    channel_type: s("object"),
+                    reducer,
+                    default: None,
+                    no_log: false,
+                },
+            );
+        }
+        let template = graph.nodes[0].clone();
+        graph.nodes = [
+            ("n1", NodeType::Agent),
+            ("n2", NodeType::Tool),
+            ("n3", NodeType::Subgraph),
+        ]
+        .into_iter()
+        .map(|(id, node_type)| NodeDefinition {
+            id: NodeId::from(id),
+            node_type,
+            label: s(id),
+            ..template.clone()
+        })
+        .collect();
+        graph.edges = [
+            ("e1", EdgeType::Conditional, Some("ready")),
+            ("e2", EdgeType::Error, None),
+        ]
+        .into_iter()
+        .map(|(id, edge_type, condition)| EdgeDefinition {
+            id: EdgeId::from(id),
+            from: NodeId::from("n1"),
+            to: NodeId::from("n2"),
+            edge_type,
+            condition: condition.map(s),
+        })
+        .collect();
+        graph.recursion_limit = None;
+
+        assert_eq!(
+            format_inspect(&graph),
+            "Graph: Demo (demo)\n\
+             Version: 1.0.0\n\
+             Entry node: a\n\
+             \n\
+             Channels (2):\n\
+             \x20 - m: object (reducer: merge)\n\
+             \x20 - r: object (reducer: replace)\n\
+             \n\
+             Nodes (3):\n\
+             \x20 - n1 [agent] \"n1\"\n\
+             \x20 - n2 [tool] \"n2\"\n\
+             \x20 - n3 [subgraph] \"n3\"\n\
+             \n\
+             Edges (2):\n\
+             \x20 - e1: n1 -> n2 [conditional] when `ready`\n\
+             \x20 - e2: n1 -> n2 [error]\n"
+        );
+    }
+
+    #[test]
+    fn format_event_renders_every_other_variant_on_one_line() {
+        let run_id = || RunId::from("r");
+        let node = |id: &str| NodeId::from(id);
+        let timestamp = || s("0");
+        let events = [
+            (
+                RunEvent::NodeCompleted {
+                    run_id: run_id(),
+                    node_id: node("a"),
+                    output: BTreeMap::new(),
+                    timestamp: timestamp(),
+                },
+                "node_completed a",
+            ),
+            (
+                RunEvent::NodeFailed {
+                    run_id: run_id(),
+                    node_id: node("a"),
+                    error: s("boom"),
+                    attempt: 2,
+                    category: Default::default(),
+                    timestamp: timestamp(),
+                },
+                "node_failed    a (attempt 2): boom",
+            ),
+            (
+                RunEvent::ApprovalChangesRequested {
+                    run_id: run_id(),
+                    node_id: node("review"),
+                    approval_id: s("ap"),
+                    producer: node("a"),
+                    change_round: 3,
+                    timestamp: timestamp(),
+                },
+                "approval_changes_requested review (3)",
+            ),
+            (
+                RunEvent::RunResumed {
+                    run_id: run_id(),
+                    node_id: node("review"),
+                    timestamp: timestamp(),
+                },
+                "run_resumed    review",
+            ),
+            (
+                RunEvent::RunFailed {
+                    run_id: run_id(),
+                    error: s("boom"),
+                    timestamp: timestamp(),
+                },
+                "run_failed     boom",
+            ),
+            (
+                RunEvent::RunCancelled {
+                    run_id: run_id(),
+                    node_id: node("b"),
+                    timestamp: timestamp(),
+                },
+                "run_cancelled  before b",
+            ),
+            (
+                RunEvent::NodeErrorRouted {
+                    run_id: run_id(),
+                    node_id: node("a"),
+                    error_edge_id: EdgeId::from("e"),
+                    to_node_id: node("fallback"),
+                    category: ailu_graph_core::FailureCategory::Permanent,
+                    error: s("boom"),
+                    timestamp: timestamp(),
+                },
+                "node_error_routed a -> fallback (Permanent)",
+            ),
+            (
+                RunEvent::TokenDelta {
+                    run_id: run_id(),
+                    node_id: node("a"),
+                    message_id: s("m"),
+                    delta: s("tok"),
+                    parent_run_id: None,
+                    spawn_id: None,
+                    timestamp: timestamp(),
+                },
+                "token_delta    a",
+            ),
+            (
+                RunEvent::TokenDelta {
+                    run_id: run_id(),
+                    node_id: node("a"),
+                    message_id: s("m"),
+                    delta: s("tok"),
+                    parent_run_id: None,
+                    spawn_id: Some(4),
+                    timestamp: timestamp(),
+                },
+                "token_delta    a (spawn 4)",
+            ),
+            (
+                RunEvent::SpawnStarted {
+                    run_id: run_id(),
+                    node_id: node("map"),
+                    spawn_id: 1,
+                    item_index: 0,
+                    item: json!("x"),
+                    timestamp: timestamp(),
+                },
+                "spawn_started  map (spawn 1)",
+            ),
+            (
+                RunEvent::SpawnCompleted {
+                    run_id: run_id(),
+                    node_id: node("map"),
+                    spawn_id: 1,
+                    item_index: 0,
+                    output: json!("y"),
+                    usage: None,
+                    timestamp: timestamp(),
+                },
+                "spawn_completed map (spawn 1)",
+            ),
+            (
+                RunEvent::SpawnFailed {
+                    run_id: run_id(),
+                    node_id: node("map"),
+                    spawn_id: 1,
+                    item_index: 0,
+                    error: s("boom"),
+                    timestamp: timestamp(),
+                },
+                "spawn_failed   map (spawn 1): boom",
+            ),
+            (
+                RunEvent::SpawnSuspended {
+                    run_id: run_id(),
+                    node_id: node("map"),
+                    spawn_id: 1,
+                    item_index: 0,
+                    reason: s("approval"),
+                    timestamp: timestamp(),
+                },
+                "spawn_suspended map (spawn 1) (approval)",
+            ),
+        ];
+        for (event, expected) in &events {
+            assert_eq!(format_event(event), *expected);
+        }
+    }
+
+    #[test]
+    fn render_dsl_error_omits_the_path_brackets_when_the_path_is_empty() {
+        let rendered = render_dsl_error(&DslError::StructuralValidation(vec![
+            ailu_graph_core::ValidationError::new(
+                ailu_graph_core::ValidationErrorCode::DuplicateNodeId,
+                "no path",
+                vec![],
+            ),
+        ]));
+        assert_eq!(
+            rendered,
+            "graph structural validation failed:\n  - DuplicateNodeId: no path"
+        );
+    }
+
+    #[test]
     fn format_event_renders_one_line_per_variant() {
         let started = RunEvent::NodeStarted {
             run_id: RunId::from("r"),

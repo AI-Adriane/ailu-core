@@ -255,7 +255,10 @@ pub fn parse_okf_document(raw: &str) -> ParsedOkf {
     if normalized.starts_with("---\n") {
         if let Some(rel) = normalized[3..].find("\n---") {
             let close = rel + 3;
-            frontmatter = parse_frontmatter_block(&normalized[4..close]);
+            // Adjacent fences share a newline.
+            if close > 4 {
+                frontmatter = parse_frontmatter_block(&normalized[4..close]);
+            }
             match normalized[close + 1..].find('\n') {
                 Some(nl) => body = normalized[close + 1 + nl + 1..].to_owned(),
                 None => body = String::new(),

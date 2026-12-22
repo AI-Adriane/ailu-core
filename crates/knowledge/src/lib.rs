@@ -331,7 +331,7 @@ impl KnowledgeStore for InMemoryKnowledgeStore {
         hits.sort_by(|a, b| {
             b.score
                 .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
+                .unwrap_or_else(|| a.score.is_nan().cmp(&b.score.is_nan()))
         });
         hits.truncate(k);
         hits

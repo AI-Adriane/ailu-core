@@ -7,6 +7,9 @@ All notable changes to the Ailu engine are documented here. The project follows
 
 ### Fixed
 
+- `ailu-okf` now handles empty frontmatter like the TypeScript parser.
+- `InMemorySearchProvider` now uses the title as the snippet when no query token matches the body.
+- Rust `ArtifactFsBackend` now resolves only artifacts that match its run and the requested path.
 - TypeScript `InMemoryCallbackManager.emit` now calls methods with the handler as `this`, so
   `MetricsCallbackHandler` counts node and chain events and records chain durations.
 
