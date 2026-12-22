@@ -675,6 +675,7 @@ async fn a_run_whose_last_checkpoint_was_not_kept_only_has_its_end_left_to_keep_
     let root = [single("root")];
     let nested = [parent("root", "child"), single("child")];
     let mapped = [mapped(), single("item")];
+    let mut wrong = Vec::new();
     for (graphs, failing, ended) in [
         (&root[..], "run", &["run"][..]),
         (&nested[..], "run:child", &["run:child", "run"][..]),
@@ -706,11 +707,17 @@ async fn a_run_whose_last_checkpoint_was_not_kept_only_has_its_end_left_to_keep_
             }
             let done = runtime.resume(&run).await.unwrap();
             assert_eq!(done.status, GraphStatus::Completed, "{case}");
-            assert_eq!(entries.lock().unwrap().len(), 1, "{case}");
-            assert_eq!(*store.completed.lock().unwrap(), ended, "{case}");
-            assert_eq!(ends(&runtime), ended, "{case}");
+            let entered = entries.lock().unwrap().len();
+            let kept = store.completed.lock().unwrap().clone();
+            let said = ends(&runtime);
+            if entered != 1 || kept != ended || said != ended {
+                wrong.push(format!(
+                    "{case}: entered {entered}, kept {kept:?}, said {said:?}"
+                ));
+            }
         }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[tokio::test]
