@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use ailu_graph_core::{GraphState, GraphStatus, NodeId, RunId};
 use ailu_graph_runtime::{
-    sync_handler, Checkpoint, CheckpointId, Checkpointer, ConditionRegistry, GraphRuntime,
-    InMemoryConditionRegistry, InMemoryNodeRegistry, NodeOutput, NodeRegistry,
+    sync_handler, CallReference, Checkpoint, CheckpointId, Checkpointer, ConditionRegistry,
+    GraphRuntime, InMemoryConditionRegistry, InMemoryNodeRegistry, NodeOutput, NodeRegistry,
     APPROVAL_IDS_CHANNEL, SUSPEND_META_KEY,
 };
 use serde_json::{json, Value};
@@ -34,11 +34,17 @@ fn runtime(
         if !unsure(entries.len(), &state) {
             return NodeOutput::update(update);
         }
-        // All an output can say today: an interruption with a free reason, and no call.
+        let call = CallReference {
+            run_id: state.run_id.clone(),
+            node_id: NodeId::from("send"),
+            occurrence: state.version,
+            call_number: 7,
+            effect_key: format!("key-{}", state.version),
+        };
         // The update is there to show that nothing else of this output is applied.
         NodeOutput {
             update,
-            ..NodeOutput::interrupt("recovery_needs_review", Channels::new())
+            ..NodeOutput::needs_review(call)
         }
     });
     nodes.register(NodeId::from("send"), send);

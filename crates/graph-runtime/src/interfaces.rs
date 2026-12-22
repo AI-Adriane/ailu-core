@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ailu_graph_core::{FailureCategory, GraphState, NodeId, RunId};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -22,6 +23,20 @@ use crate::types::{Checkpoint, CheckpointId, RunEvent};
 pub struct Interrupt {
     pub reason: String,
     pub patch: BTreeMap<String, Value>,
+}
+
+/// The external call a suspended run waits on a person for (ADR 0063). `occurrence` is the run's
+/// state version when the node was entered, so two passes of a loop differ. `call_number` is the
+/// host's own number for the call within that execution, so two calls of one node differ.
+/// `effect_key` is the key the host was given, kept as it was given.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallReference {
+    pub run_id: RunId,
+    pub node_id: NodeId,
+    pub occurrence: u64,
+    pub call_number: u64,
+    pub effect_key: String,
 }
 
 /// What a node returns: a partial channel update, optionally overriding routing,
@@ -56,6 +71,11 @@ pub struct NodeOutput {
     /// signal-or-timeout (whichever resume fires first; downstream inspects which channel
     /// was populated).
     pub wait_for_signal: Option<String>,
+    /// The node does not know whether this call took effect (ADR 0063). The run suspends with
+    /// [`RECOVERY_NEEDS_REVIEW`](crate::RECOVERY_NEEDS_REVIEW) and nothing else of this output is
+    /// applied: the node is not done. Unlike [`Interrupt`], the state version does not move, so a
+    /// resume enters the node as the same occurrence, with the same channels.
+    pub needs_review: Option<CallReference>,
 }
 
 impl NodeOutput {
@@ -74,6 +94,14 @@ impl NodeOutput {
                 reason: reason.into(),
                 patch,
             }),
+            ..NodeOutput::default()
+        }
+    }
+
+    /// An output that stops the run until a person has settled `call` (ADR 0063).
+    pub fn needs_review(call: CallReference) -> Self {
+        NodeOutput {
+            needs_review: Some(call),
             ..NodeOutput::default()
         }
     }
