@@ -2,7 +2,7 @@ import { z } from "zod/v3";
 
 import { ConfigValidationError } from "./errors.js";
 
-const EnvironmentSchema = z.object({
+const EnvironmentFields = z.object({
   NODE_ENV: z.enum(["local", "staging", "production"]),
   PORT: z.coerce.number().int().positive().default(3000),
   DATABASE_URL: z.string().min(1),
@@ -41,7 +41,16 @@ const EnvironmentSchema = z.object({
   ELASTICSEARCH_API_KEY: z.preprocess((v) => (v === "" ? undefined : v), z.string().min(1).optional()),
   OTEL_ENDPOINT: z.string().min(1).optional(),
   LOG_LEVEL: z.enum(["debug", "info", "warn", "error"]).default("info")
-}).superRefine((env, ctx) => {
+});
+
+const OptionalRedisFields = EnvironmentFields.extend({
+  REDIS_URL: EnvironmentFields.shape.REDIS_URL.optional()
+});
+
+/** Environment for deployments that can run without Redis. */
+export type AppEnvWithOptionalRedis = z.infer<typeof OptionalRedisFields>;
+
+const validateAuth = (env: AppEnvWithOptionalRedis, ctx: z.RefinementCtx) => {
   // Fail-secure: AUTH_DISABLED is a dev/offline-only escape hatch. Refuse to boot with it
   // enabled anywhere but NODE_ENV=local, so a misconfigured staging/prod can never run
   // unauthenticated even if someone sets the flag.
@@ -62,23 +71,33 @@ const EnvironmentSchema = z.object({
       message: "WORKER_TOKEN is required (non-empty) outside NODE_ENV=local"
     });
   }
-});
+};
+
+const EnvironmentSchema = EnvironmentFields.superRefine(validateAuth);
+const OptionalRedisSchema = OptionalRedisFields.superRefine(validateAuth);
 
 export type AppEnv = z.infer<typeof EnvironmentSchema>;
 
-let cachedEnv: AppEnv | null = null;
-
-export const parseEnv = (source: NodeJS.ProcessEnv = process.env): AppEnv => {
-  const parsed = EnvironmentSchema.safeParse(source);
+const unwrap = <Input, Output>(parsed: z.SafeParseReturnType<Input, Output>): Output => {
   if (!parsed.success) {
     throw new ConfigValidationError(parsed.error.issues);
   }
   return parsed.data;
 };
 
-export const getEnv = (): AppEnv => {
-  if (cachedEnv === null) {
-    cachedEnv = parseEnv(process.env);
-  }
-  return cachedEnv;
-};
+export const parseEnv = (source: NodeJS.ProcessEnv = process.env): AppEnv =>
+  unwrap(EnvironmentSchema.safeParse(source));
+
+/** Accepts an omitted REDIS_URL. A supplied value must still be non-empty. */
+export const parseEnvWithOptionalRedis = (
+  source: NodeJS.ProcessEnv = process.env
+): AppEnvWithOptionalRedis => unwrap(OptionalRedisSchema.safeParse(source));
+
+let cachedEnv: AppEnv | undefined;
+let cachedOptionalRedisEnv: AppEnvWithOptionalRedis | undefined;
+
+export const getEnv = (): AppEnv => (cachedEnv ??= parseEnv());
+
+/** Caches the first successful read of process.env independently of getEnv(). */
+export const getEnvWithOptionalRedis = (): AppEnvWithOptionalRedis =>
+  (cachedOptionalRedisEnv ??= parseEnvWithOptionalRedis());

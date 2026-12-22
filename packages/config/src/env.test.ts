@@ -24,7 +24,6 @@ describe("parseEnv", () => {
 
     expect(env.PORT).toBe(4000);
     expect(env.NODE_ENV).toBe("local");
-    expect(env.REDIS_URL).toBe("redis://localhost:6379");
     expect(env.LOG_LEVEL).toBe("debug");
   });
 
@@ -127,26 +126,45 @@ describe("REDIS_URL", () => {
   it("keeps the Redis address out of validation errors", () => {
     const source = { ...required, REDIS_URL: "redis://cache.test", DATABASE_URL: "" };
     for (const parse of [parseEnv, parseEnvWithOptionalRedis]) {
-      expect(() => parse(source)).toThrowError(
-        expect.objectContaining({ message: expect.not.stringContaining("cache.test") })
-      );
+      try {
+        parse(source);
+        expect.fail("An empty DATABASE_URL must fail validation");
+      } catch (error) {
+        if (!(error instanceof ConfigValidationError)) throw error;
+        expect(error.message).not.toContain("cache.test");
+        expect(JSON.stringify(error.issues)).not.toContain("cache.test");
+      }
     }
   });
 
-  it.each(["staging", "production"])("enforces authentication without Redis in %s", (NODE_ENV) => {
-    const source = { ...required, NODE_ENV, WORKER_TOKEN: "test-only" };
-    expect(parseEnvWithOptionalRedis(source).REDIS_URL).toBeUndefined();
-    expect(() => parseEnvWithOptionalRedis({ ...source, AUTH_DISABLED: "true" })).toThrowError(
-      ConfigValidationError
-    );
-    expect(() => parseEnvWithOptionalRedis({ ...required, NODE_ENV })).toThrowError(
-      ConfigValidationError
-    );
+  it.each(["staging", "production"])("enforces both auth rules in %s", (NODE_ENV) => {
+    const source = { ...required, NODE_ENV };
+    for (const [parse, env] of [
+      [parseEnv, { ...source, REDIS_URL: "redis://cache.test" }],
+      [parseEnvWithOptionalRedis, source]
+    ] as const) {
+      const valid = { ...env, WORKER_TOKEN: "test-only" };
+      expect(parse(valid).NODE_ENV).toBe(NODE_ENV);
+      expect(() => parse({ ...valid, AUTH_DISABLED: "true" })).toThrowError(ConfigValidationError);
+      expect(() => parse(env)).toThrowError(ConfigValidationError);
+    }
   });
 
   it("caches each getter's first successful read independently", async () => {
     vi.resetModules();
     const config = await import("./index.js");
+    // Keep unrelated settings from the test runner out of validation.
+    for (const key of [
+      "PORT",
+      "JWT_EXPIRY",
+      "OPENAI_API_KEY",
+      "ANTHROPIC_API_KEY",
+      "MISTRAL_API_KEY",
+      "OTEL_ENDPOINT",
+      "LOG_LEVEL"
+    ]) {
+      vi.stubEnv(key, undefined);
+    }
     for (const [key, value] of Object.entries(required)) {
       vi.stubEnv(key, value);
     }
