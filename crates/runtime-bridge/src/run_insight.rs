@@ -18,7 +18,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
-use ailu_graph_runtime::{SIGNALS_KEY, SUSPEND_META_KEY};
+use ailu_graph_runtime::{RECOVERY_NEEDS_REVIEW, SIGNALS_KEY, SUSPEND_META_KEY};
 use serde_json::{json, Map, Value};
 
 /// Lifecycle events an explanation lists, the most recent last.
@@ -142,6 +142,11 @@ fn next_action(
     wake_at: Option<&Value>,
     tools: &[String],
 ) -> String {
+    // First: a sibling item may wait on an approval too, but the uncertain call names the reason.
+    if reason == RECOVERY_NEEDS_REVIEW {
+        return "a person checks whether each call took effect, then call app.resume(runId)"
+            .to_owned();
+    }
     if awaiting_signal.is_some() {
         let signal = js_string(awaiting_signal);
         return format!(
@@ -241,6 +246,9 @@ pub fn explain_run(state: &Value, events: Option<&[Value]>) -> Value {
             }
             if let Some(wake_at) = wake_at {
                 suspended.insert("wakeAt".to_owned(), wake_at.clone());
+            }
+            if let Some(calls) = meta.and_then(|meta| meta.get("calls")) {
+                suspended.insert("calls".to_owned(), calls.clone());
             }
             suspended.insert("nextAction".to_owned(), json!(action));
             explanation.insert("suspended".to_owned(), Value::Object(suspended));

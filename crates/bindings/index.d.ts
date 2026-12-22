@@ -88,6 +88,14 @@ export function engineCosineSimilarity(aJson: string, bJson: string): number;
 export function llmComplete(requestJson: string, providerKeysJson: string): Promise<string>;
 
 /**
+ * What `onNode` resolves to when a host node interrupts the run (ADR 0063). `interrupt` is the JSON
+ * of `{ reason: "recovery_needs_review", callNumber }`; anything else fails the node.
+ */
+export interface HostNodeInterrupt {
+  interrupt: string;
+}
+
+/**
  * A JS callback invoked from Rust during a run. Receives a JSON string payload.
  *
  * `onNode` and `onCondition` may be **async**: they can return a `Promise`, and Rust
@@ -97,7 +105,7 @@ export function llmComplete(requestJson: string, providerKeysJson: string): Prom
  *
  * - `onNode(payloadJson)`: `payloadJson` is either
  *   `{ kind: "node", nodeId, input, state }` (a custom JS node handler — return the
- *   channel-update JSON, or a `Promise` resolving to it) or
+ *   channel-update JSON, or a `Promise` resolving to it, or to a {@link HostNodeInterrupt}) or
  *   `{ kind: "tool", name, input }` (a JS tool `execute` fn — return the tool-result
  *   JSON, or a `Promise` resolving to it).
  * - `onCondition(payloadJson)`: `payloadJson` is `{ name, state }`; return a boolean,
@@ -105,7 +113,9 @@ export function llmComplete(requestJson: string, providerKeysJson: string): Prom
  * - `onEvent(payloadJson)`: `payloadJson` is a serialized `RunEvent`; return nothing
  *   (fire-and-forget).
  */
-export type EngineNodeCallback = (payloadJson: string) => string | Promise<string>;
+export type EngineNodeCallback = (
+  payloadJson: string
+) => string | Promise<string | HostNodeInterrupt>;
 export type EngineConditionCallback = (
   payloadJson: string
 ) => boolean | string | Promise<boolean | string>;
@@ -114,7 +124,7 @@ export type EngineEventCallback = (payloadJson: string) => void;
 /** Start with the protected transition protocol and return its structured JSON result. */
 export function engineRunProtected(
   specJson: string,
-  onNode: (payloadJson: string) => Promise<string>,
+  onNode: (payloadJson: string) => Promise<string | HostNodeInterrupt>,
   onCondition: (payloadJson: string) => Promise<string>,
   onEvent: (payloadJson: string) => void,
   onTransition: (proposalJson: string) => Promise<string>,
@@ -124,7 +134,7 @@ export function engineRunProtected(
 /** Resume with the protected transition protocol and return its structured JSON result. */
 export function engineResumeProtected(
   specJson: string,
-  onNode: (payloadJson: string) => Promise<string>,
+  onNode: (payloadJson: string) => Promise<string | HostNodeInterrupt>,
   onCondition: (payloadJson: string) => Promise<string>,
   onEvent: (payloadJson: string) => void,
   onTransition: (proposalJson: string) => Promise<string>,

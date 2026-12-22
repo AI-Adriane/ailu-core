@@ -15,12 +15,13 @@
 
 use std::sync::Arc;
 
-use ailu_runtime_bridge::{BridgeResult, Entry, HostCallbacks};
+use ailu_runtime_bridge::{BridgeResult, Entry, HostCallbacks, HostNodeReply};
 use async_trait::async_trait;
 use serde_json::Value;
 
-/// A host node or host tool call: the `on_node` payload as JSON in, the result as JSON out.
-pub type NodeFn = Box<dyn Fn(String) -> Result<String, String> + Send + Sync>;
+/// A host node or host tool call: the `on_node` payload as JSON in, the result as JSON out. A host
+/// node may reply with an interruption instead (ADR 0063).
+pub type NodeFn = Box<dyn Fn(String) -> Result<HostNodeReply, String> + Send + Sync>;
 /// A named condition: `{ name, state }` as JSON in, the branch decision out.
 pub type ConditionFn = Box<dyn Fn(String) -> Result<bool, String> + Send + Sync>;
 /// A run lifecycle event, as JSON.
@@ -45,6 +46,13 @@ pub struct HostFns {
 #[async_trait]
 impl HostCallbacks for HostFns {
     async fn on_node(&self, payload: Value) -> BridgeResult<String> {
+        match self.on_host_node(payload).await? {
+            HostNodeReply::Update(text) => Ok(text),
+            HostNodeReply::Interrupt(_) => Err("only a host node can interrupt the run".to_owned()),
+        }
+    }
+
+    async fn on_host_node(&self, payload: Value) -> BridgeResult<HostNodeReply> {
         match &self.on_node {
             Some(on_node) => on_node(payload.to_string()),
             None => Err("no on_node function was given for a host node or host tool".to_owned()),
@@ -148,7 +156,7 @@ mod tests {
                 seen.lock()
                     .unwrap()
                     .push(serde_json::from_str(&payload).unwrap());
-                Ok("{\"receipt\":\"r-1\"}".to_owned())
+                Ok(HostNodeReply::Update("{\"receipt\":\"r-1\"}".to_owned()))
             })),
             ..HostFns::default()
         };
@@ -176,11 +184,25 @@ mod tests {
     }
 
     #[test]
+    fn a_host_tool_cannot_interrupt_the_run() {
+        let host = HostFns {
+            on_node: Some(Box::new(|_| Ok(HostNodeReply::Interrupt("{}".to_owned())))),
+            ..HostFns::default()
+        };
+        let error = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(host.on_node(json!({ "kind": "tool" })))
+            .expect_err("a tool call is not a node");
+        assert!(error.contains("only a host node"), "{error}");
+    }
+
+    #[test]
     fn events_are_forwarded_and_cancellation_is_polled() {
         let events = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&events);
         let host = HostFns {
-            on_node: Some(Box::new(|_| Ok("{}".to_owned()))),
+            on_node: Some(Box::new(|_| Ok(HostNodeReply::Update("{}".to_owned())))),
             on_event: Some(Box::new(move |_| {
                 counted.fetch_add(1, Ordering::SeqCst);
             })),
@@ -218,7 +240,9 @@ mod tests {
         let kept = Arc::new(Mutex::new(Vec::<Value>::new()));
         let store = Arc::clone(&kept);
         let host = HostFns {
-            on_node: Some(Box::new(|_| Ok("{\"receipt\":\"r-1\"}".to_owned()))),
+            on_node: Some(Box::new(|_| {
+                Ok(HostNodeReply::Update("{\"receipt\":\"r-1\"}".to_owned()))
+            })),
             on_checkpoint: Some(Box::new(move |checkpoint| {
                 store
                     .lock()
@@ -243,7 +267,7 @@ mod tests {
         assert_eq!(kept[1]["id"], result["state"]["checkpointId"]);
 
         let down = HostFns {
-            on_node: Some(Box::new(|_| Ok("{}".to_owned()))),
+            on_node: Some(Box::new(|_| Ok(HostNodeReply::Update("{}".to_owned())))),
             on_checkpoint: Some(Box::new(|_| Err("OSError: store down".to_owned()))),
             ..HostFns::default()
         };

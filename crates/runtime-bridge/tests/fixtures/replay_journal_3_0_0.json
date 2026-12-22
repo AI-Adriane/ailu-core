@@ -1,0 +1,184 @@
+{
+  "engine": "3.0.0",
+  "spec": {
+    "graph": {
+      "id": "journal-3-0-0",
+      "version": "1",
+      "name": "journal-3-0-0",
+      "channels": {
+        "pass": {
+          "type": "number",
+          "reducer": "replace",
+          "default": 0
+        },
+        "receipts": {
+          "type": "json",
+          "reducer": "append"
+        }
+      },
+      "nodes": [
+        {
+          "id": "send",
+          "type": "action",
+          "label": "send",
+          "retryPolicy": {
+            "maxAttempts": 2,
+            "backoffMs": 0
+          }
+        },
+        {
+          "id": "wait",
+          "type": "action",
+          "label": "wait"
+        }
+      ],
+      "edges": [
+        {
+          "id": "e1",
+          "from": "send",
+          "to": "send",
+          "type": "conditional",
+          "condition": "again"
+        },
+        {
+          "id": "e2",
+          "from": "send",
+          "to": "wait",
+          "type": "default"
+        }
+      ],
+      "entryNodeId": "send"
+    },
+    "runId": "run-3-0-0",
+    "hostNodeIds": [
+      "send",
+      "wait"
+    ],
+    "initialData": {}
+  },
+  "entryState": {
+    "runId": "run-3-0-0",
+    "graphId": "journal-3-0-0",
+    "currentNodeId": "send",
+    "status": "running",
+    "channels": {
+      "pass": 0,
+      "receipts": null
+    },
+    "version": 0,
+    "createdAt": "0",
+    "updatedAt": "0"
+  },
+  "journal": {
+    "decisions": {
+      "calls": []
+    },
+    "clock": [
+      "1797943116982",
+      "1797943116982",
+      "1797943116983",
+      "1797943116985",
+      "1797943116986",
+      "1797943116986",
+      "1797943116987",
+      "1797943116987",
+      "1797943116987",
+      "1797943116987",
+      "1797943116987",
+      "1797943116987",
+      "1797943116987",
+      "1797943116987",
+      "1797943116987",
+      "1797943116987",
+      "1797943116987"
+    ],
+    "toolResults": [],
+    "nodeResults": [
+      {
+        "nodeId": "send",
+        "inputHash": "52d0819e02fba896f4564ac7965d1f049ddd1182f4d8d70432b41a734c9b68bc",
+        "error": "GenericFailure, Error: upstream 503"
+      },
+      {
+        "nodeId": "send",
+        "inputHash": "52d0819e02fba896f4564ac7965d1f049ddd1182f4d8d70432b41a734c9b68bc",
+        "update": {
+          "pass": 1,
+          "receipts": [
+            "r-1"
+          ]
+        }
+      },
+      {
+        "nodeId": "send",
+        "inputHash": "e771a1331b7e7cc4fc8cf9309907633ed7bcee06fa5c6559524977fd4c128e84",
+        "update": {
+          "pass": 2,
+          "receipts": [
+            "r-2"
+          ]
+        }
+      },
+      {
+        "nodeId": "wait",
+        "inputHash": "3d0d92339095aad3933f342c6c66daea9fcd53b4fce6808d546ebbcbd819f5d8",
+        "update": {
+          "__waitForSignal": "paid"
+        }
+      }
+    ],
+    "contextBudgetTrim": "keepRequest"
+  },
+  "outcome": {
+    "status": "suspended",
+    "currentNodeId": "wait",
+    "version": 3,
+    "channels": {
+      "__suspend": {
+        "awaitingSignal": "paid",
+        "reason": "signal"
+      },
+      "pass": 2,
+      "receipts": [
+        "r-1",
+        "r-2"
+      ]
+    },
+    "events": [
+      {
+        "type": "node_started",
+        "nodeId": "send"
+      },
+      {
+        "type": "node_failed",
+        "nodeId": "send",
+        "error": "host node handler 'send': GenericFailure, Error: upstream 503"
+      },
+      {
+        "type": "node_completed",
+        "nodeId": "send"
+      },
+      {
+        "type": "node_started",
+        "nodeId": "send"
+      },
+      {
+        "type": "node_completed",
+        "nodeId": "send"
+      },
+      {
+        "type": "node_started",
+        "nodeId": "wait"
+      },
+      {
+        "type": "node_completed",
+        "nodeId": "wait"
+      },
+      {
+        "type": "run_suspended",
+        "nodeId": "wait",
+        "reason": "signal"
+      }
+    ]
+  }
+}

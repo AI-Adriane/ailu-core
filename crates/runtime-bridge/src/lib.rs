@@ -24,10 +24,10 @@ use ailu_fs_backend::{
 };
 use ailu_graph_core::{EdgeType, GraphState, NodeId, NodeType, RunId};
 use ailu_graph_runtime::{
-    Checkpoint, CheckpointId, CheckpointSink, Checkpointer, Clock, GraphRuntime,
+    CallReference, Checkpoint, CheckpointId, CheckpointSink, Checkpointer, Clock, GraphRuntime,
     InMemoryConditionRegistry, InMemoryNodeRegistry, NodeOutput, NodeRegistry, RecordedClock,
     RecordingClock, RunEvent, RuntimeError, SystemClock, TransitionError, TransitionEvents,
-    TransitionMode,
+    TransitionMode, RECOVERY_NEEDS_REVIEW,
 };
 use ailu_llm_gateway::{missing_credentials_message, offline_mock_enabled, provider_key_from_env};
 use ailu_llm_gateway::{
@@ -57,13 +57,16 @@ pub mod vectors;
 
 use crate::api_key_env::{resolve_api_key_env_from_process, ApiKeyEnvError};
 use crate::node_journal::{
-    effect_key, hash_node_input, NodeReplayLog, NodeReplayOutcome, NodeResultWire,
+    effect_key, hash_node_input, NodeAnswer, NodeReplayLog, NodeReplayOutcome, NodeResultWire,
 };
 use crate::protected_persistence::{protocol, PersistenceSpec, ProtectedSink};
 use crate::spec::{AgentSpec, ApprovedTool, EngineSpec, FsPolicyRule, RunOutcome};
 use crate::tool_journal::{hash_tool_input, ToolReplayLog, ToolReplayOutcome, ToolResultWire};
 
 pub type BridgeResult<T> = Result<T, String>;
+
+/// The largest whole number JavaScript reads back as it was written.
+const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
 /// A host-owned capability granting access to one in-process memory store.
 ///
@@ -77,12 +80,29 @@ pub struct MemoryScope {
     store: Arc<InMemoryMemoryStore>,
 }
 
+/// What a host node replies, as JSON text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostNodeReply {
+    /// Its channel update: the node is done.
+    Update(String),
+    /// An interruption (ADR 0063): `{ "reason": "recovery_needs_review", "callNumber": <n> }`. A
+    /// variant of its own, never a reserved key of the update: data a node relays, a model's JSON
+    /// or a request body, cannot ask for one.
+    Interrupt(String),
+}
+
 /// Host-language callbacks used by the runtime when a graph needs behavior that
 /// lives outside Rust.
 #[async_trait]
 pub trait HostCallbacks: Send + Sync {
     /// Custom node handlers and host-backed tool `execute` functions.
     async fn on_node(&self, payload: Value) -> BridgeResult<String>;
+
+    /// A custom node handler, which may also interrupt the run (ADR 0063); a tool cannot. The
+    /// default asks [`Self::on_node`], for a host whose seam only carries an update.
+    async fn on_host_node(&self, payload: Value) -> BridgeResult<HostNodeReply> {
+        self.on_node(payload).await.map(HostNodeReply::Update)
+    }
 
     /// Named conditional predicates. The runtime calls this synchronously while
     /// routing, so an embedding that needs async host work must bridge/block on its
@@ -423,7 +443,7 @@ impl ReplayMode {
 
     /// ADR 0045 D1 — the handler a HOST node gets under this mode:
     /// - Live, or a replay of a journal recorded before 0045: the host is called.
-    /// - Record: the host is called, its update (or error) journaled after each execution.
+    /// - Record: the host is called, its answer (or error) journaled after each execution.
     /// - Replay: served purely from the journal by `(nodeId, inputHash)` — the host is never
     ///   called. A miss fails the node and, once the run ends, the whole replay.
     fn host_node(
@@ -445,23 +465,12 @@ impl ReplayMode {
                     let node_id = node_id.clone();
                     Box::pin(async move {
                         let input_hash = hash_node_input(&channels_value(&state));
-                        let outcome = callbacks
-                            .on_node(host_node_payload(&node_id, &state))
-                            .await
-                            .map(|text| parse_update_value(&text));
+                        let outcome = ask_host_node(&node_id, &state, &callbacks).await;
                         nodes
                             .lock()
                             .expect("record nodes mutex poisoned")
-                            .push(NodeResultWire {
-                                node_id: node_id.clone(),
-                                input_hash,
-                                update: outcome.as_ref().ok().cloned(),
-                                error: outcome.as_ref().err().cloned(),
-                            });
-                        match outcome {
-                            Ok(update) => update_output(update),
-                            Err(error) => host_node_failure(&node_id, &error),
-                        }
+                            .push(NodeResultWire::new(&node_id, input_hash, &outcome));
+                        host_node_output(&node_id, outcome)
                     })
                 })
             }
@@ -475,9 +484,8 @@ impl ReplayMode {
                     let node_id = node_id.clone();
                     Box::pin(async move {
                         match log.take_matching(&node_id, &channels_value(&state)) {
-                            NodeReplayOutcome::Serve(Ok(update)) => update_output(update),
-                            NodeReplayOutcome::Serve(Err(error)) => {
-                                host_node_failure(&node_id, &error)
+                            NodeReplayOutcome::Serve(outcome) => {
+                                host_node_output(&node_id, outcome)
                             }
                             NodeReplayOutcome::Mismatch(message) => NodeOutput::failure(message),
                         }
@@ -1328,9 +1336,8 @@ impl CheckpointSink for HostCheckpointSink {
     }
 }
 
-/// A node handler that delegates to the host `on_node` closure (kind `"node"`),
-/// awaiting the returned channel-update JSON. The runtime applies the reducer and
-/// checkpoints; this seam only produces the update map.
+/// A node handler that delegates to the host's `on_host_node` (kind `"node"`), awaiting its
+/// reply. The runtime applies the reducer and checkpoints; this seam only produces the output.
 fn host_node_handler(
     node_id: String,
     callbacks: &SharedCallbacks,
@@ -1340,15 +1347,60 @@ fn host_node_handler(
         let callbacks = callbacks.clone();
         let node_id = node_id.clone();
         Box::pin(async move {
-            match callbacks.on_node(host_node_payload(&node_id, &state)).await {
-                Ok(update) => host_update_to_output(&update),
-                Err(error) => host_node_failure(&node_id, &error),
-            }
+            let outcome = ask_host_node(&node_id, &state, &callbacks).await;
+            host_node_output(&node_id, outcome)
         })
     })
 }
 
-/// The `on_node` payload of a host node: its id, the channels it reads, and (ADR 0045 D1.2) the
+/// Call a host node and read its reply.
+async fn ask_host_node(
+    node_id: &str,
+    state: &GraphState,
+    callbacks: &SharedCallbacks,
+) -> BridgeResult<NodeAnswer> {
+    let reply = callbacks.on_host_node(host_node_payload(node_id, state));
+    match reply.await? {
+        HostNodeReply::Update(text) => Ok(NodeAnswer::Update(parse_update_value(&text))),
+        HostNodeReply::Interrupt(text) => {
+            call_to_review(node_id, state, &text).map(NodeAnswer::NeedsReview)
+        }
+    }
+}
+
+/// The call a host node's interruption names (ADR 0063). The host gives its reason and the call's
+/// number, the engine the rest. Any other reason, field or number is refused, so the node fails.
+fn call_to_review(node_id: &str, state: &GraphState, text: &str) -> BridgeResult<CallReference> {
+    let given: serde_json::Map<String, Value> = serde_json::from_str(text).unwrap_or_default();
+    let reason = given.get("reason").and_then(Value::as_str);
+    let call_number = given.get("callNumber").and_then(Value::as_u64);
+    match (given.len(), reason, call_number) {
+        (2, Some(RECOVERY_NEEDS_REVIEW), Some(call_number)) if call_number <= MAX_SAFE_INTEGER => {
+            Ok(CallReference {
+                run_id: state.run_id.clone(),
+                node_id: NodeId::from(node_id),
+                occurrence: state.version,
+                call_number,
+                effect_key: effect_key(state.run_id.as_str(), node_id, state.version),
+            })
+        }
+        _ => Err(format!(
+            "invalid interruption: a host node gives the reason \"{RECOVERY_NEEDS_REVIEW}\" and a \
+             callNumber, a whole number from 0 to {MAX_SAFE_INTEGER}, and nothing else"
+        )),
+    }
+}
+
+/// The runtime output of a host node's outcome, live or replayed.
+fn host_node_output(node_id: &str, outcome: Result<NodeAnswer, String>) -> NodeOutput {
+    match outcome {
+        Ok(NodeAnswer::Update(update)) => update_output(update),
+        Ok(NodeAnswer::NeedsReview(call)) => NodeOutput::needs_review(call),
+        Err(error) => host_node_failure(node_id, &error),
+    }
+}
+
+/// The payload of a host node: its id, the channels it reads, and (ADR 0045 D1.2) the
 /// effect key of this execution — the same for a retry from the same checkpoint, so the host can
 /// execute an external effect at most once.
 fn host_node_payload(node_id: &str, state: &GraphState) -> Value {
@@ -2365,19 +2417,7 @@ fn update_map(update: Value) -> BTreeMap<String, Value> {
 /// return: `__sleepUntil` (an opaque deadline string) and `__waitForSignal` (a signal
 /// name). Either makes the run suspend after applying the remaining keys as the channel
 /// update; together they are a signal-or-timeout. The SDK exposes them via `sleepUntil`
-/// / `waitForSignal` helpers.
-fn host_update_to_output(text: &str) -> NodeOutput {
-    update_output(parse_update_value(text))
-}
-
-/// The host's returned update text as a value — `null` when unparsable, which (like any
-/// non-object) applies as an empty update. What a record-mode run journals for a host node.
-fn parse_update_value(text: &str) -> Value {
-    serde_json::from_str::<Value>(text).unwrap_or(Value::Null)
-}
-
-/// [`host_update_to_output`] over an already-parsed update — the replay path serves the journaled
-/// value through the same reading as a live update.
+/// / `waitForSignal` helpers. The replay path serves the journaled value through here too.
 fn update_output(update: Value) -> NodeOutput {
     let mut update = update_map(update);
     let sleep_until = take_reserved_string(&mut update, "__sleepUntil");
@@ -2388,6 +2428,12 @@ fn update_output(update: Value) -> NodeOutput {
         wait_for_signal,
         ..NodeOutput::default()
     }
+}
+
+/// The host's returned update text as a value — `null` when unparsable, which (like any
+/// non-object) applies as an empty update. What a record-mode run journals for a host node.
+fn parse_update_value(text: &str) -> Value {
+    serde_json::from_str::<Value>(text).unwrap_or(Value::Null)
 }
 
 /// Remove a reserved string-valued key from the update map, returning it if present.
@@ -6364,7 +6410,7 @@ mod tests {
     }
 
     /// Record one start of the host-node graph: its entry state, final state and journal.
-    async fn record_host_node_run(host: Arc<NodeHost>) -> (GraphState, GraphState, String) {
+    async fn record_host_node_run(host: SharedCallbacks) -> (GraphState, GraphState, String) {
         let spec: EngineSpec =
             serde_json::from_str(&host_node_spec_json("run-1", json!({}))).expect("spec parses");
         let mode = record_mode();
@@ -6474,6 +6520,60 @@ mod tests {
             .expect("the replay re-derives the run");
         assert_eq!(outcome["status"], json!("failed"));
         assert_eq!(dead.calls(), 0);
+    }
+
+    /// A host whose `send` never knows whether its call 3 took effect (ADR 0063).
+    struct UnsureHost;
+
+    #[async_trait]
+    impl HostCallbacks for UnsureHost {
+        async fn on_node(&self, _payload: Value) -> BridgeResult<String> {
+            Err("this host has no tool".to_owned())
+        }
+        async fn on_host_node(&self, _payload: Value) -> BridgeResult<HostNodeReply> {
+            let interruption = json!({ "reason": "recovery_needs_review", "callNumber": 3 });
+            Ok(HostNodeReply::Interrupt(interruption.to_string()))
+        }
+        fn on_condition(&self, _payload: Value) -> BridgeResult<bool> {
+            Ok(false)
+        }
+        fn on_event(&self, _payload_json: String) {}
+    }
+
+    #[tokio::test]
+    async fn a_recorded_interruption_replays_as_the_same_stop_without_the_host() {
+        // Two segments: the start, then a resume that stops again.
+        let (entry, stopped, first) = record_host_node_run(Arc::new(UnsureHost)).await;
+        assert_eq!(stopped.status, GraphStatus::Suspended);
+        let resume = host_node_spec_json("run-1", json!({ "state": stopped }));
+        let resume: EngineSpec = serde_json::from_str(&resume).expect("spec parses");
+        let mode = record_mode();
+        let runtime = build_runtime(&resume, Arc::new(UnsureHost), &mode).expect("runtime builds");
+        let again = drive(&runtime, &resume, Entry::Resume).await.unwrap();
+        let second = mode.recorded_journal_json().expect("record mode journals");
+
+        let call = json!({
+            "runId": "run-1", "nodeId": "send", "occurrence": 0, "callNumber": 3,
+            "effectKey": effect_key("run-1", "send", 0)
+        });
+        for (from, to, journal) in [(&entry, &stopped, &first), (&stopped, &again, &second)] {
+            let wire: Value = serde_json::from_str(journal).unwrap();
+            let recorded = &wire["nodeResults"][0];
+            assert_eq!(recorded["needsReview"], call);
+            // An older engine ignores `needsReview`: it must read a failure, not a finished step.
+            assert_eq!(recorded["error"], json!("recovery_needs_review"));
+            assert!(recorded.get("update").is_none());
+
+            let dead = NodeHost::answering(Ok("{\"receipt\":\"sent again\"}"));
+            let replayed = replay_host_node_run(from, journal, dead.clone())
+                .await
+                .expect("the replay re-derives the stop");
+            assert_eq!(dead.calls(), 0, "a replay must never call a host node");
+            assert_eq!(replayed["status"], json!("suspended"));
+            assert_eq!(replayed["state"]["version"], json!(to.version));
+            assert_eq!(replayed["state"]["channels"], json!(to.channels));
+            assert_eq!(to.channels["__suspend"]["calls"], json!([call]));
+        }
     }
 
     #[tokio::test]

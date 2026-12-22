@@ -5,7 +5,8 @@
 //! never call it again. This module mirrors the host-tool journal ([`crate::tool_journal`]):
 //!
 //! - **Record**: every host-node execution appends `{ nodeId, inputHash, update | error }` to a
-//!   run-scoped log, in execution order.
+//!   run-scoped log, in execution order. A step unsure of a call (ADR 0063) appends
+//!   `{ nodeId, inputHash, needsReview, error }`.
 //! - **Replay**: a host node is NEVER called. Each execution is served by the first unconsumed
 //!   entry matching `(nodeId, inputHash)` — occurrence order for identical keys, so a node retried
 //!   after a recorded failure replays the failure, then the success. No match is a divergence
@@ -25,11 +26,21 @@
 
 use std::sync::Mutex;
 
+use ailu_graph_runtime::{CallReference, RECOVERY_NEEDS_REVIEW};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::tool_journal::hash_tool_input;
+
+/// What a host node that did not fail came to.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NodeAnswer {
+    /// Its channel update: the step is done.
+    Update(Value),
+    /// It does not know whether this call took effect: the run stops on it (ADR 0063).
+    NeedsReview(CallReference),
+}
 
 /// One recorded host-node execution.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -42,9 +53,44 @@ pub struct NodeResultWire {
     /// The channel update the host returned — present when the step succeeded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update: Option<Value>,
+    /// The call the step was unsure of, replayed as the same stop on the same call (ADR 0063).
+    /// Written with an `error`, so an older engine replays a failure, not a finished step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs_review: Option<CallReference>,
     /// The host's error — present when the step failed (replayed as the same failure).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+impl NodeResultWire {
+    /// The entry of one execution.
+    pub fn new(node_id: &str, input_hash: String, outcome: &Result<NodeAnswer, String>) -> Self {
+        let (update, needs_review, error) = match outcome {
+            Ok(NodeAnswer::Update(update)) => (Some(update.clone()), None, None),
+            Ok(NodeAnswer::NeedsReview(call)) => {
+                let error = RECOVERY_NEEDS_REVIEW.to_owned();
+                (None, Some(call.clone()), Some(error))
+            }
+            Err(error) => (None, None, Some(error.clone())),
+        };
+        Self {
+            node_id: node_id.to_owned(),
+            input_hash,
+            update,
+            needs_review,
+            error,
+        }
+    }
+
+    /// What the execution came to.
+    fn outcome(&self) -> Result<NodeAnswer, String> {
+        match (&self.needs_review, &self.error, &self.update) {
+            (Some(call), _, _) => Ok(NodeAnswer::NeedsReview(call.clone())),
+            (None, Some(error), _) => Err(error.clone()),
+            (None, None, Some(update)) => Ok(NodeAnswer::Update(update.clone())),
+            (None, None, None) => Ok(NodeAnswer::Update(Value::Null)),
+        }
+    }
 }
 
 /// sha256 (hex) of the channels a host node received.
@@ -63,8 +109,8 @@ pub fn effect_key(run_id: &str, node_id: &str, version: u64) -> String {
 
 /// What the log says a replayed host node should do.
 pub enum NodeReplayOutcome {
-    /// Serve this recorded update (or recorded failure).
-    Serve(Result<Value, String>),
+    /// Serve this recorded answer (or recorded failure).
+    Serve(Result<NodeAnswer, String>),
     /// No unconsumed entry matches `(nodeId, inputHash)` — the replay diverged.
     Mismatch(String),
 }
@@ -92,11 +138,7 @@ impl NodeReplayLog {
         for (entry, consumed) in entries.iter_mut() {
             if !*consumed && entry.node_id == node_id && entry.input_hash == input_hash {
                 *consumed = true;
-                return NodeReplayOutcome::Serve(match (&entry.update, &entry.error) {
-                    (_, Some(error)) => Err(error.clone()),
-                    (Some(update), None) => Ok(update.clone()),
-                    (None, None) => Ok(Value::Null),
-                });
+                return NodeReplayOutcome::Serve(entry.outcome());
             }
         }
         let message = format!(
@@ -123,12 +165,11 @@ mod tests {
     use super::*;
 
     fn entry(node_id: &str, channels: &Value, update: Value) -> NodeResultWire {
-        NodeResultWire {
-            node_id: node_id.to_owned(),
-            input_hash: hash_node_input(channels),
-            update: Some(update),
-            error: None,
-        }
+        NodeResultWire::new(
+            node_id,
+            hash_node_input(channels),
+            &Ok(NodeAnswer::Update(update)),
+        )
     }
 
     #[test]
@@ -147,12 +188,11 @@ mod tests {
     fn serves_matching_entries_once_in_occurrence_order() {
         let channels = json!({ "proposal": "p-1" });
         let log = NodeReplayLog::new(vec![
-            NodeResultWire {
-                node_id: "send".to_owned(),
-                input_hash: hash_node_input(&channels),
-                update: None,
-                error: Some("upstream 503".to_owned()),
-            },
+            NodeResultWire::new(
+                "send",
+                hash_node_input(&channels),
+                &Err("upstream 503".to_owned()),
+            ),
             entry("send", &channels, json!({ "receipt": "ts-1" })),
         ]);
         match log.take_matching("send", &channels) {
@@ -160,8 +200,8 @@ mod tests {
             _ => panic!("expected the recorded failure first"),
         }
         match log.take_matching("send", &channels) {
-            NodeReplayOutcome::Serve(Ok(update)) => {
-                assert_eq!(update, json!({ "receipt": "ts-1" }))
+            NodeReplayOutcome::Serve(Ok(answer)) => {
+                assert_eq!(answer, NodeAnswer::Update(json!({ "receipt": "ts-1" })))
             }
             _ => panic!("expected the recorded success second"),
         }

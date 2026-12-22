@@ -43,13 +43,27 @@ mod py {
     use crate::core;
     use crate::model;
     use crate::runner::{self, CancelFn, CheckpointFn, ConditionFn, EventFn, HostFns, NodeFn};
-    use ailu_runtime_bridge::Entry;
+    use ailu_runtime_bridge::{Entry, HostNodeReply};
     use pyo3::exceptions::PyValueError;
     use pyo3::prelude::*;
+    use pyo3::types::PyDict;
 
     /// Map a `core` error string onto a `PyValueError`.
     fn to_py(result: Result<String, String>) -> PyResult<String> {
         result.map_err(PyValueError::new_err)
+    }
+
+    /// What `on_node` returned: a `str` is the update's JSON; a dict holds an interruption's JSON
+    /// under `interrupt` (ADR 0063), a shape no update can take.
+    fn node_reply(reply: &Bound<'_, PyAny>) -> PyResult<HostNodeReply> {
+        match reply.cast::<PyDict>() {
+            Ok(reply) => reply
+                .as_any()
+                .get_item("interrupt")?
+                .extract()
+                .map(HostNodeReply::Interrupt),
+            Err(_) => reply.extract().map(HostNodeReply::Update),
+        }
     }
 
     /// Wrap the Python callables of a run into the runner's host functions. Each takes the GIL
@@ -70,7 +84,7 @@ mod py {
                     Python::attach(|py| {
                         callable
                             .call1(py, (payload,))
-                            .and_then(|result| result.bind(py).extract::<String>())
+                            .and_then(|result| node_reply(result.bind(py)))
                             .map_err(|error| error.to_string())
                     })
                 })
