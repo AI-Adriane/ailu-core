@@ -5,6 +5,19 @@ All notable changes to the Ailu engine are documented here. The project follows
 
 ## Unreleased
 
+### Fixed
+
+- `ailu-okf` now handles empty frontmatter like the TypeScript parser.
+- `InMemorySearchProvider` now uses the title as the snippet when no query token matches the body.
+- Rust `ArtifactFsBackend` now resolves only artifacts that match its run and the requested path.
+- TypeScript `InMemoryCallbackManager.emit` now calls methods with the handler as `this`, so
+  `MetricsCallbackHandler` counts node and chain events and records chain durations.
+- `import { verifyCapsule } from "@ailu-ai/verify"`, the library use shown in the package README,
+  now works. The package declared only the `ailu-verify` bin, so Node failed to resolve the
+  package name with `ERR_MODULE_NOT_FOUND`. It now sets `main` and `exports` to `dist/index.js`.
+  `@ailu-ai/verify/dist/index.js` and `@ailu-ai/verify/package.json`, which already worked, still
+  resolve. The library API still ships without TypeScript types.
+
 ### Known differences
 
 - `recursionLimit` is checked differently in TypeScript and Rust. Rust reads it as a `u32`. Its
@@ -19,14 +32,6 @@ All notable changes to the Ailu engine are documented here. The project follows
   refused when the engine reads it. Until then, check the value yourself: an integer that fits in a
   `u32`. Both sides accept `5`; `0` is accepted by Rust but not by the TypeScript schema. Aligned in
   4.0.0, with the removal of the deprecated TypeScript fallbacks (ADR 0045, M5).
-
-### Fixed
-
-- `import { verifyCapsule } from "@ailu-ai/verify"`, the library use shown in the package README,
-  now works. The package declared only the `ailu-verify` bin, so Node failed to resolve the
-  package name with `ERR_MODULE_NOT_FOUND`. It now sets `main` and `exports` to `dist/index.js`.
-  `@ailu-ai/verify/dist/index.js` and `@ailu-ai/verify/package.json`, which already worked, still
-  resolve. The library API still ships without TypeScript types.
 
 ## 3.0.0 — 2026-12-17
 

@@ -405,6 +405,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_empty_batch_leaves_the_parent_budget_intact() {
+        with_fan_out_scope(async {
+            drop(FanOutBatch::new(0, true));
+            exhaust_admission();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn the_remainder_of_an_uneven_split_goes_to_the_first_branches() {
+        with_fan_out_scope(async {
+            admit_items(1).unwrap();
+            // 511 items left: the first of two branches gets 256, the second 255.
+            let batch = FanOutBatch::new(2, true);
+            let first = batch
+                .run(0, async { (admit_items(128), admit_items(128)) })
+                .await;
+            assert_eq!(first, (Ok(()), Ok(())));
+            assert!(batch
+                .run(1, async { admit_items(128).and(admit_items(128)) })
+                .await
+                .is_err());
+        })
+        .await;
+    }
+
+    fn nested_batches(
+        levels: usize,
+        dynamic: bool,
+        count: usize,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), String>>>> {
+        Box::pin(async move {
+            if levels == 0 {
+                return admit_items(count);
+            }
+            let batch = FanOutBatch::new(1, dynamic);
+            batch
+                .run(0, nested_batches(levels - 1, dynamic, count))
+                .await
+        })
+    }
+
+    #[tokio::test]
+    async fn dynamic_nesting_stops_admitting_items_at_the_depth_limit() {
+        with_fan_out_scope(async {
+            nested_batches(MAX_FAN_OUT_DEPTH - 1, true, 1)
+                .await
+                .unwrap();
+            assert_eq!(
+                nested_batches(MAX_FAN_OUT_DEPTH, true, 1).await,
+                Err(format!(
+                    "fan-out nesting limit of {MAX_FAN_OUT_DEPTH} exceeded"
+                ))
+            );
+            // An empty map admits nothing, so it never trips the depth limit.
+            nested_batches(MAX_FAN_OUT_DEPTH, true, 0).await.unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn static_branches_do_not_count_toward_the_depth_limit() {
+        with_fan_out_scope(async {
+            nested_batches(MAX_FAN_OUT_DEPTH + 1, false, 1)
+                .await
+                .unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn nested_scopes_share_admission_and_rejection_does_not_consume_budget() {
         with_fan_out_scope(async {
             assert!(admit_items(DEFAULT_FAN_OUT_ITEMS + 1).is_err());
@@ -434,5 +505,64 @@ mod tests {
         };
         futures_util::future::join_all([root(), root()]).await;
         with_fan_out_scope(async { admit_items(DEFAULT_FAN_OUT_ITEMS).unwrap() }).await;
+    }
+
+    #[test]
+    fn outside_any_scope_the_safe_defaults_apply() {
+        assert_eq!(fan_out_concurrency(), DEFAULT_FAN_OUT_CONCURRENCY);
+        admit_items(DEFAULT_FAN_OUT_ITEMS).unwrap();
+        assert_eq!(
+            admit_items(DEFAULT_FAN_OUT_ITEMS + 1),
+            Err("got 129 items; limit is 128".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn rejections_name_the_configured_limit_and_the_remaining_allowance() {
+        with_fan_out_limits_scope(
+            async {
+                assert_eq!(
+                    admit_items(101),
+                    Err("got 101 items; limit is 100".to_owned())
+                );
+                admit_items(100).unwrap();
+                assert_eq!(
+                    admit_items(51),
+                    Err(
+                        "traversal item budget exceeded: branch has 50 items remaining \
+                         (traversal limit 150)"
+                            .to_owned()
+                    )
+                );
+            },
+            FanOutLimits::new(100, 2, 150).unwrap(),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn branches_inherit_the_configured_limits() {
+        with_fan_out_limits_scope(
+            async {
+                admit_items(1).unwrap();
+                let batch = FanOutBatch::new(2, true);
+                let seen = batch
+                    .run(0, async { (fan_out_concurrency(), admit_items(11)) })
+                    .await;
+                assert_eq!(seen, (2, Err("got 11 items; limit is 10".to_owned())));
+            },
+            FanOutLimits::new(10, 2, 100).unwrap(),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_future_built_outside_any_scope_joins_the_scope_that_first_polls_it() {
+        let late = with_fan_out_scope(async { admit_items(1) });
+        with_fan_out_scope(async {
+            exhaust_admission();
+            assert!(late.await.is_err());
+        })
+        .await;
     }
 }

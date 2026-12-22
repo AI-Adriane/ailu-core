@@ -628,4 +628,403 @@ mod tests {
         restore_env("ANTHROPIC_API_KEY", prev_anthropic);
         restore_env("AILU_USE_OLLAMA", prev_ollama);
     }
+
+    // -- Boundary tests: typed error messages, parsing and result serialisation. --
+
+    /// Every env var that steers provider selection. [`clean_env`] clears them all so a test
+    /// sees a hermetic process environment whatever the developer machine exports.
+    const PROVIDER_ENV: [&str; 12] = [
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "MISTRAL_API_KEY",
+        "OPENROUTER_API_KEY",
+        "MINIMAX_API_KEY",
+        "HF_TOKEN",
+        "HUGGINGFACE_API_KEY",
+        "AILU_USE_OLLAMA",
+        "AILU_USE_LMSTUDIO",
+        "AILU_LLM_MOCK",
+    ];
+
+    /// Holds [`ENV_LOCK`] and restores every [`PROVIDER_ENV`] var on drop.
+    struct EnvScope {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        saved: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl Drop for EnvScope {
+        fn drop(&mut self) {
+            for (key, prev) in self.saved.drain(..) {
+                restore_env(key, prev);
+            }
+        }
+    }
+
+    fn clean_env() -> EnvScope {
+        let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = PROVIDER_ENV
+            .iter()
+            .map(|key| (*key, std::env::var(key).ok()))
+            .collect();
+        for key in PROVIDER_ENV {
+            std::env::remove_var(key);
+        }
+        EnvScope { _lock: lock, saved }
+    }
+
+    fn valid_graph() -> GraphDefinition {
+        GraphDefinition {
+            id: GraphId::from("g"),
+            version: "1.0.0".to_owned(),
+            name: "g".to_owned(),
+            recursion_limit: None,
+            channels: Default::default(),
+            nodes: vec![agent_node("n1")],
+            edges: vec![],
+            entry_node_id: NodeId::from("n1"),
+            metadata: None,
+        }
+    }
+
+    #[test]
+    fn engine_version_is_the_crate_version() {
+        let version = engine_version();
+        assert_eq!(version, env!("CARGO_PKG_VERSION"));
+        assert!(!version.is_empty());
+    }
+
+    #[test]
+    fn validate_graph_json_reports_no_error_for_a_sound_graph() {
+        let json = serde_json::to_string(&valid_graph()).expect("serialises");
+        assert_eq!(validate_graph_json(&json).expect("validates"), "[]");
+    }
+
+    /// The reported errors are the validator's, serialised as an array (`code` is the
+    /// SCREAMING_SNAKE wire name). `path` is deliberately not asserted: its shape differs
+    /// between the Rust and TypeScript validators.
+    #[test]
+    fn validate_graph_json_serialises_validation_errors() {
+        let mut graph = valid_graph();
+        graph.entry_node_id = NodeId::from("ghost");
+        let json = serde_json::to_string(&graph).expect("serialises");
+
+        let errors: Vec<Value> =
+            serde_json::from_str(&validate_graph_json(&json).expect("validates")).expect("array");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0]["code"], json!("MISSING_ENTRY_NODE"));
+        assert!(errors[0]["message"].as_str().is_some_and(|m| !m.is_empty()));
+    }
+
+    #[test]
+    fn validate_graph_json_rejects_malformed_and_mis_shaped_json() {
+        for raw in ["{not json", "{}", "[]"] {
+            let error = validate_graph_json(raw).expect_err(raw);
+            assert!(error.starts_with("invalid graph JSON: "), "{raw}: {error}");
+            assert!(error.len() > "invalid graph JSON: ".len(), "{raw}: {error}");
+        }
+    }
+
+    const DSL_YAML: &str = "id: g1\nversion: 1.0.0\nname: Demo\nentryNodeId: n1\nchannels: {}\nnodes:\n  - id: n1\n    type: action\n    label: Start\nedges: []\n";
+
+    #[test]
+    fn compile_graph_yaml_returns_the_definition_json() {
+        let json = compile_graph_yaml(DSL_YAML).expect("compiles");
+        let value: Value = serde_json::from_str(&json).expect("object");
+        assert_eq!(value["id"], json!("g1"));
+        assert_eq!(value["entryNodeId"], json!("n1"));
+        assert_eq!(value["nodes"][0]["id"], json!("n1"));
+        // The output is itself a graph the validator accepts.
+        assert_eq!(validate_graph_json(&json).expect("validates"), "[]");
+    }
+
+    /// Parse and DSL failures keep the compiler's typed, distinct messages.
+    #[test]
+    fn compile_graph_yaml_surfaces_the_compiler_error_text() {
+        let parse = compile_graph_yaml("nodes: [unclosed").expect_err("not YAML");
+        assert!(parse.starts_with("failed to parse graph YAML: "), "{parse}");
+
+        let dsl = compile_graph_yaml("{}").expect_err("not a graph");
+        assert!(dsl.starts_with("graph DSL validation failed: "), "{dsl}");
+    }
+
+    #[test]
+    fn resolve_model_names_the_unknown_tier() {
+        assert_eq!(
+            resolve_model("turbo", None, None).expect_err("unknown"),
+            "unknown model tier 'turbo'"
+        );
+    }
+
+    #[test]
+    fn resolve_model_rejects_a_malformed_available_list() {
+        for raw in ["{oops", "{\"a\":1}", "[\"nope\"]"] {
+            let error = resolve_model("fast", Some(raw), None).expect_err(raw);
+            assert!(
+                error.starts_with("invalid available providers JSON: "),
+                "{raw}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_model_treats_a_null_override_as_no_override() {
+        let with_null = resolve_model("fast", Some("[\"mistral\"]"), Some("null")).expect("ok");
+        let without = resolve_model("fast", Some("[\"mistral\"]"), None).expect("ok");
+        assert_eq!(with_null, without);
+        assert!(with_null.contains("\"recommended\":true"));
+    }
+
+    /// A provider-only override keeps the policy model for that provider; a model-only
+    /// override rides on the first available provider. Both are flagged not recommended.
+    #[test]
+    fn resolve_model_partial_overrides_fill_the_rest_from_the_policy() {
+        let policy = ModelPolicy::default();
+
+        let provider_only = resolve_model(
+            "frontier",
+            Some("[\"anthropic\"]"),
+            Some("{\"provider\":\"mistral\"}"),
+        )
+        .expect("ok");
+        let expected = policy.resolve(
+            ModelTier::Frontier,
+            &[LlmProvider::Anthropic],
+            Some(LlmProvider::Mistral),
+            None,
+        );
+        assert_eq!(provider_only, serde_json::to_string(&expected).unwrap());
+        assert!(provider_only.contains("\"provider\":\"mistral\""));
+        assert!(provider_only.contains("\"recommended\":false"));
+
+        let model_only = resolve_model(
+            "frontier",
+            Some("[\"anthropic\"]"),
+            Some("{\"model\":\"my-model\"}"),
+        )
+        .expect("ok");
+        assert!(model_only.contains("\"provider\":\"anthropic\""));
+        assert!(model_only.contains("\"model\":\"my-model\""));
+        assert!(model_only.contains("\"recommended\":false"));
+    }
+
+    /// An explicit `null` field is the same as an absent one.
+    #[test]
+    fn resolve_model_override_fields_accept_null() {
+        let model_only = resolve_model(
+            "fast",
+            Some("[\"mistral\"]"),
+            Some("{\"provider\":null,\"model\":\"m\"}"),
+        )
+        .expect("a null provider is absent");
+        assert!(model_only.contains("\"model\":\"m\""));
+
+        let provider_only = resolve_model(
+            "fast",
+            Some("[\"anthropic\"]"),
+            Some("{\"provider\":\"mistral\",\"model\":null}"),
+        )
+        .expect("a null model is absent");
+        assert!(provider_only.contains("\"provider\":\"mistral\""));
+        assert!(!provider_only.contains("\"model\":null"));
+    }
+
+    #[test]
+    fn parse_override_rejects_invalid_shapes_with_typed_messages() {
+        let cases = [
+            ("{oops", "invalid override JSON: "),
+            ("[1]", "override must be a JSON object"),
+            ("\"x\"", "override must be a JSON object"),
+            ("{\"provider\":\"nope\"}", "unknown provider 'nope'"),
+            ("{\"provider\":3}", "override.provider must be a string"),
+            ("{\"model\":3}", "override.model must be a string"),
+        ];
+        for (raw, expected) in cases {
+            let error = parse_override(raw).expect_err(raw);
+            assert!(error.starts_with(expected), "{raw}: {error}");
+            // The same text reaches the public boundary.
+            let public = resolve_model("fast", None, Some(raw)).expect_err(raw);
+            assert_eq!(public, error, "{raw}");
+        }
+    }
+
+    #[test]
+    fn parse_override_extracts_provider_and_model() {
+        assert_eq!(parse_override("null"), Ok((None, None)));
+        assert_eq!(parse_override("{}"), Ok((None, None)));
+        assert_eq!(
+            parse_override("{\"provider\":\"mistral\",\"model\":\"m\"}"),
+            Ok((Some(LlmProvider::Mistral), Some("m".to_owned())))
+        );
+    }
+
+    #[test]
+    fn resolve_model_without_available_list_reads_the_process_env() {
+        let _env = clean_env();
+        std::env::set_var("MISTRAL_API_KEY", "synthetic-key");
+        let json = resolve_model("fast", None, None).expect("resolves");
+        let choice: ModelChoice = serde_json::from_str(&json).expect("choice");
+        assert_eq!(choice.provider, LlmProvider::Mistral);
+        assert!(choice.recommended);
+    }
+
+    #[test]
+    fn available_providers_lists_the_providers_enabled_in_env() {
+        let _env = clean_env();
+        assert_eq!(available_providers().expect("ok"), "[]");
+
+        std::env::set_var("MISTRAL_API_KEY", "synthetic-key");
+        assert_eq!(available_providers().expect("ok"), "[\"mistral\"]");
+    }
+
+    #[test]
+    fn run_component_rejects_malformed_inputs_with_typed_messages() {
+        let params = run_component("promptBuilder", "{oops", "{}").expect_err("params");
+        assert!(params.starts_with("invalid params JSON: "), "{params}");
+
+        let channels = run_component("promptBuilder", "{}", "{oops").expect_err("channels");
+        assert!(
+            channels.starts_with("invalid channels JSON: "),
+            "{channels}"
+        );
+
+        for raw in ["[1]", "\"x\"", "null", "3"] {
+            assert_eq!(
+                run_component("promptBuilder", "{}", raw).expect_err(raw),
+                "channels must be a JSON object",
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn run_component_names_the_kind_when_it_cannot_be_built() {
+        let unknown = run_component("nope", "{}", "{}").expect_err("unknown kind");
+        assert!(unknown.starts_with("component 'nope': "), "{unknown}");
+        assert!(unknown.len() > "component 'nope': ".len(), "{unknown}");
+
+        // A known kind with unusable params fails at build time too, before any run.
+        let bad_params = run_component("promptBuilder", "{}", "{}").expect_err("missing params");
+        assert!(
+            bad_params.starts_with("component 'promptBuilder': "),
+            "{bad_params}"
+        );
+    }
+
+    #[test]
+    fn run_prebuilt_rejects_bad_inputs_with_typed_messages() {
+        assert_eq!(
+            run_prebuilt("nope", "null", None).expect_err("unknown"),
+            "unknown prebuilt agent 'nope'"
+        );
+
+        let input = run_prebuilt("summarizer", "{oops", None).expect_err("input");
+        assert!(input.starts_with("invalid input JSON: "), "{input}");
+
+        for raw in ["{oops", "[1]", "{\"provider\":\"nope\"}"] {
+            let error = run_prebuilt("summarizer", "null", Some(raw)).expect_err(raw);
+            assert_eq!(error, parse_override(raw).expect_err(raw), "{raw}");
+        }
+    }
+
+    /// Offline mode runs the mock under the RESOLVED provider, so an override to a provider
+    /// without credentials still completes, and the outcome reports that override.
+    #[test]
+    fn run_prebuilt_outcome_reports_override_input_and_output_channels() {
+        let _env = clean_env();
+        std::env::set_var("AILU_LLM_MOCK", "1");
+
+        let text = "synthetic input text";
+        let outcome = run_prebuilt(
+            "summarizer",
+            &serde_json::to_string(text).unwrap(),
+            Some("{\"provider\":\"anthropic\",\"model\":\"custom-model\"}"),
+        )
+        .expect("runs");
+        let value: Value = serde_json::from_str(&outcome).expect("object");
+
+        assert_eq!(value["status"], json!("completed"));
+        assert_eq!(value["resolvedModel"]["provider"], json!("anthropic"));
+        assert_eq!(value["resolvedModel"]["model"], json!("custom-model"));
+        assert_eq!(value["channels"]["input"], json!(text));
+        assert!(
+            value["channels"]["summary"].to_string().contains("done"),
+            "{value}"
+        );
+    }
+
+    /// The local servers register their adapter only when their flag is `1`; without it the
+    /// offline mock answers instead of a real localhost adapter.
+    #[test]
+    fn run_prebuilt_local_providers_fall_back_to_the_mock_without_their_flag() {
+        let _env = clean_env();
+        std::env::set_var("AILU_LLM_MOCK", "1");
+        for provider in ["ollama", "lmstudio"] {
+            let options = format!("{{\"provider\":\"{provider}\"}}");
+            let outcome = run_prebuilt("summarizer", "\"text\"", Some(&options)).expect(provider);
+            let value: Value = serde_json::from_str(&outcome).expect("object");
+            assert_eq!(value["status"], json!("completed"), "{provider}: {value}");
+            assert_eq!(value["resolvedModel"]["provider"], json!(provider));
+        }
+    }
+
+    #[test]
+    fn run_prebuilt_without_credentials_or_offline_mode_fails_with_the_gateway_message() {
+        let _env = clean_env();
+        let error = run_prebuilt("summarizer", "\"text\"", Some("{\"provider\":\"openai\"}"))
+            .expect_err("no credentials");
+        assert_eq!(error, missing_credentials_message(LlmProvider::Openai));
+    }
+
+    /// Each keyed provider needs its credential and each local server its flag; with the
+    /// credential/flag the gateway builds (no network is contacted), without it the typed
+    /// missing-credentials message is returned.
+    #[test]
+    fn build_gateway_requires_the_credential_or_flag_of_the_resolved_provider() {
+        let _env = clean_env();
+        let keyed = [
+            (LlmProvider::Mistral, "MISTRAL_API_KEY"),
+            (LlmProvider::Openai, "OPENAI_API_KEY"),
+            (LlmProvider::Openrouter, "OPENROUTER_API_KEY"),
+            (LlmProvider::Minimax, "MINIMAX_API_KEY"),
+            (LlmProvider::Huggingface, "HF_TOKEN"),
+            (LlmProvider::Anthropic, "ANTHROPIC_API_KEY"),
+            (LlmProvider::Google, "GEMINI_API_KEY"),
+            (LlmProvider::Ollama, "AILU_USE_OLLAMA"),
+            (LlmProvider::Lmstudio, "AILU_USE_LMSTUDIO"),
+        ];
+        for (provider, var) in keyed {
+            let choice = ModelChoice {
+                provider,
+                model: "some-model".to_owned(),
+                recommended: false,
+            };
+            assert_eq!(
+                build_gateway(&choice).err(),
+                Some(missing_credentials_message(provider)),
+                "{var} unset"
+            );
+            let value = if var.starts_with("AILU_USE_") {
+                "1"
+            } else {
+                "synthetic-key"
+            };
+            std::env::set_var(var, value);
+            assert!(build_gateway(&choice).is_ok(), "{var} set");
+            std::env::remove_var(var);
+        }
+
+        // A local flag that is set but not `1` does not enable the server.
+        std::env::set_var("AILU_USE_OLLAMA", "0");
+        let ollama = ModelChoice {
+            provider: LlmProvider::Ollama,
+            model: String::new(),
+            recommended: false,
+        };
+        assert_eq!(
+            build_gateway(&ollama).err(),
+            Some(missing_credentials_message(LlmProvider::Ollama))
+        );
+    }
 }

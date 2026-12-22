@@ -446,6 +446,23 @@ mod tests {
         let mut truncated = record.clone();
         truncated.public_key = STANDARD.encode(&spki[..40]);
         assert!(!verify_attestation(&truncated));
+
+        // 44 bytes that end with the right key but do not start with the Ed25519 SPKI prefix.
+        let mut wrong_prefix = spki.clone();
+        wrong_prefix[2] = 0x31;
+        let mut mislabeled = record.clone();
+        mislabeled.public_key = STANDARD.encode(&wrong_prefix);
+        assert!(!verify_attestation(&mislabeled));
+    }
+
+    #[test]
+    fn signs_a_decision_without_a_resolver_as_unknown() {
+        let mut request = resolved("approval-1");
+        request.resolved_by = None;
+        let record = Ed25519Attestor::from_seed(&[7; 32])
+            .attest(&request, None)
+            .unwrap();
+        assert_eq!(record.view.resolved_by, "unknown");
     }
 
     #[test]

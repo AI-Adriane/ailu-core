@@ -1703,4 +1703,68 @@ mod tests {
         assert!(approvals_to_check_json("not json").is_err());
         assert_eq!(approvals_to_check_json("{}").unwrap(), "[]");
     }
+
+    /// `check_resume` for a gate sent back in round 2, with the store's record edited by `edit`.
+    fn sent_back(
+        edit: impl FnOnce(&mut Value),
+    ) -> (Vec<String>, Option<ailu_graph_runtime::GateRevision>) {
+        let mut graph = graph(json!([
+            { "id": "draft", "type": "action", "label": "draft" },
+            { "id": "review", "type": "human-gate", "label": "review", "producer": "draft" }
+        ]));
+        graph["entryNodeId"] = json!("draft");
+        graph["edges"] = json!([{ "id": "e", "from": "draft", "to": "review", "type": "default" }]);
+        let state = suspended(
+            "review",
+            json!({ "__approvalIds": ["g3"],
+                    "__gateRevision": { "nodeId": "review", "supersedesApprovalId": "g2", "changeRound": 2 } }),
+        );
+        let mut record = json!({
+            "status": "changes_requested", "subject": { "description": "gate:review" },
+            "runId": "run-1", "nodeId": "review", "requestedBy": "review", "resolvedBy": "reviewer",
+            "producer": "draft", "changeRequest": "Add the totals.",
+            "supersedesApprovalId": "g2", "changeRound": 2
+        });
+        edit(&mut record);
+        let mut revision = None;
+        let problems = check_resume(
+            &serde_json::from_value(json!({
+                "graph": graph, "state": state, "approvals": { "g3": record }
+            }))
+            .expect("check input parses"),
+            &mut revision,
+        );
+        (problems, revision)
+    }
+
+    #[test]
+    fn a_gate_sent_back_hands_the_runtime_its_id_round_and_comment() {
+        let (problems, revision) = sent_back(|_| {});
+        assert!(problems.is_empty());
+        let revision = revision.expect("the gate returns to its producer");
+        assert_eq!(revision.approval_id, "g3");
+        assert_eq!(revision.change_round, 2);
+        assert_eq!(revision.comment, "Add the totals.");
+    }
+
+    #[test]
+    fn a_gate_with_inconsistent_lineage_is_reported_once_and_never_sent_back() {
+        // Still a valid « changes requested » otherwise: the lineage alone must stop it.
+        let (problems, revision) = sent_back(|record| record["supersedesApprovalId"] = json!("g1"));
+        assert_eq!(
+            problems,
+            vec!["request g3 has inconsistent revision history"]
+        );
+        assert!(revision.is_none());
+        // And a wrong lineage hides nothing else about the request: one problem, not two.
+        let (problems, revision) = sent_back(|record| {
+            record["supersedesApprovalId"] = json!("g1");
+            record["status"] = json!("pending");
+        });
+        assert_eq!(
+            problems,
+            vec!["request g3 has inconsistent revision history"]
+        );
+        assert!(revision.is_none());
+    }
 }
