@@ -181,4 +181,156 @@ mod tests {
         let wire = serde_json::to_string(&err).unwrap();
         assert!(wire.contains("\"kind\":\"notFound\""));
     }
+
+    #[test]
+    fn each_verb_grants_the_documented_capabilities() {
+        for (verb, can_read, can_write) in [
+            (FsPermVerb::Deny, false, false),
+            (FsPermVerb::Read, true, false),
+            (FsPermVerb::Gate, true, true),
+            (FsPermVerb::Write, true, true),
+        ] {
+            assert_eq!(verb.can_read(), can_read, "{verb:?}");
+            assert_eq!(verb.can_write(), can_write, "{verb:?}");
+        }
+    }
+
+    #[test]
+    fn fs_errors_display_and_serialize_like_the_ts_contract() {
+        for (err, message, wire) in [
+            (
+                FsError::NotFound {
+                    path: "a".to_owned(),
+                },
+                "file not found: a",
+                serde_json::json!({"kind": "notFound", "path": "a"}),
+            ),
+            (
+                FsError::PermissionDenied {
+                    action: "write".to_owned(),
+                    path: "a".to_owned(),
+                },
+                "permission denied for write on a",
+                serde_json::json!({"kind": "permissionDenied", "action": "write", "path": "a"}),
+            ),
+            (
+                FsError::InvalidPath {
+                    reason: "r".to_owned(),
+                },
+                "invalid path: r",
+                serde_json::json!({"kind": "invalidPath", "reason": "r"}),
+            ),
+            (
+                FsError::InvalidEdit {
+                    reason: "r".to_owned(),
+                },
+                "invalid edit: r",
+                serde_json::json!({"kind": "invalidEdit", "reason": "r"}),
+            ),
+            (
+                FsError::NotSupported,
+                "operation not supported",
+                serde_json::json!({"kind": "notSupported"}),
+            ),
+            (
+                FsError::ServiceUnavailable {
+                    reason: "r".to_owned(),
+                },
+                "filesystem backend unavailable: r",
+                serde_json::json!({"kind": "serviceUnavailable", "reason": "r"}),
+            ),
+            (
+                FsError::Backend {
+                    reason: "r".to_owned(),
+                },
+                "backend error: r",
+                serde_json::json!({"kind": "backend", "reason": "r"}),
+            ),
+        ] {
+            assert_eq!(err.to_string(), message);
+            assert_eq!(serde_json::to_value(&err).unwrap(), wire);
+            assert_eq!(serde_json::from_value::<FsError>(wire).unwrap(), err);
+        }
+    }
+
+    #[test]
+    fn edit_ops_use_the_camel_case_wire_of_the_ts_contract() {
+        for (op, wire) in [
+            (
+                EditOp::Replace {
+                    start_line: 2,
+                    end_line: 3,
+                    text: "x".to_owned(),
+                },
+                serde_json::json!({"op": "replace", "startLine": 2, "endLine": 3, "text": "x"}),
+            ),
+            (
+                EditOp::Insert {
+                    after_line: 1,
+                    text: "x".to_owned(),
+                },
+                serde_json::json!({"op": "insert", "afterLine": 1, "text": "x"}),
+            ),
+            (
+                EditOp::Delete {
+                    start_line: 1,
+                    end_line: 2,
+                },
+                serde_json::json!({"op": "delete", "startLine": 1, "endLine": 2}),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&op).unwrap(), wire);
+            assert_eq!(serde_json::from_value::<EditOp>(wire).unwrap(), op);
+        }
+    }
+
+    #[test]
+    fn listing_entries_and_hits_use_the_camel_case_wire_of_the_ts_contract() {
+        let dir = FileEntry {
+            path: "a".to_owned(),
+            is_dir: true,
+            version: None,
+        };
+        let dir_wire = serde_json::json!({"path": "a", "isDir": true});
+        assert_eq!(serde_json::to_value(&dir).unwrap(), dir_wire);
+        assert_eq!(serde_json::from_value::<FileEntry>(dir_wire).unwrap(), dir);
+
+        let file = FileEntry {
+            path: "a/b".to_owned(),
+            is_dir: false,
+            version: Some(3),
+        };
+        assert_eq!(
+            serde_json::to_value(&file).unwrap(),
+            serde_json::json!({"path": "a/b", "isDir": false, "version": 3})
+        );
+
+        let hit = GrepMatch {
+            path: "a".to_owned(),
+            line_number: 2,
+            line_text: "t".to_owned(),
+        };
+        assert_eq!(
+            serde_json::to_value(&hit).unwrap(),
+            serde_json::json!({"path": "a", "lineNumber": 2, "lineText": "t"})
+        );
+
+        let content = FileContent {
+            path: "a".to_owned(),
+            content: "c".to_owned(),
+            media_type: ArtifactMediaType::TextMarkdown,
+            version: 1,
+            created_at: "t".to_owned(),
+        };
+        assert_eq!(
+            serde_json::to_value(&content).unwrap(),
+            serde_json::json!({
+                "path": "a",
+                "content": "c",
+                "mediaType": "text/markdown",
+                "version": 1,
+                "createdAt": "t"
+            })
+        );
+    }
 }
