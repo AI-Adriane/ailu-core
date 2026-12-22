@@ -302,6 +302,26 @@ async fn the_stop_files_no_request_an_agent_left_behind() {
 }
 
 #[tokio::test]
+async fn a_second_node_that_stops_reads_the_same_channels_at_each_entry() {
+    let mut spec = spec();
+    spec["graph"]["nodes"] = json!([
+        { "id": "send", "type": "action", "label": "send" },
+        { "id": "notify", "type": "action", "label": "notify" }
+    ]);
+    spec["graph"]["edges"] =
+        json!([{ "id": "e", "from": "send", "to": "notify", "type": "default" }]);
+    spec["hostNodeIds"] = json!(["send", "notify"]);
+    let host = Host::new([unsure(1), sent(1), unsure(1), sent(2)]);
+    let filed = govern(&spec, &host).await;
+
+    assert_eq!(filed, [[""; 0]; 2]);
+    let asked = host.asked();
+    assert_eq!(asked[0], asked[1]);
+    assert_eq!(asked[2]["nodeId"], "notify");
+    assert_eq!(asked[2], asked[3]);
+}
+
+#[tokio::test]
 async fn the_stop_of_a_child_run_is_not_refused_for_a_request_its_agent_left_behind() {
     let mut spec = spec();
     let mut child = spec["graph"].clone();

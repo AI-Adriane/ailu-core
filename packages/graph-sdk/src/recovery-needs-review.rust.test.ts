@@ -254,6 +254,20 @@ native("@ailu-ai/graph-sdk — a call that needs a review (ADR 0063)", () => {
     expect(send.received[1]).toEqual(send.received[0]);
   });
 
+  it("gives a second node that stops the same channels at each entry", async () => {
+    const two = graph("two", [{ id: "send" }, { id: "notify" }], [["send", "notify"]]);
+    const send = scripted(unsure(1), { receipt: "r-1" });
+    const notify = scripted(unsure(1), { note: "n-1" });
+    const nodes = [...send.nodes, { ...notify.nodes[0]!, id: "notify" }];
+    const first = await runCatalogGraph(two, { runId: "run_two" as RunId, nodes });
+    const second = await resumeCatalogGraph(two, elsewhere(first), { nodes });
+    expect(second.state.currentNodeId).toBe("notify");
+    const done = await resumeCatalogGraph(two, elsewhere(second), { nodes });
+    expect(done.status).toBe("completed");
+    expect(notify.received).toHaveLength(2);
+    expect(notify.received[1]).toEqual(notify.received[0]);
+  });
+
   it("fails the node on a call number that is not a whole number JavaScript keeps", async () => {
     for (const callNumber of [-1, 1.5, Number.NaN, 2 ** 53]) {
       const outcome = await runCatalogGraph(passes, scripted(unsure(callNumber)));

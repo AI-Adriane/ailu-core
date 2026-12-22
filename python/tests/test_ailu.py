@@ -1785,6 +1785,30 @@ def _unsure_until(settled):
     return send, received
 
 
+def test_a_second_step_that_stops_reads_the_same_channels_at_each_entry():
+    graph = {
+        **_SEND_TWICE,
+        "nodes": [{"id": name, "type": "action", "label": name} for name in ("send", "notify")],
+        "edges": [{"id": "e", "from": "send", "to": "notify", "type": "default"}],
+    }
+    received = []
+
+    def step(node):
+        received.append((node.channels, node.effect_key))
+        if len(received) in (1, 3):
+            return ailu.recovery_needs_review(call_number=1)
+        return {"pass": len(received)}
+
+    nodes = {"send": step, "notify": step}
+    outcome = ailu.run_catalog_graph(graph, run_id="run-two", nodes=nodes)
+    for _ in range(2):
+        assert outcome["status"] == "suspended"
+        outcome = ailu.resume_catalog_graph(graph, outcome["state"], nodes=nodes)
+    assert outcome["status"] == "completed"
+    assert received[0] == received[1]
+    assert received[2] == received[3]
+
+
 def test_a_replay_of_an_unsure_step_stops_again_without_calling_it():
     send, received = _unsure_until([])
     runner = ailu.GraphRunner({"graph": _SEND}, nodes={"send": send})
