@@ -22,6 +22,7 @@ fn base() -> Vec<(&'static str, &'static str)> {
     vec![
         ("NODE_ENV", "local"),
         ("DATABASE_URL", "postgres://db.test/ailu"),
+        ("REDIS_URL", "redis://cache.test"),
         ("JWT_SECRET", "test-jwt-secret"),
     ]
 }
@@ -177,7 +178,7 @@ fn defaults_apply_only_to_absent_keys() {
 
 #[test]
 fn an_empty_required_value_is_an_empty_string_issue_not_a_missing_one() {
-    for key in ["DATABASE_URL", "JWT_SECRET", "JWT_EXPIRY"] {
+    for key in ["DATABASE_URL", "REDIS_URL", "JWT_SECRET", "JWT_EXPIRY"] {
         assert_eq!(
             parse_err(&with(key, "")),
             [(key.to_owned(), ConfigIssueKind::EmptyString)],
@@ -188,7 +189,7 @@ fn an_empty_required_value_is_an_empty_string_issue_not_a_missing_one() {
 
 #[test]
 fn each_required_key_missing_is_reported_under_its_own_name() {
-    for key in ["NODE_ENV", "DATABASE_URL", "JWT_SECRET"] {
+    for key in ["NODE_ENV", "DATABASE_URL", "REDIS_URL", "JWT_SECRET"] {
         let pairs: Vec<_> = base().into_iter().filter(|(k, _)| *k != key).collect();
         assert_eq!(
             parse_err(&map(&pairs)),
@@ -201,7 +202,6 @@ fn each_required_key_missing_is_reported_under_its_own_name() {
 #[test]
 fn an_empty_optional_value_is_rejected_for_every_optional_key() {
     for key in [
-        "REDIS_URL",
         "OPENAI_API_KEY",
         "ANTHROPIC_API_KEY",
         "MISTRAL_API_KEY",
@@ -212,13 +212,6 @@ fn an_empty_optional_value_is_rejected_for_every_optional_key() {
             [(key.to_owned(), ConfigIssueKind::EmptyString)],
             "{key}"
         );
-    }
-}
-
-#[test]
-fn redis_url_preserves_non_empty_values_without_url_validation() {
-    for raw in ["cache.test:6379", "   "] {
-        assert_eq!(parse_ok(&with("REDIS_URL", raw)).redis_url, raw);
     }
 }
 
@@ -318,7 +311,6 @@ fn debug_redacts_every_secret_and_url_but_keeps_plain_settings() {
 fn debug_shows_absent_optional_keys_as_none() {
     let rendered = format!("{:?}", parse_ok(&map(&base())));
     for field in [
-        "redis_url",
         "openai_api_key",
         "anthropic_api_key",
         "mistral_api_key",

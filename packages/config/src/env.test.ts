@@ -1,7 +1,14 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 
-import { ConfigValidationError } from "./errors.js";
-import { parseEnv } from "./env.js";
+import {
+  type AppEnv,
+  type AppEnvWithOptionalRedis,
+  ConfigValidationError,
+  getEnv,
+  getEnvWithOptionalRedis,
+  parseEnv,
+  parseEnvWithOptionalRedis
+} from "./index.js";
 
 describe("parseEnv", () => {
   it("parses a valid environment", () => {
@@ -91,35 +98,72 @@ describe("REDIS_URL", () => {
 
   afterEach(() => vi.unstubAllEnvs());
 
-  it("parseEnv returns undefined when REDIS_URL is absent", () => {
-    expect(parseEnv(required).REDIS_URL).toBeUndefined();
+  it("keeps REDIS_URL required for existing callers", () => {
+    expectTypeOf<AppEnv["REDIS_URL"]>().toEqualTypeOf<string>();
+    expectTypeOf(parseEnv).toEqualTypeOf<(source?: NodeJS.ProcessEnv) => AppEnv>();
+    expectTypeOf(getEnv).toEqualTypeOf<() => AppEnv>();
+    expect(() => parseEnv(required)).toThrowError(ConfigValidationError);
   });
 
-  it.each(["cache.test:6379", "   "])("preserves the non-empty value %j", (value) => {
-    expect(parseEnv({ ...required, REDIS_URL: value }).REDIS_URL).toBe(value);
+  it("allows callers to opt into an environment without Redis", () => {
+    expectTypeOf<AppEnvWithOptionalRedis["REDIS_URL"]>().toEqualTypeOf<string | undefined>();
+    expectTypeOf(parseEnvWithOptionalRedis).returns.toEqualTypeOf<AppEnvWithOptionalRedis>();
+    expectTypeOf(getEnvWithOptionalRedis).returns.toEqualTypeOf<AppEnvWithOptionalRedis>();
+    expect(parseEnvWithOptionalRedis(required).REDIS_URL).toBeUndefined();
+  });
+
+  it.each(["redis://cache.test", "cache.test:6379", "   "])("preserves %j", (REDIS_URL) => {
+    const source = { ...required, REDIS_URL };
+    expect(parseEnv(source).REDIS_URL).toBe(REDIS_URL);
+    expect(parseEnvWithOptionalRedis(source).REDIS_URL).toBe(REDIS_URL);
   });
 
   it("rejects an empty REDIS_URL", () => {
-    expect(() => parseEnv({ ...required, REDIS_URL: "" })).toThrowError(ConfigValidationError);
+    const source = { ...required, REDIS_URL: "" };
+    expect(() => parseEnv(source)).toThrowError(ConfigValidationError);
+    expect(() => parseEnvWithOptionalRedis(source)).toThrowError(ConfigValidationError);
   });
 
   it("keeps the Redis address out of validation errors", () => {
     const source = { ...required, REDIS_URL: "redis://cache.test", DATABASE_URL: "" };
-    expect(() => parseEnv(source)).toThrowError(
-      expect.objectContaining({ message: expect.not.stringContaining("cache.test") })
+    for (const parse of [parseEnv, parseEnvWithOptionalRedis]) {
+      expect(() => parse(source)).toThrowError(
+        expect.objectContaining({ message: expect.not.stringContaining("cache.test") })
+      );
+    }
+  });
+
+  it.each(["staging", "production"])("enforces authentication without Redis in %s", (NODE_ENV) => {
+    const source = { ...required, NODE_ENV, WORKER_TOKEN: "test-only" };
+    expect(parseEnvWithOptionalRedis(source).REDIS_URL).toBeUndefined();
+    expect(() => parseEnvWithOptionalRedis({ ...source, AUTH_DISABLED: "true" })).toThrowError(
+      ConfigValidationError
+    );
+    expect(() => parseEnvWithOptionalRedis({ ...required, NODE_ENV })).toThrowError(
+      ConfigValidationError
     );
   });
 
-  it("getEnv accepts a missing REDIS_URL after rejecting an empty one", async () => {
+  it("caches each getter's first successful read independently", async () => {
     vi.resetModules();
     const config = await import("./index.js");
     for (const [key, value] of Object.entries(required)) {
       vi.stubEnv(key, value);
     }
     vi.stubEnv("REDIS_URL", "");
-    expect(config.getEnv).toThrowError(config.ConfigValidationError);
+    expect(config.getEnvWithOptionalRedis).toThrowError(config.ConfigValidationError);
 
     vi.stubEnv("REDIS_URL", undefined);
-    expect(config.getEnv().REDIS_URL).toBeUndefined();
+    const optional = config.getEnvWithOptionalRedis();
+    expect(optional.REDIS_URL).toBeUndefined();
+    expect(config.getEnv).toThrowError(config.ConfigValidationError);
+
+    vi.stubEnv("REDIS_URL", "redis://cache.test");
+    const strict = config.getEnv();
+    expect(strict.REDIS_URL).toBe("redis://cache.test");
+    expect(config.getEnvWithOptionalRedis()).toBe(optional);
+
+    vi.stubEnv("REDIS_URL", undefined);
+    expect(config.getEnv()).toBe(strict);
   });
 });
