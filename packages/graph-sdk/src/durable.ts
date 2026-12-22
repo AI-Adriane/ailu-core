@@ -49,7 +49,8 @@ export type SuspendMeta = {
   awaitingSignal?: string;
   /**
    * For `"recovery_needs_review"`: the calls to settle, one per uncertain node. A run that waits
-   * on a subgraph carries the references of its child runs.
+   * on a subgraph carries the references of its child runs. A run that was resumed or cancelled
+   * still lists them until the node has a result.
    */
   calls?: CallReference[];
 };
@@ -118,7 +119,9 @@ export const recoveryNeedsReview = ({ callNumber }: { callNumber: number }): Rec
 /**
  * Read the suspend metadata off a (suspended) run state — the control-plane scheduler
  * uses `wakeAt` to know when to resume a timer and `awaitingSignal` to route a signal.
- * Returns `undefined` when the run is not suspended on a timer, a signal or a call to settle.
+ * Returns `undefined` when the run does not wait on a timer, a signal or a call to settle. A run
+ * that was resumed or cancelled still names its calls until the node has a result: read
+ * `state.status` to know whether it is suspended.
  */
 export const readSuspendMeta = (state: Pick<GraphState, "channels">): SuspendMeta | undefined => {
   const raw = (state.channels as Record<string, unknown>)[SUSPEND_META_KEY];

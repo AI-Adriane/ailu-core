@@ -54,7 +54,7 @@ sequenceDiagram
     Note over Host: A person settles call 1. The host records the decision under K.
 
     Host->>Engine: resume that checkpoint
-    Engine->>Host: run_resumed, checkpoint (version v), node_started
+    Engine->>Host: run_resumed, checkpoint (version v, reason, call), node_started
     Engine->>Node: same channels, same K
     Node-->>Engine: the channel update
     Engine->>Host: node_completed, checkpoint (version v + 1)
@@ -97,8 +97,10 @@ node returned, emits neither `node_completed` nor `node_failed`, follows no edge
 retry. The channels stay as the node read them.
 
 The state version does not move. The effect key is the SHA-256 of the run ID, the node ID and that
-version, so every resume gives the node the same key, however many times it interrupts the run. The
-next pass of a loop has another version, and so another key.
+version, so every resume gives the node the same key, however many times it interrupts the run. A
+cancellation that stops the resume before the node runs does not move the version either: the node
+still has no result. Entering the node again for the same call is not a new step for
+`recursionLimit`. The next pass of a loop has another version, and so another key.
 
 ### D3. The checkpoint names the call
 
@@ -125,19 +127,20 @@ two calls of one execution differ by `callNumber`. `effectKey` is the key the no
 `readSuspendMeta` and `read_suspend_meta` return this object. `explainRun` and `explain_run` list
 the calls and the next action.
 
-Three optional fields hold what the resume gives back, so that the node reads the same channels:
+Three optional fields hold what the node reads again, so that its channels are the same:
 
-- `injected`: the input that the node had taken from its queue (`send`). The resume gives it back,
-  or gives nothing if the node had read nothing. The rest of the queue is not in the checkpoint.
+- `injected`: the input that the node had taken from its queue (`send`). The node reads it again, or
+  reads nothing if it had read nothing. The rest of the queue is not in the checkpoint.
 - `approvalIds`: the answered approvals that the node read in `__approvalIds`. A governed host
   clears that channel when the run stops on something else than those approvals.
 - `previous`: what `__suspend` held before the stop. Only a graph that declares this channel can have
   a value there, and it is always `null`.
 
-One execution of a node is a run, a node and a state version. On the same runtime, it reads the same
-input each time it runs, until its result is recorded. In another process, the input comes from the
-checkpoint of the stop. A process that dies after the first checkpoint of the resume loses it, like
-the rest of the queue.
+All of `__suspend` stays in the checkpoints of the run until the node has a result: at the stop, at
+the entry of a resume and at a cancellation. Any process can go on from any of them.
+`readSuspendMeta` therefore gives the calls whatever the status of the run, while `explainRun` lists
+them only for a suspended run. The tool approvals that a host passes to a resume (`approvedTools`)
+are added to the channels, as at any other resume.
 
 ### D4. The same write as any other suspension
 
@@ -145,31 +148,31 @@ The suspension goes through `persist_boundary`. Under protected persistence it i
 with the checkpoint and the event. The shape of `run_suspended` does not change: `reason` was
 already a free string.
 
-The host's store can refuse a checkpoint (ADR 0049). ADR 0049 D1 says that a run never continues past
-such a checkpoint. A child run stopped on a call is an exception, because the next checkpoint of its
-parent holds the same state:
+The host's store can refuse a checkpoint, and a run never continues past one that was refused
+(ADR 0049 D1). There is one exception. If the refused checkpoint is that of a child run and still
+names a call, the parent treats it as kept, because its own next checkpoint holds the same state. The
+parent then waits on the call, or is cancelled if the child was. The child emits no event for the
+refused checkpoint. If the checkpoint of the top run is refused, the start or the resume fails with
+`CheckpointSaveFailed`.
 
-- If the checkpoint of the stop is refused, the parent waits on the call as usual. The child emits no
-  `run_suspended`. The run fails with `CheckpointSaveFailed` only if the checkpoint of the top run is
-  refused.
-- If an item of a `mapSubgraph` waits on a call and a checkpoint is refused before the stopped node
-  runs again, the item still waits, with the state that its parent holds.
-
-Any other refusal in an item gives `{ error }` in its place, as in 3.0.0.
+Any other refusal keeps its effect of 3.0.0. In an item of a `mapSubgraph`, it gives `{ error }` in
+the place of the item. The engine only knows a call that a checkpoint names, so this also applies to
+an earlier refusal. For example, a run is abandoned while the first stop of a run below an item is
+written. If the entry of that item is refused at the resume, the item gives `{ error }`.
 
 A governed host files no tool request for this stop. An agent that let the run go on without its
 approval leaves the request in its output channel, but the run does not wait on it. The next
 ordinary wait files that request, as before. The only gates filed are those that other items of a
 `mapSubgraph` wait at (D7). There is one exception: if such an item also still lists a tool request
-in an agent's output, the filing is refused as it is today, and its gate is not filed either
+in an agent's output, the filing is refused as it is today, and no gate is filed
 (ADR 0045, R6).
 
 ### D5. The host decides when to resume
 
-The engine never resumes on its own, and it does not check that a person settled the call. On
-resume it removes `__suspend`, puts back what D3 set aside, and runs the node. The node reads the
-decision that the host recorded under the effect key. It returns an update, throws, or interrupts
-the run again.
+The engine never resumes on its own, and it does not check that a person settled the call. The first
+checkpoint of the resume still holds `__suspend`. The engine removes it when it enters the node, and
+puts back what D3 set aside. The node reads the decision that the host recorded under the effect
+key. It returns an update, throws, or interrupts the run again.
 
 ### D6. A replay stops at the same place
 
@@ -192,9 +195,8 @@ finished. A governed resume is refused while the approval of a gate is pending. 
 engine, the resume also passes the gate, as it does today.
 
 If an item is cancelled while another stops on an uncertain call, the cancellation wins (ADR 0044):
-the parent ends `cancelled` and emits no `run_suspended`. The host finds the reference in the state
-of the stopped child, which the parent's checkpoint keeps in `__subgraphStates` under the run ID of
-that child. `readSuspendMeta` reads it there.
+the parent ends `cancelled` and emits no `run_suspended`. Its own `__suspend` still names every
+call to settle, so `readSuspendMeta` gives them for the cancelled run.
 
 A child that waits on anything else still gives its parents the reason `human-gate`.
 
@@ -210,7 +212,7 @@ Checked with the published 3.0.0 engine:
 
 | 3.0.0 reads | What it does |
 | --- | --- |
-| a checkpoint that this version wrote at such a stop | It resumes the run and enters the node with the same effect key. It ignores the `injected` input and the `approvalIds` that the checkpoint set aside: the node reads the next input of its queue, if there is one. |
+| a checkpoint that names a call to settle | It resumes the run and enters the node with the same effect key. It ignores the `injected` input and the `approvalIds` that the checkpoint set aside: the node reads the next input of its queue, if there is one. |
 | a journal that holds an interruption | It replays the interruption as a failed attempt. The run fails, or takes the error edge of the node. If the node has attempts left, the next one finds no entry and the replay is refused (`node_input_mismatch`). In a `mapSubgraph`, the item ends in error and the parent goes on, so the replay can end with a completed run. |
 | a journal recorded by the resume of such a stop | The replay starts from the checkpoint of the stop, and 3.0.0 leaves `__suspend` in the channels of that run. The node finds no entry at its first attempt and the replay is refused (`node_input_mismatch`). If the node is in a child run, it is served as recorded, and the refusal comes at the next host node of the top run, if there is one. |
 | an interruption from a newer SDK | The node fails, because 3.0.0 expects text. |
@@ -242,11 +244,6 @@ still lists a tool request: it expects that request to have been filed (D4).
   decision with it before `resume` gives the node another effect key. Record the decision under the
   effect key and call `resume` alone. The node also reads the same queued input again, now under that
   other key. The TypeScript and Python resumes do not use `update_state`.
-- A resumed run that is cancelled before its first step moves to the next state version (ADR 0044).
-  If the host resumes that cancelled run later, the node gets another effect key and reads the next
-  input of its queue. The checkpoint of the stop still names the first key. For an item of a
-  `mapSubgraph`, D4 does not hold then: if the store refuses the checkpoint of that cancellation, or
-  the first one after it, the item ends in error.
 - When a loop goes back to a subgraph node in another process, the child run starts over with the
   same run ID. The second pass then has the effect keys and the references of the first, so a host
   can take its call for one it already made. 3.0.0 does the same.
@@ -258,6 +255,7 @@ still lists a tool request: it expects that request to have been filed (D4).
   does not hold: the replay is refused (`node_input_mismatch`), as it is in 3.0.0.
 - The inputs that no node has read yet live in memory only, as at any other wait of 3.0.0. A host
   that resumes in another process queues them again.
-- A child run that starts over reads the rest of its queue, not the inputs it had already read. Only
-  the execution that stopped reads its input again.
+- Only a node stopped on a call reads its input again. Any other execution that starts over reads the
+  next input of its queue, as in 3.0.0: after a refused transition, including that of the first stop,
+  or in a child run that starts over.
 - The callbacks of the C ABI return text only, so a host over the C ABI cannot give this answer yet.

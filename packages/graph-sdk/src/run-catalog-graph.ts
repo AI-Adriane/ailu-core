@@ -333,8 +333,9 @@ type LegacyCatalogPersistence = {
    * node completion, state mutation, suspension, cancellation, failure — is handed to its
    * `save` and **awaited before the run goes on**, so a host that dies mid-run can resume from
    * the last one instead of starting over. A `save` that rejects stops the run: the call fails
-   * with the engine's `CheckpointSaveFailed`. A child run stopped on an uncertain call is an
-   * exception: its parent waits, and the next checkpoint holds the child's state (ADR 0063 D4).
+   * with the engine's `CheckpointSaveFailed`. One exception: when the refused
+   * checkpoint of a child run names a call to settle, its parent waits on that call, and the next
+   * checkpoint holds the child's state (ADR 0063 D4).
    * Omit it to keep checkpoints in the engine's memory only, as before.
    */
   checkpointer?: Pick<Checkpointer, "save">;
