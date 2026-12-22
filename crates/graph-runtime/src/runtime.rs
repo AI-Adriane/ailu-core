@@ -1742,7 +1742,16 @@ impl GraphRuntime {
         state
             .channels
             .insert(SUSPEND_META_KEY.to_owned(), Value::Object(meta));
-        self.suspend(state, node_id, RECOVERY_NEEDS_REVIEW).await
+        let run_id = state.run_id.clone();
+        let stopped = self.suspend(state, node_id, RECOVERY_NEEDS_REVIEW).await;
+        // Only here does no checkpoint hold the inputs: a failed checkpoint sink leaves it in
+        // memory, and `AlreadyCommitted` says it is stored.
+        if let Err(RuntimeError::Transition(error)) = &stopped {
+            if !matches!(error, TransitionError::AlreadyCommitted(_)) {
+                self.requeue(&run_id, inputs);
+            }
+        }
+        stopped
     }
 
     /// Run a `subgraph`-type node: resolve the registered child graph, map the
