@@ -55,6 +55,7 @@ const result = await verifyCapsule(capsule, { expectedPublicKey });
 // → { signatureValid, keyPinned, issuerTrusted, chainValid, replayValid, reproducible, verdict, ok, notes }
 ```
 
+The library API ships without TypeScript types: the package contains no `.d.ts` files.
 The replay leg needs the native engine (`@ailu-ai/napi`, pulled transitively) for your platform.
 
 ## What VERIFIED does and does not say
