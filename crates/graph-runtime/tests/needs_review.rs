@@ -547,6 +547,30 @@ async fn one_unsure_item_names_the_reason_whatever_its_siblings_wait_on() {
 }
 
 #[tokio::test]
+async fn an_item_whose_stop_was_not_kept_is_not_finished() {
+    let mut root = parent("root", "item");
+    root["nodes"][0]["mapSubgraph"] = json!({ "overChannel": "items", "joinAt": "results" });
+    let entries = Entries::default();
+    // The writes: the entry of the run, the entry of the item, the stop of the item.
+    let runtime = runtime(&[root, looping("item")], &entries, |entry, _| entry == 1)
+        .with_checkpoint_sink(FailsAt::new(3, false));
+    let run = RunId::from("run");
+    let input = Channels::from([("items".to_owned(), json!([{ "n": 0 }]))]);
+    let started = runtime.start(run.clone(), input).await;
+    assert!(
+        matches!(started, Err(RuntimeError::CheckpointSaveFailed(..))),
+        "{started:?}"
+    );
+
+    let done = runtime.resume(&run).await.unwrap();
+    assert_eq!(done.status, GraphStatus::Completed);
+    assert_eq!(done.channels["results"][0]["pass"], json!(2));
+    let entries = entries.lock().unwrap();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0], entries[1]);
+}
+
+#[tokio::test]
 async fn a_parallel_branch_cannot_stop_the_run() {
     let split = graph(
         "root",
