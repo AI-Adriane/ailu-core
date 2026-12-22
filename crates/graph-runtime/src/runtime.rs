@@ -1129,7 +1129,9 @@ impl GraphRuntime {
     }
 
     /// Patch a suspended run's channels and mark it runnable again — the seam a
-    /// control plane uses to inject a decision (e.g. an approval) before `resume`.
+    /// control plane uses to inject a decision (e.g. an approval) before `resume`. It advances the
+    /// state version, so after a [`RECOVERY_NEEDS_REVIEW`] stop the node would get another effect
+    /// key: resume that run without it (ADR 0063).
     pub fn update_state(
         &self,
         run_id: &RunId,

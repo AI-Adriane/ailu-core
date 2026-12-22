@@ -105,6 +105,10 @@ The engine never resumes such a run by itself. Once a person has checked, write 
 the `effectKey`, or delete the entry if the message never left. Then resume the run: the step runs
 again with the same channels and the same `effectKey`, and finds what you recorded.
 
+If you drive the engine from Rust, do not pass the decision through `update_state` before `resume`:
+it advances the state version, so the step gets another effect key. The TypeScript and Python
+resumes do not use it.
+
 If the step runs in a subgraph, every parent run suspends for the same reason and lists the same
 calls. A step in a parallel branch (`fanOut`) cannot suspend a run: returning
 `recoveryNeedsReview` there fails the run.

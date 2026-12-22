@@ -135,8 +135,13 @@ Two optional fields hold what the resume gives back, so that the node reads the 
 ### D4. The same write as any other suspension
 
 The suspension goes through `persist_boundary`. Under protected persistence it is one transition,
-with the checkpoint, the event and no gate. The shape of `run_suspended` does not change: `reason`
-was already a free string.
+with the checkpoint and the event. The shape of `run_suspended` does not change: `reason` was
+already a free string.
+
+A governed host files no tool request for this stop. An agent that let the run go on without its
+approval leaves the request in its output channel, but the run does not wait on it. The next
+ordinary wait files that request, as before. The only gates filed are those that other items of a
+`mapSubgraph` wait at (D7).
 
 ### D5. The host decides when to resume
 
@@ -191,6 +196,9 @@ Checked with the published 3.0.0 engine:
 
 This version reads the checkpoints and journals of 3.0.0 as before.
 
+According to its source, 3.0.0 also refuses a governed resume of such a stop if an agent's output
+still lists a tool request: it expects that request to have been filed (D4).
+
 ## Options considered
 
 - **Add a field to `NodeOutput` or `Interrupt`.** Existing Rust struct literals would stop compiling.
@@ -214,6 +222,9 @@ This version reads the checkpoints and journals of 3.0.0 as before.
   the node could repeat its call with other data under the same key. The host must instead record
   what the node needs to know under that key, next to the decision, and queue an input only once
   the node has finished, for its next pass.
+- In Rust, `GraphRuntime::update_state` advances the state version, so a host that injects the
+  decision with it before `resume` gives the node another effect key. Record the decision under the
+  effect key and call `resume` alone. The TypeScript and Python resumes do not use `update_state`.
 - A resumed run that is cancelled before its first step moves to the next state version (ADR 0044).
   If the host resumes that cancelled run later, the node gets another effect key. The checkpoint of
   the stop still names the first one.

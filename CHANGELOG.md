@@ -13,8 +13,8 @@ All notable changes to the Ailu engine are documented here. The project follows
   `recovery_needs_review` and the node is not done. Every resume gives the node the same channels
   and the same effect key. `readSuspendMeta` and `explainRun` (`read_suspend_meta` and
   `explain_run` in Python) list the calls to settle. A replay stops at the same place without
-  calling the node. `RunEvent` keeps its shape, but code that lists the known suspend reasons must
-  accept this one. See
+  calling the node. A governed run files no tool approval for this stop. `RunEvent` keeps its
+  shape, but code that lists the known suspend reasons must accept this one. See
   [ADR 0063](docs/adr/0063-a-host-node-stops-its-run-on-an-uncertain-call.md).
 
 ### Fixed
