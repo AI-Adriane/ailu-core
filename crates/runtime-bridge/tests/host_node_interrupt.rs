@@ -209,7 +209,8 @@ async fn data_that_a_node_relays_cannot_stop_the_run_or_leave_a_reference() {
 }
 
 fn plan(spec: &Value, state: &Value, previous: &Value) -> FilingPlan {
-    let input = json!({ "graph": spec["graph"], "state": state, "previousState": previous });
+    let input = json!({ "graph": spec["graph"], "subgraphs": spec["subgraphs"], "state": state,
+                        "previousState": previous });
     filing_plan(&serde_json::from_value::<FilingInput>(input).unwrap())
 }
 
@@ -245,6 +246,108 @@ async fn a_governed_host_files_nothing_for_the_stop_and_may_resume() {
     let asked = host.asked();
     assert_eq!(asked[0]["state"]["__approvalIds"], json!(["approval-1"]));
     assert_eq!(asked[0], asked[1]);
+}
+
+/// Drives a governed run to its end. Gives what the host filed at each stop, every id being the
+/// subject it was filed for.
+async fn govern(spec: &Value, host: &Arc<Host>) -> Vec<Vec<String>> {
+    let mut filed = Vec::new();
+    let mut previous = Value::Null;
+    let mut outcome = drive(spec, host, Entry::Start).await;
+    while outcome["status"] == "suspended" {
+        let mut state = outcome["state"].clone();
+        let plan = plan(spec, &state, &previous);
+        assert_eq!(plan.refusal, None);
+        let requests = plan.requests.into_iter();
+        let subjects: Vec<String> = requests
+            .map(|request| request.subject.description)
+            .collect();
+        if plan.clear_approval_ids || !subjects.is_empty() {
+            state["channels"]["__approvalIds"] = json!(subjects);
+        }
+        filed.push(subjects);
+        outcome = resume(spec, host, &state).await;
+        previous = state;
+    }
+    assert_eq!(outcome["status"], "completed");
+    filed
+}
+
+/// An agent that asked for a gated tool and let the run go on: its output still lists the request.
+fn with_an_unanswered_agent(graph: &mut Value) {
+    graph["nodes"].as_array_mut().unwrap().push(json!({
+        "id": "assistant", "type": "agent", "label": "assistant",
+        "metadata": { "agent": { "toolNames": ["refund"] } }
+    }));
+}
+
+fn unanswered() -> Value {
+    json!({ "approvalRequests": [{ "subject": "tool:refund" }] })
+}
+
+#[tokio::test]
+async fn the_stop_files_no_request_an_agent_left_behind() {
+    let mut spec = spec();
+    with_an_unanswered_agent(&mut spec["graph"]);
+    spec["initialData"]["agentResult"] = unanswered();
+    let host = Host::new([unsure(1), unsure(1), sent(2)]);
+    let filed = govern(&spec, &host).await;
+
+    assert_eq!(filed, [[""; 0]; 2], "nothing at either stop");
+    let asked = host.asked();
+    assert_eq!(asked.len(), 3);
+    assert!(asked[0]["state"].get("__approvalIds").is_none());
+    assert_eq!(asked[0], asked[1]);
+    assert_eq!(asked[1], asked[2]);
+}
+
+#[tokio::test]
+async fn the_stop_of_a_child_run_is_not_refused_for_a_request_its_agent_left_behind() {
+    let mut spec = spec();
+    let mut child = spec["graph"].clone();
+    child["id"] = json!("child");
+    with_an_unanswered_agent(&mut child);
+    spec["subgraphs"] = json!([child]);
+    spec["graph"]["entryNodeId"] = json!("sub");
+    spec["graph"]["nodes"] =
+        json!([{ "id": "sub", "type": "subgraph", "label": "sub", "subgraphId": "child" }]);
+    spec["graph"]["edges"] = json!([]);
+    spec["initialData"]["agentResult"] = unanswered();
+    let host = Host::new([unsure(1), unsure(1), sent(2)]);
+    let filed = govern(&spec, &host).await;
+
+    assert_eq!(filed, [[""; 0]; 2]);
+    let asked = host.asked();
+    assert_eq!(asked[0], asked[1]);
+    assert_eq!(asked[1], asked[2]);
+}
+
+#[tokio::test]
+async fn the_stop_still_files_the_gate_another_item_waits_at() {
+    let mut spec = spec();
+    let mut item = spec["graph"].clone();
+    item["id"] = json!("item");
+    let review = json!({ "id": "review", "type": "human-gate", "label": "review" });
+    item["nodes"].as_array_mut().unwrap().push(review);
+    item["edges"] = json!([{ "id": "e", "from": "send", "to": "review", "type": "default" }]);
+    spec["subgraphs"] = json!([item]);
+    spec["graph"]["entryNodeId"] = json!("each");
+    spec["graph"]["nodes"] = json!([{
+        "id": "each", "type": "subgraph", "label": "each", "subgraphId": "item",
+        "mapSubgraph": { "overChannel": "items", "joinAt": "results" }
+    }]);
+    spec["graph"]["edges"] = json!([]);
+    with_an_unanswered_agent(&mut spec["graph"]);
+    spec["initialData"] = json!({ "items": [{ "n": 0 }, { "n": 1 }], "agentResult": unanswered() });
+    // Item 0 is unsure twice, while item 1 waits at its gate, then passes it.
+    let host = Host::new([unsure(1), sent(2), unsure(1), sent(2)]);
+    let filed = govern(&spec, &host).await;
+
+    assert_eq!(filed[0], ["gate:run:each:1:review"]);
+    assert_eq!(filed[1], [""; 0]);
+    // An ordinary wait again: the request the agent left is filed with the gate, as before.
+    assert_eq!(filed[2], ["tool:refund", "gate:run:each:0:review"]);
+    assert_eq!(filed.len(), 3);
 }
 
 #[tokio::test]
