@@ -175,7 +175,7 @@ Checked with the published 3.0.0 engine:
 | 3.0.0 reads | What it does |
 | --- | --- |
 | a checkpoint that this version wrote at such a stop | It resumes the run and enters the node with the same effect key. It loses the `inbox` and `approvalIds` that the checkpoint set aside. |
-| a journal that holds an interruption | The replay ends with a failed run. |
+| a journal that holds an interruption | It replays the interruption as a failed attempt. The run fails, or takes the error edge of the node. If the node has attempts left, the next one finds no entry and the replay is refused (`node_input_mismatch`). In a `mapSubgraph`, the item ends in error and the parent goes on, so the replay can end with a completed run. |
 | an interruption from a newer SDK | The node fails, because 3.0.0 expects text. |
 
 This version reads the checkpoints and journals of 3.0.0 as before.
@@ -193,12 +193,22 @@ This version reads the checkpoints and journals of 3.0.0 as before.
 
 - The host must record a call under the effect key before it makes it. Otherwise nothing tells the
   resumed node that a call started.
+- Each resume gives the node all its attempts again, even if some had failed before the stop. The
+  checkpoint does not count attempts.
+- If the node was entered with no queued input, the resume reads one that the host queues for it in
+  the meantime (`send`, or `inbox` in the spec of the resume). The effect key has not changed, so
+  the node could repeat its call with other data under the same key. The host must instead record
+  what the node needs to know under that key, next to the decision, and queue an input only once
+  the node has finished, for its next pass.
 - A resumed run that is cancelled before its first step moves to the next state version (ADR 0044).
   If the host resumes that cancelled run later, the node gets another effect key. The checkpoint of
   the stop still names the first one.
 - When a loop goes back to a subgraph node in another process, the child run starts over with the
   same run ID. The second pass then has the effect keys and the references of the first, so a host
   can take its call for one it already made. 3.0.0 does the same.
+- Two items of a `mapSubgraph` that have the same channels share one key in the replay journal
+  (ADR 0045). A replay serves that key in the order of the recorded answers, so it can give the
+  stop, and its reference, to the other item.
 - After a resume, the inputs of `inbox` live in memory again. If the worker dies before the nodes
   they are for have finished, they are lost, like any input queued with `send`.
 - The callbacks of the C ABI return text only, so a host over the C ABI cannot give this answer yet.

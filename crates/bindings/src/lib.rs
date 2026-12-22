@@ -21,12 +21,12 @@
 //!
 //! The JS seam callbacks are **async**: `on_node` and `on_condition` return a
 //! `Promise`, and Rust *awaits* it. `ThreadsafeFunction::call_async` (napi 3 takes the
-//! `Return = Promise<String>` from the TSFN generics, not a turbofish) resolves the
+//! `Return = Promise<_>` from the TSFN generics, not a turbofish) resolves the
 //! synchronously-returned promise object, and a further `.await` drives that promise to
 //! its JS-resolved value (napi's `Promise<T>` implements both `FromNapiValue` and
-//! `Future`). So `on_node` resolves to a JSON string and
-//! `on_condition` to a boolean-ish JSON string, each *after* any JS `await` inside
-//! the callback. `on_event` stays fire-and-forget (no return awaited).
+//! `Future`). So `on_node` resolves to a JSON string, or to a [`HostNodeInterrupt`] when a
+//! host node stops the run, and `on_condition` to a boolean-ish JSON string, each *after*
+//! any JS `await` inside the callback. `on_event` stays fire-and-forget (no return awaited).
 
 #![deny(clippy::all)]
 
@@ -50,8 +50,9 @@ use serde_json::Value;
 /// `CalleeHandled = false` const-generic (the 5th type param): JS receives
 /// `(payloadString)` with no leading error argument, `.call(...)` takes a bare
 /// `String` (not a `Result`), and a JS throw surfaces as a fatal napi exception.
-/// `Return = Promise<String>` is what the async seams (`on_node`/`on_condition`)
-/// await; `on_event` is fire-and-forget and never awaits it. `CallJsBackArgs`
+/// `Return = Promise<String>` is what the async seams that only answer text
+/// (`on_condition`, the optional callbacks) await; `on_node` is a [`NodeCallback`].
+/// `on_event` is fire-and-forget and never awaits it. `CallJsBackArgs`
 /// stays the default `T` (`String`) so the napi-generated marshalling passes the
 /// payload as a single JS string argument.
 type StringCallback = ThreadsafeFunction<String, Promise<String>, String, Status, false>;
