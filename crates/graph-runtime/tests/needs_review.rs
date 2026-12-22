@@ -964,6 +964,54 @@ async fn a_gate_refused_below_an_item_whose_call_was_settled_is_never_passed() {
 }
 
 #[tokio::test]
+async fn a_gate_refused_under_the_checkpoint_id_of_an_earlier_stop_is_never_passed() {
+    // The item prepares first, so that its stop and its gate are both written under the number 3.
+    let mut item = reviewed("item");
+    let prepare = json!({ "id": "split", "type": "action", "label": "prepare" });
+    item["nodes"].as_array_mut().unwrap().push(prepare);
+    let prepared = json!({ "id": "p", "from": "split", "to": "send", "type": "default" });
+    item["edges"].as_array_mut().unwrap().push(prepared);
+    item["entryNodeId"] = json!("split");
+    let entries = Entries::default();
+    let build = || runtime(&[mapped(), item.clone()], &entries, |entry, _| entry == 1);
+    let first = build();
+    let run = RunId::from("run");
+    let stopped = first.start(run.clone(), one_item()).await.unwrap();
+    let stop = first.checkpoints(&RunId::from("run:item:0"));
+    let stop = stop.last().unwrap().id.0.clone();
+
+    // Another process counts its checkpoints from the start.
+    let store = Arc::new(Store::default());
+    let second = store.under(build());
+    store.refuse("run:item:0", GraphStatus::Suspended);
+    let done = resume_elsewhere(&second, &stopped).await;
+    refused_item(&done);
+    let error = done.channels["results"][0]["error"].as_str().unwrap();
+    assert!(error.contains(&stop), "{error} is not about {stop}");
+    let events = events(&second);
+    assert!(!events.iter().any(|event| event.ends_with(" done")));
+}
+
+#[tokio::test]
+async fn a_node_that_enters_again_for_its_call_spends_no_step() {
+    let mut item = single("item");
+    item["recursionLimit"] = json!(1);
+    let mut root = mapped();
+    root["recursionLimit"] = json!(1);
+    let entries = Entries::default();
+    let runtime = runtime(&[root, item], &entries, |entry, _| entry <= 2);
+    let run = RunId::from("run");
+    let mut state = runtime.start(run.clone(), one_item()).await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(state.status, GraphStatus::Suspended);
+        assert_eq!(wait(&state), review(&[call("run:item:0", 0)]));
+        state = runtime.resume(&run).await.unwrap();
+    }
+    assert_eq!(state.status, GraphStatus::Completed);
+    assert_eq!(state.channels["results"][0]["pass"], json!(1));
+}
+
+#[tokio::test]
 async fn a_declared_suspend_channel_reads_the_same_after_a_refused_entry() {
     let mut declared = single("root");
     declared["channels"]["__suspend"] = json!({ "type": "object", "reducer": "replace" });
