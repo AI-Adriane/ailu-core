@@ -409,10 +409,8 @@ impl OpenAiCompatibleAdapter {
         }
     }
 
-    // Both transport modes must check the model actually sent, including a resolved default.
+    // Both transport modes validate declared image formats before dispatch.
     fn chat_body(&self, request: &LlmRequest) -> Result<(Value, String), LlmError> {
-        let body = build_request_body(request, &self.default_model);
-        let model = body["model"].as_str().unwrap_or(&self.default_model);
         for block in request
             .messages
             .iter()
@@ -422,21 +420,16 @@ impl OpenAiCompatibleAdapter {
             let ContentBlock::Image { source } = block else {
                 continue;
             };
-            // Only exact documented text-only IDs. Local aliases can have different capabilities.
-            if self.provider == LlmProvider::Openrouter
-                && matches!(
-                    model,
-                    "amazon/nova-micro-v1" | "meta-llama/llama-3.3-70b-instruct"
-                )
-            {
-                return Err(LlmError::MediaResolution(
-                    "this model does not accept images".to_owned(),
-                ));
-            }
             if let Some(mime) = source.media_type() {
-                if !["image/png", "image/jpeg", "image/webp", "image/gif"]
-                    .iter()
-                    .any(|allowed| mime.eq_ignore_ascii_case(allowed))
+                if ![
+                    "image/png",
+                    "image/jpeg",
+                    "image/jpg",
+                    "image/webp",
+                    "image/gif",
+                ]
+                .iter()
+                .any(|allowed| mime.eq_ignore_ascii_case(allowed))
                 {
                     return Err(LlmError::MediaResolution(
                         "unsupported image format".to_owned(),
@@ -444,7 +437,11 @@ impl OpenAiCompatibleAdapter {
                 }
             }
         }
-        let model = model.to_owned();
+        let body = build_request_body(request, &self.default_model);
+        let model = body["model"]
+            .as_str()
+            .unwrap_or(&self.default_model)
+            .to_owned();
         Ok((body, model))
     }
 
@@ -1380,47 +1377,6 @@ mod tests {
         let bodies = bodies.lock().unwrap();
         let url = &bodies[0]["messages"][0]["content"][0]["image_url"]["url"];
         assert!(url.as_str().unwrap().starts_with("data:image/png;base64,"));
-    }
-
-    #[tokio::test]
-    async fn vision_guard_rejects_known_text_only_models_but_still_sends_text() {
-        let (port, bodies) = recording_port(text_response());
-        let adapter = OpenAiCompatibleAdapter::with_provider(
-            port,
-            LlmProvider::Openrouter,
-            "amazon/nova-micro-v1",
-        );
-        // The agent placeholder resolves to the adapter's default, also text-only.
-        for model in [
-            "react-agent",
-            "amazon/nova-micro-v1",
-            "meta-llama/llama-3.3-70b-instruct",
-        ] {
-            let mut request = LlmRequest {
-                provider: LlmProvider::Openrouter,
-                model: model.to_owned(),
-                ..base_request()
-            };
-            adapter.complete(request.clone()).await.unwrap();
-            request.messages.push(LlmMessage::with_blocks(
-                "user",
-                vec![ContentBlock::Image {
-                    source: MediaSource::Url {
-                        url: "https://example.invalid/pixel.png".to_owned(),
-                        media_type: None,
-                    },
-                }],
-            ));
-            for result in [
-                adapter.complete(request.clone()).await,
-                adapter.stream(request, &|_| {}).await,
-            ] {
-                assert!(
-                    matches!(result, Err(LlmError::MediaResolution(reason)) if reason.contains("does not accept images"))
-                );
-            }
-        }
-        assert_eq!(bodies.lock().unwrap().len(), 3);
     }
 
     #[tokio::test]

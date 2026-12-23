@@ -83,18 +83,47 @@ test("image inputs at the two native entry points", async (t) => {
     else process.env.AILU_MODEL_ENDPOINT_ALLOWLIST = previous;
   });
   const vision = { provider: "mistral", model: "mistral-small-latest", baseUrl };
-  const textOnly = { provider: "openrouter", model: "amazon/nova-micro-v1", baseUrl };
+  // Some callers bind a channel to exclude bulky data from the serialized state.
+  for (const [name, value] of [
+    ["records", [{ id: "doc", content: "bulky", embedding: [1, 0] }]],
+    ["null", null],
+    ["string", "bulky"]
+  ]) {
+    await t.test("non-media channel keeps the original text request: " + name, async () => {
+      bodies.length = 0;
+      await runAgent(vision, value);
+      assert.deepEqual(bodies, [
+        JSON.stringify({
+          max_tokens: 16000,
+          messages: [{ content: "Input: null\nState: {}", role: "user" }],
+          model: vision.model
+        })
+      ]);
+    });
+  }
+  await t.test("accepts the image/jpg alias", async () => {
+    bodies.length = 0;
+    const source = { kind: "base64", mediaType: "image/jpg", data: "/9j/2Q==" };
+    await invoke(vision, [{ type: "image", source }]);
+    const [part] = JSON.parse(bodies[0]).messages[0].content;
+    assert.equal(part.image_url.url, "data:image/jpg;base64," + source.data);
+  });
   for (const send of [runAgent, invoke]) {
-    for (const [cause, source, model = vision] of [
+    for (const [cause, source] of [
       [/invalid input blocks/, { kind: "unknown" }],
       [/artifact .*not found/, { kind: "artifact", artifactId: "missing", mediaType: "image/png" }],
       [/image format/, { ...png, mediaType: "image/x-unknown" }],
-      [/exceeds the .*cap/, { ...png, data: "A".repeat(6 * 1024 * 1024 + 4) }],
-      [/does not accept images/, png, textOnly]
+      [/exceeds the .*cap/, { ...png, data: "A".repeat(6 * 1024 * 1024 + 4) }]
     ]) {
       await t.test(send.name + " rejects " + cause.source, async () => {
         bodies.length = 0;
-        await assert.rejects(send(model, [{ type: "image", source }]), cause);
+        await assert.rejects(
+          send(vision, [
+            { type: "text", text: "read" },
+            { type: "image", source }
+          ]),
+          cause
+        );
         assert.equal(bodies.length, 0);
       });
     }
