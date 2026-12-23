@@ -286,10 +286,26 @@ impl Case {
         }
     }
 
-    fn forked(graphs: Vec<GraphDefinition>) -> Self {
+    /// A gated subgraph, which a fork of the run ends first.
+    fn forked() -> Self {
+        let graphs = vec![main_graph(subgraph("sub", "child")), gated("child")];
         Case {
             forked: true,
             ..Case::new(graphs, two_items())
+        }
+    }
+
+    /// The same in each item of a map: the run names these children in the snapshots of its items
+    /// only.
+    fn forked_items() -> Self {
+        let graphs = vec![
+            main_graph(each_item("each", "middle")),
+            chain("middle", vec![subgraph("deep", "child")]),
+            gated("child"),
+        ];
+        Case {
+            graphs,
+            ..Case::forked()
         }
     }
 
@@ -476,9 +492,12 @@ fn unnumbered(seen: Seen) -> Value {
 /// The steps of a run and the ends of its calls. The host refuses the checkpoint `at`, calls the
 /// runtime again as it is, then gives it the last checkpoint kept.
 fn trace(graphs: Vec<GraphDefinition>, at: &str) -> Vec<String> {
-    let case = Case::new(graphs, two_items());
+    trace_of(Case::new(graphs, two_items()), at)
+}
+
+fn trace_of(case: Case, at: &str) -> Vec<String> {
     let host = Host::new(&[at]);
-    let runtime = case.engine(&host);
+    let runtime = case.begin(&host);
     case.go(&host, &runtime);
     ended(&host, runtime.resume(&RunId::from(RUN)));
     case.go(&host, &runtime);
@@ -625,6 +644,49 @@ fn a_run_that_shares_a_child_with_the_refused_one_is_forgotten_too() {
 }
 
 #[test]
+fn a_child_that_a_fork_ended_is_forgotten_before_the_run_enters_it() {
+    // The first checkpoint of the run after the fork.
+    assert_eq!(
+        trace_of(Case::forked(), "#10"),
+        [
+            "run:sub/work@0",
+            "Suspended",
+            "run:sub/send@1",
+            "run:fork:0/after@2",
+            "Completed",
+            "refused",
+            UNKNOWN,
+            "run:sub/send@1",
+            "run/after@2",
+            "Completed"
+        ]
+    );
+}
+
+#[test]
+fn a_child_of_an_item_that_a_fork_ended_is_forgotten_too() {
+    // The first checkpoint of the run after the fork.
+    assert_eq!(
+        trace_of(Case::forked_items(), "#23"),
+        [
+            "run:each:0:deep/work@0",
+            "run:each:1:deep/work@0",
+            "Suspended",
+            "run:each:0:deep/send@1",
+            "run:each:1:deep/send@1",
+            "run:fork:0/after@2",
+            "Completed",
+            "refused",
+            UNKNOWN,
+            "run:each:0:deep/send@1",
+            "run:each:1:deep/send@1",
+            "run/after@2",
+            "Completed"
+        ]
+    );
+}
+
+#[test]
 fn a_run_beside_the_refused_one_is_remembered() {
     let graphs = vec![main_graph(subgraph("sub", "child")), gated("child")];
     let host = Host::new(&["run sub Suspended"]);
@@ -676,18 +738,11 @@ fn after_any_refusal_the_run_goes_on_as_on_a_new_runtime() {
         let state = host.last().unwrap().graph_state;
         (state.status, state.channels)
     };
-    let shared = vec![main_graph(subgraph("sub", "child")), gated("child")];
-    // The run names these children in the snapshots of its items only.
-    let shared_by_items = vec![
-        main_graph(each_item("each", "middle")),
-        chain("middle", vec![subgraph("deep", "child")]),
-        gated("child"),
-    ];
     let cases = [
         ("tour", Case::tour()),
         ("nested", Case::nested()),
-        ("forked", Case::forked(shared)),
-        ("forked items", Case::forked(shared_by_items)),
+        ("forked", Case::forked()),
+        ("forked items", Case::forked_items()),
     ];
     let mut wrong = Vec::new();
     for (name, mut case) in cases {
