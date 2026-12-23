@@ -2487,7 +2487,10 @@ impl GraphRuntime {
         }
         // A completed run needs no continuation (ADR 0053 D1). A child state it still holds is that
         // of an item its list no longer has.
-        if state.status == GraphStatus::Completed {
+        if matches!(
+            state.status,
+            GraphStatus::Completed | GraphStatus::Failed | GraphStatus::Cancelled
+        ) {
             state.channels.remove(AGENT_RESUME_KEY);
             each_child(state.channels.get_mut(SUBGRAPH_STATES_KEY), &|child| {
                 child.remove(AGENT_RESUME_KEY);
