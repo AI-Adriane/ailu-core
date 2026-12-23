@@ -163,16 +163,9 @@ fn holds_hidden(channels: &BTreeMap<String, Value>) -> bool {
         || children_hold_hidden(channels.get(SUBGRAPH_STATES_KEY))
 }
 
-/// The [`HIDDEN_FROM_HANDLERS`] channels dropped from a channel map, nested child states
-/// included: what a node handler, or a child run started from these channels, may see.
-fn without_hidden(mut channels: BTreeMap<String, Value>) -> BTreeMap<String, Value> {
-    strip_hidden(&mut channels);
-    channels
-}
-
-/// The state a node handler or a named condition receives: the run's state without the
-/// [`HIDDEN_FROM_HANDLERS`] channels, in it or in any child state it keeps (ADR 0045 rev. 1 N3).
-/// The one place the engine hides its sensitive bookkeeping from host code.
+/// The state a node handler, a named condition or a child run's input mapping receives: the run's
+/// state without the [`HIDDEN_FROM_HANDLERS`] channels, in it or in any child state it keeps (ADR
+/// 0045 rev. 1 N3). The one place the engine hides its sensitive bookkeeping from host code.
 fn handler_view(state: &GraphState) -> GraphState {
     let mut view = state.clone();
     strip_hidden(&mut view.channels);
@@ -1676,10 +1669,8 @@ impl GraphRuntime {
         };
 
         let child_run_id = subgraph_run_id(&state, &node_id);
-        let child_initial = without_hidden(apply_input_mapping(
-            &state.channels,
-            node.input_mapping.as_ref(),
-        ));
+        let child_initial =
+            apply_input_mapping(&handler_view(&state).channels, node.input_mapping.as_ref());
 
         // Across a napi boundary every call rebuilds the checkpointer, so a child that
         // suspended on a prior call is absent from `self.checkpointer`. The parent state
@@ -1841,10 +1832,8 @@ impl GraphRuntime {
                 return self.fail_run(state, error).await;
             }
         };
-        let base_initial = without_hidden(apply_input_mapping(
-            &state.channels,
-            node.input_mapping.as_ref(),
-        ));
+        let base_initial =
+            apply_input_mapping(&handler_view(&state).channels, node.input_mapping.as_ref());
         let child_run_ids: Vec<RunId> = (0..items.len())
             .map(|index| RunId(format!("{}:{}:{}", state.run_id.0, node_id.0, index)))
             .collect();
