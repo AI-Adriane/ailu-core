@@ -179,13 +179,13 @@ child's `calls`, at any depth. The references keep the child's run ID. The paren
 moves, as it does whenever a child suspends.
 
 In a `mapSubgraph`, one uncertain item names the reason of the parent, even when another item waits
-at a gate. `calls` lists every uncertain item. The next resume enters all the items that are not
-finished. A governed resume is refused while the approval of a gate is pending. Without an approval
-engine, the resume also passes the gate, as it does today.
+at a gate. `calls` lists the calls that the items still wait on. The next resume enters all the
+items that are not finished. A governed resume is refused while the approval of a gate is pending.
+Without an approval engine, the resume also passes the gate, as it does today.
 
 If an item is cancelled while another stops on an uncertain call, the cancellation wins (ADR 0044):
-the parent ends `cancelled` and emits no `run_suspended`. Its own `__suspend` still names every
-call to settle, so `readSuspendMeta` gives them for the cancelled run.
+the parent ends `cancelled` and emits no `run_suspended`. Its own `__suspend` still names the
+calls that its items wait on, so `readSuspendMeta` gives them for the cancelled run.
 
 A child that waits on anything else still gives its parents the reason `human-gate`.
 
