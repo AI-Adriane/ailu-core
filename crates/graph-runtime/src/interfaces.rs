@@ -95,8 +95,9 @@ impl NodeOutput {
 
     /// Hand a continuation over with this interrupt (ADR 0053 D1): what the node needs to go on
     /// from where it stopped. The runtime keeps it in the checkpoint of the suspension, under the
-    /// node's id, and gives it back to that node alone, as [`crate::RESUME_KEY`]. On an output
-    /// without an interrupt, it is dropped.
+    /// node's id, and gives it back to that node alone, as [`crate::RESUME_KEY`]. It is dropped on
+    /// an output without an interrupt, and on one from [`Self::needs_review`]: that stop leaves the
+    /// one the node already has.
     ///
     /// It travels in the interrupt patch, under [`crate::AGENT_RESUME_KEY`]. So a node that copies
     /// received data into that patch can hand itself a continuation, but never another node.
