@@ -5,10 +5,10 @@
 //   2. ./ailu_napi.<triple>.node   — local per-platform build (`napi build --platform`).
 //   3. @ailu-ai/napi-<triple>         — the published per-platform optional package.
 //
-// Covered targets: darwin (arm64/x64), linux glibc (x64/arm64), win32 x64. NOT built:
-// linux musl/Alpine, win32 arm64, android, and other arches — on those this module
-// THROWS. Callers (e.g. @ailu-ai/graph-sdk) require it inside try/catch and fall back
-// to the in-process TypeScript engine, so a missing addon degrades gracefully.
+// Published binaries: darwin arm64, linux glibc (x64/arm64), win32 x64. NOT published:
+// darwin x64 (Intel Mac), linux musl/Alpine, win32 arm64, android, and other arches. On
+// those this module THROWS unless a local build (1 or 2 above) is present. Callers
+// (e.g. @ailu-ai/graph-sdk) require it inside try/catch; there is no TypeScript fallback.
 "use strict";
 
 const { existsSync } = require("node:fs");
@@ -56,8 +56,8 @@ function load() {
     platform === "linux" ? (isGlibc() ? " (glibc)" : " (musl/non-glibc, unsupported)") : "";
   throw new Error(
     `@ailu-ai/napi: no prebuilt native binary for ${platform}-${arch}${libc}. ` +
-      `Prebuilt targets: darwin arm64/x64, linux glibc x64/arm64, win32 x64. ` +
-      `The Rust engine is unavailable here; callers fall back to the TypeScript engine. ` +
+      `Prebuilt targets: darwin arm64, linux glibc x64/arm64, win32 x64. ` +
+      `The Rust engine is unavailable here. ` +
       `To build locally: bash scripts/build-napi.sh`
   );
 }

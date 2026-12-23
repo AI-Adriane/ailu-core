@@ -3,6 +3,15 @@
 All notable changes to the Ailu engine are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Platforms
+
+- `@ailu-ai/napi` no longer lists `@ailu-ai/napi-darwin-x64` as an optional dependency. That
+  package was never published, so no Intel Mac ever received a binary from it, and npm 11.20.0
+  rejected `npm ci` with `Missing: @ailu-ai/napi-darwin-x64@ from lock file` (#239). A local build
+  on an Intel Mac still loads.
+
 ## 3.0.1 — 2026-12-22
 
 ### Fixed

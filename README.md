@@ -28,17 +28,20 @@ The framework is, and stays, open. Studio is the paid product built on top of it
 
 > **Versions** — the SDK follows [semantic versioning](CHANGELOG.md); what is stable today is
 > listed under [What's stable](https://ai-adriane.github.io/ailu-core/docs/#whats-stable). The Rust
-> engine ships **prebuilt** (macOS · Linux · Windows, x64/arm64), so there is **no Rust toolchain to
+> engine ships **prebuilt** (macOS on Apple silicon · Linux x64/arm64 · Windows x64), so there is **no Rust toolchain to
 > install** — `npm install` pulls the right binary and you run on Rust immediately.
 
 ```bash
 npm install @ailu-ai/graph-sdk      # or: pnpm add / yarn add
 ```
 
-> **Platforms.** Prebuilt engines ship for macOS (x64/arm64), Linux **glibc** (x64/arm64) and
-> Windows (x64) — installed automatically, nothing to compile. On **musl** (e.g. `node:*-alpine`
-> Docker images) there is no prebuilt yet: use a glibc base image such as `node:20-slim`, or
-> install the Rust toolchain so the addon builds from source. (A musl prebuild is on the roadmap.)
+> **Platforms.** Prebuilt engines ship for macOS on Apple silicon, Linux **glibc** (x64/arm64) and
+> Windows (x64) — installed automatically, nothing to compile. On an **Intel Mac** there is no
+> prebuilt: `npm install` succeeds, `rustEngineAvailable()` returns `false` and `compile()` throws
+> `RustEngineRequiredError` (in a checkout of this repository, `pnpm napi:build` builds the addon
+> for your machine). On **musl** (e.g. `node:*-alpine` Docker images) there is no prebuilt yet: use
+> a glibc base image such as `node:22-slim`. In a checkout of this repository, `pnpm napi:build`
+> compiles the addon. (A musl prebuild is on the roadmap.)
 
 Ailu's core is **governance**: a run pauses at a human-approval gate and **resumes from
 its checkpoint** — deterministically, even across process restarts. Here it is, end to end:

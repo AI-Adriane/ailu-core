@@ -64,7 +64,8 @@ jobs:
         # Each target builds NATIVELY on a matching host (no cross-compile): zig/manylinux cross
         # of aarch64-linux failed on the out-of-tree crates/* path deps, so we use GitHub's native
         # arm64 Linux runner instead. linux-arm64 unblocks Apple-Silicon Docker (the host arch of a
-        # local linux/arm64 container) + ARM cloud. x86_64-apple-darwin (Intel Mac) stays deferred.
+        # local linux/arm64 container) + ARM cloud. x86_64-apple-darwin (Intel Mac) is not built, so
+        # it must stay out of `napi.targets` in crates/bindings/package.json.
         include:
           - { host: macos-latest, target: aarch64-apple-darwin }
           - { host: ubuntu-latest, target: x86_64-unknown-linux-gnu }

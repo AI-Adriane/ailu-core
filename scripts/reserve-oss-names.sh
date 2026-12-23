@@ -16,7 +16,6 @@ NPM_PACKAGES=(
   "@ailu-ai/verify"
   "@ailu-ai/napi"
   "@ailu-ai/napi-darwin-arm64"
-  "@ailu-ai/napi-darwin-x64"
   "@ailu-ai/napi-linux-arm64-gnu"
   "@ailu-ai/napi-linux-x64-gnu"
   "@ailu-ai/napi-win32-x64-msvc"

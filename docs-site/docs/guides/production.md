@@ -24,7 +24,7 @@ runs that finish within one request or one worker, and single-instance services.
 ## Platform
 
 - Node.js 22 or later.
-- Linux with glibc (x64 or arm64), macOS or Windows x64. In Docker, use a Debian- or Ubuntu-based
+- Linux with glibc (x64 or arm64), macOS on Apple silicon, or Windows x64. In Docker, use a Debian- or Ubuntu-based
   image such as `node:22-slim`, not Alpine.
 - Call `rustEngineAvailable()` at startup and fail fast if it returns `false`.
 

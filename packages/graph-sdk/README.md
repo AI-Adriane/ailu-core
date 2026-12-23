@@ -16,7 +16,7 @@ npm install @ailu-ai/graph-sdk
 ```
 
 Graphs run on Ailu's Rust engine. It ships as a prebuilt native addon (`@ailu-ai/napi`,
-installed with the SDK) for macOS (x64, arm64), Linux with glibc (x64, arm64) and Windows x64.
+installed with the SDK) for macOS on Apple silicon, Linux with glibc (x64, arm64) and Windows x64.
 There is no TypeScript fallback: on another platform `compile()` throws
 `RustEngineRequiredError`. Check at boot with:
 
