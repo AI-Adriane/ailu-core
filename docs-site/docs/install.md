@@ -8,8 +8,9 @@ description: "Install the Ailu SDK, set an API key, or run offline."
 ## Requirements
 
 - Node.js 22 or later.
-- macOS (x64 or Apple silicon), Linux with glibc (x64 or arm64), or Windows x64. The Rust engine
-  ships prebuilt for these platforms. Alpine (musl) and Windows on ARM are not supported yet.
+- macOS on Apple silicon, Linux with glibc (x64 or arm64), or Windows x64. The Rust engine
+  ships prebuilt for these platforms. Intel Macs, Alpine (musl) and Windows on ARM get no prebuilt
+  engine: the install succeeds, but graphs do not compile.
 
 ## Start a new project
 

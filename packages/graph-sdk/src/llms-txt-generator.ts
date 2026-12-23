@@ -28,7 +28,7 @@ export function generateLlmsTxt(): string {
 \`\`\`bash
 npm install @ailu-ai/graph-sdk
 \`\`\`
-The Rust engine ships prebuilt (macOS/Linux-glibc/Windows) — no toolchain to install.
+The Rust engine ships prebuilt (macOS on Apple silicon/Linux-glibc/Windows) — no toolchain to install.
 
 ## Core API (import from \`@ailu-ai/graph-sdk\`)
 
