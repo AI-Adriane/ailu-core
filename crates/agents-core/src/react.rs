@@ -178,6 +178,38 @@ pub struct ReActAgent {
     approval_scope: ApprovalScope,
 }
 
+// Some callers bind a channel only to keep bulky data out of the serialized state.
+// Retain that behavior unless the input actually declares media that would be lost.
+fn read_input_blocks(value: &Value) -> Result<Vec<ContentBlock>, LlmError> {
+    if let Ok(blocks) = Vec::<ContentBlock>::deserialize(value) {
+        return Ok(blocks);
+    }
+    let declares_media = |entry: &Value| match entry.get("type").and_then(Value::as_str) {
+        Some(kind @ ("image" | "audio")) => {
+            entry["source"].is_object()
+                || (kind == "image" && entry.get("image").is_some())
+                || (entry["data"].is_string()
+                    && (entry["mimeType"].is_string() || entry["mediaType"].is_string()))
+        }
+        Some("file") => {
+            let source = &entry["source"];
+            source["kind"].is_string() || source["type"].is_string()
+        }
+        Some("image_url" | "input_image") => entry.get("image_url").is_some(),
+        _ => false,
+    };
+    if declares_media(value)
+        || value
+            .as_array()
+            .is_some_and(|items| items.iter().any(declares_media))
+    {
+        return Err(LlmError::MediaResolution(
+            "invalid input blocks in the media channel".to_owned(),
+        ));
+    }
+    Ok(Vec::new())
+}
+
 impl ReActAgent {
     /// An agent with the TS defaults: Anthropic, [`DEFAULT_MODEL`], no tools, no
     /// system prompt, [`DEFAULT_MAX_ITERATIONS`] iterations.
@@ -323,11 +355,12 @@ impl ReActAgent {
         // ADR 0030 9e: pull the run's multimodal input blocks from the bound channel (if any),
         // and exclude that channel from the stringified State so binary bytes are not re-fed as
         // text (and don't bloat the seed).
-        let input_blocks: Option<Vec<ContentBlock>> = self
+        let input_blocks = self
             .input_blocks_channel
             .as_deref()
             .and_then(|channel| channels.get(channel))
-            .and_then(|value| serde_json::from_value::<Vec<ContentBlock>>(value.clone()).ok());
+            .map(read_input_blocks)
+            .transpose()?;
 
         // `Value`'s Display is compact JSON — same output as `serde_json::to_string`. The
         // full state is injected; a `ContextBudgetMiddleware` (ADR 0025 phase 3d, installed
@@ -1013,6 +1046,30 @@ mod tests {
             visible_seed_state(visible, json!("Shorten it")).await,
             json!({ "question": "Draft a quote", "humanFeedback": "Shorten it" })
         );
+    }
+
+    #[tokio::test]
+    async fn vision_guard_rejects_malformed_blocks_before_sending_text() {
+        let gateway = Arc::new(CapturingGateway {
+            last: Mutex::new(None),
+        });
+        let agent = ReActAgent::new("a", "", gateway.clone()).with_input_blocks_channel("media");
+        for kind in ["image", "audio", "file"] {
+            let channels = BTreeMap::from([(
+                "media".to_owned(),
+                json!([
+                    { "type": "text", "text": "read the attachment" },
+                    { "type": kind, "source": { "kind": "unknown" } }
+                ]),
+            )]);
+            let result = agent
+                .run(&Value::Null, &channels, &HashSet::new(), None)
+                .await;
+            assert!(gateway.last.lock().unwrap().is_none());
+            assert!(
+                matches!(result, Err(LlmError::MediaResolution(reason)) if reason.contains("invalid input blocks"))
+            );
+        }
     }
 
     #[tokio::test]

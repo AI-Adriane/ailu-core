@@ -6639,6 +6639,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn vision_guard_checkpoints_a_refusal_and_resumes_after_the_agent() {
+        let host = CheckpointHost::new(false);
+        let mut spec: Value = serde_json::from_str(&two_step_host_spec_json(
+            "vision",
+            json!({
+                "hostCheckpointer": true, "hostNodeIds": ["second"],
+                "agents": {"first": {"provider": "mock", "inputBlocksChannel": "media"}},
+                "initialData": {"media": [{"type": "image", "source": {"kind": "unknown"}}]}
+            }),
+        ))
+        .unwrap();
+        spec["graph"]["nodes"][0]["type"] = json!("agent");
+        run(spec.to_string(), host.clone(), Entry::Start)
+            .await
+            .unwrap();
+        let mut state = host
+            .kept
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|cp| &cp["graphState"])
+            .find(|state| state["currentNodeId"] == "second" && state["status"] == "running")
+            .cloned()
+            .expect("checkpoint after the agent");
+        let error = &mut state["channels"]["agentResult"]["error"];
+        assert!(error.as_str().unwrap().contains("invalid input blocks"));
+        *error = json!("checkpoint marker");
+        spec["state"] = state;
+        let resumed: Value =
+            serde_json::from_str(&run(spec.to_string(), host, Entry::Resume).await.unwrap())
+                .unwrap();
+        assert_eq!(resumed["status"], "completed");
+        assert_eq!(
+            resumed["state"]["channels"]["agentResult"]["error"],
+            "checkpoint marker"
+        );
+        assert_eq!(resumed["state"]["channels"]["receipt"], "r-1");
+    }
+
+    #[tokio::test]
     async fn a_running_checkpoint_resumes_by_running_its_node_again_and_only_from_there() {
         // ADR 0049 D3: a process that died while `second` ran left the checkpoint written after
         // `first` — status running, current node `second`. Resuming from it runs `second` again

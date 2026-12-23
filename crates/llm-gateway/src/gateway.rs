@@ -7,7 +7,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use crate::error::LlmError;
-use crate::media_resolver::{resolve_request_media, MediaResolver};
+use crate::media_resolver::{prepare_request_media, MediaResolver};
 use crate::types::{LlmProvider, LlmRequest, LlmResponse};
 
 /// Observational sink for per-token deltas during [`LlmProviderAdapter::stream`] /
@@ -70,8 +70,7 @@ pub trait LlmGateway: Send + Sync {
 pub struct DefaultLlmGateway {
     adapters: HashMap<LlmProvider, Box<dyn LlmProviderAdapter>>,
     /// ADR 0030 9c: resolves multimodal `Artifact` references to inline bytes at the boundary,
-    /// before the adapter runs. `None` → no resolution (artifact refs reach adapters as-is and
-    /// are skipped there; base64/url already work).
+    /// before the adapter runs. Without one, reject artifact references and pass inline media through.
     media_resolver: Option<Arc<dyn MediaResolver>>,
 }
 
@@ -94,11 +93,8 @@ impl DefaultLlmGateway {
 #[async_trait]
 impl LlmGateway for DefaultLlmGateway {
     async fn complete(&self, mut request: LlmRequest) -> Result<LlmResponse, LlmError> {
-        // ADR 0030 9c: resolve any Artifact media references to inline bytes before dispatch,
-        // so the adapter only ever sees base64/url (and oversized inline media is rejected).
-        if let Some(resolver) = &self.media_resolver {
-            resolve_request_media(&mut request, resolver.as_ref()).await?;
-        }
+        // ADR 0030 9c: resolve artifact references or report that resolution is unavailable.
+        prepare_request_media(&mut request, self.media_resolver.as_deref()).await?;
         let adapter = self
             .adapters
             .get(&request.provider)
@@ -112,9 +108,7 @@ impl LlmGateway for DefaultLlmGateway {
         on_delta: &TokenSink<'_>,
     ) -> Result<LlmResponse, LlmError> {
         // ADR 0030 9c: resolve Artifact media before dispatch, exactly like `complete`.
-        if let Some(resolver) = &self.media_resolver {
-            resolve_request_media(&mut request, resolver.as_ref()).await?;
-        }
+        prepare_request_media(&mut request, self.media_resolver.as_deref()).await?;
         let adapter = self
             .adapters
             .get(&request.provider)
@@ -127,7 +121,7 @@ impl LlmGateway for DefaultLlmGateway {
 mod tests {
     use super::*;
     use crate::mock::MockAdapter;
-    use crate::types::{LlmResponse, LlmUsage};
+    use crate::types::{ContentBlock, LlmMessage, LlmResponse, LlmUsage, MediaSource};
 
     fn response(content: &str) -> LlmResponse {
         LlmResponse {
@@ -176,6 +170,29 @@ mod tests {
             gateway.complete(request()).await,
             Err(LlmError::ProviderNotFound(LlmProvider::Anthropic))
         );
+    }
+
+    #[tokio::test]
+    async fn vision_guard_rejects_an_artifact_before_streaming_without_a_resolver() {
+        let mut gateway = DefaultLlmGateway::new();
+        gateway.register_adapter(Box::new(MockAdapter::new(
+            LlmProvider::Anthropic,
+            vec![response("first"), response("second")],
+        )));
+        let mut req = request();
+        let source = MediaSource::Artifact {
+            artifact_id: "missing".to_owned(),
+            version: None,
+            media_type: "image/png".to_owned(),
+        };
+        req.messages = vec![LlmMessage::with_blocks(
+            "user",
+            vec![ContentBlock::Image { source }],
+        )];
+        let result = gateway.stream(req, &|_| panic!("unexpected delta")).await;
+        assert!(matches!(result, Err(LlmError::MediaResolution(_))));
+        // The rejected request must not consume the adapter's first response.
+        assert_eq!(gateway.complete(request()).await.unwrap().content, "first");
     }
 
     /// ADR 0033 phase 13: `stream()` routes to the registered adapter, emits the scripted

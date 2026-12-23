@@ -30,6 +30,14 @@ pub async fn resolve_request_media(
     request: &mut LlmRequest,
     resolver: &dyn MediaResolver,
 ) -> Result<(), LlmError> {
+    prepare_request_media(request, Some(resolver)).await
+}
+
+// Standalone calls have no artifact store. Inline media and URLs still pass through unchanged.
+pub(crate) async fn prepare_request_media(
+    request: &mut LlmRequest,
+    resolver: Option<&dyn MediaResolver>,
+) -> Result<(), LlmError> {
     for message in request.messages.iter_mut() {
         let Some(blocks) = message.content_blocks.as_mut() else {
             continue;
@@ -40,6 +48,14 @@ pub async fn resolve_request_media(
                 | ContentBlock::Audio { source }
                 | ContentBlock::File { source } => source,
                 ContentBlock::Text { .. } => continue,
+            };
+            let Some(resolver) = resolver else {
+                if matches!(source, MediaSource::Artifact { .. }) {
+                    return Err(LlmError::MediaResolution(
+                        "artifact reference not found: no media resolver installed".to_owned(),
+                    ));
+                }
+                continue;
             };
             let resolved = resolver.resolve(source).await?;
             if let MediaSource::Base64 { data, .. } = &resolved {
