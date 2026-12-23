@@ -13,7 +13,9 @@ export const INJECTED_KEY = "__injected";
 /**
  * Read the `send`-injected input from a node's state, if the node consumed a queued
  * input this execution; `undefined` otherwise. The value is visible to the handler only
- * and is never persisted into the run's channels.
+ * and does not join the run's channels. If the node stops its run on a call
+ * ({@link import("./durable.js").recoveryNeedsReview}), the checkpoint keeps the value in
+ * `__suspend.injected` until the node has a result.
  */
 export const readInjected = (state: Pick<GraphState, "channels">): unknown =>
   (state.channels as Record<string, unknown>)[INJECTED_KEY];

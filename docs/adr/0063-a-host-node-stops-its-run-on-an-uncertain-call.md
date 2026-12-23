@@ -78,9 +78,9 @@ included. An exception keeps its meaning.
 The interruption crosses the native seam as an object, `{ interrupt: "<JSON>" }`, where an update
 is text. In Rust it is `HostNodeReply::Interrupt`. The SDKs only recognise the instance that their
 own function built. A model's answer or a request body that a node relays is therefore an update
-like any other, whatever keys it holds. No update and no initial data can write `__suspend`: that
-channel belongs to the engine. An instance left inside an update fails the node, so the
-interruption cannot get lost.
+like any other, whatever keys it holds. No update that a node returns and no initial data can write
+`__suspend`: that channel belongs to the engine. An instance left inside an update fails the node, so
+the interruption cannot get lost.
 
 The TypeScript helper returns an opaque record that fits the existing handler types. Only a host
 node can give this answer. An agent's tool cannot.
@@ -148,18 +148,6 @@ The suspension goes through `persist_boundary`. Under protected persistence it i
 with the checkpoint and the event. The shape of `run_suspended` does not change: `reason` was
 already a free string.
 
-The host's store can refuse a checkpoint, and a run never continues past one that was refused
-(ADR 0049 D1). There is one exception. If the refused checkpoint is that of a child run and still
-names a call, the parent treats it as kept, because its own next checkpoint holds the same state. The
-parent then waits on the call, or is cancelled if the child was. The child emits no event for the
-refused checkpoint. If the checkpoint of the top run is refused, the start or the resume fails with
-`CheckpointSaveFailed`.
-
-Any other refusal keeps its effect of 3.0.0. In an item of a `mapSubgraph`, it gives `{ error }` in
-the place of the item. The engine only knows a call that a checkpoint names, so this also applies to
-an earlier refusal. For example, a run is abandoned while the first stop of a run below an item is
-written. If the entry of that item is refused at the resume, the item gives `{ error }`.
-
 A governed host files no tool request for this stop. An agent that let the run go on without its
 approval leaves the request in its output channel, but the run does not wait on it. The next
 ordinary wait files that request, as before. The only gates filed are those that other items of a
@@ -178,7 +166,8 @@ key. It returns an update, throws, or interrupts the run again.
 
 A recorded run journals the interruption with its reference. A replay serves it from the journal,
 without calling the host: the same stop, the same channels, the same reference. Each resume records
-a segment of its own, from the checkpoint it started from.
+a segment of its own, from the checkpoint it started from. The replay of a resume that started from
+a human gate stops at that gate, as in 3.0.0, so it does not reach the stop.
 
 The journal entry holds `needsReview` with the reference, and an `error`. This version reads the
 first. An older engine only knows the second, so it replays a failed step and never a finished one.
@@ -243,7 +232,8 @@ still lists a tool request: it expects that request to have been filed (D4).
 - In Rust, `GraphRuntime::update_state` advances the state version, so a host that injects the
   decision with it before `resume` gives the node another effect key. Record the decision under the
   effect key and call `resume` alone. The node also reads the same queued input again, now under that
-  other key. The TypeScript and Python resumes do not use `update_state`.
+  other key. A host that uses it to remove an item from the list of a `mapSubgraph` also abandons the
+  call of that item. The TypeScript and Python resumes do not use `update_state`.
 - When a loop goes back to a subgraph node in another process, the child run starts over with the
   same run ID. The second pass then has the effect keys and the references of the first, so a host
   can take its call for one it already made. 3.0.0 does the same.
@@ -258,4 +248,9 @@ still lists a tool request: it expects that request to have been filed (D4).
 - Only a node stopped on a call reads its input again. Any other execution that starts over reads the
   next input of its queue, as in 3.0.0: after a refused transition, including that of the first stop,
   or in a child run that starts over.
+- This record does not change what happens when the host's store refuses a checkpoint
+  (ADR 0049). The start or the resume fails with `CheckpointSaveFailed`, except in an item of a
+  `mapSubgraph`: the item ends in `{ error }` and the run goes on. If the item had stopped on a call,
+  only the host's own record then names that call. Under protected persistence, a refused transition
+  always stops the run.
 - The callbacks of the C ABI return text only, so a host over the C ABI cannot give this answer yet.
