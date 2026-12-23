@@ -20,17 +20,17 @@
 - Status: **Proposed**, for 3.1.0.
 - Amends D1: what happens once a `save` has failed.
 
-D1 says that a run never continues past a checkpoint the host could not keep. Until 3.0.1 this did
+D1 says that a run never continues past a checkpoint the host could not keep. Up to 3.0.1 this did
 not hold everywhere: in a `mapSubgraph`, the refusal became the error of one item, and a runtime
 used for several calls still remembered the refused checkpoint. From now on:
 
-1. **The refusal ends the call at once**, with `CheckpointSaveFailed`. In a `mapSubgraph`, it does
-   so even while an earlier item still waits. The items in flight are dropped, as under
+1. The refusal ends the call at once, with `CheckpointSaveFailed`. In a `mapSubgraph`, it does so
+   even while an earlier item still waits. The items in flight are dropped, as under
    [protected persistence](./0061-protected-persistence.md), and no step starts afterwards.
-2. **The runtime forgets the run**: its checkpoints, the count of its steps and the inputs queued
-   by `send`. With it go its subgraph runs, and each run that shares one of them, such as a fork.
+2. The runtime forgets the run: its checkpoints, the count of its steps and the inputs queued by
+   `send`. With it go its subgraph runs, and each run that shares one of them, such as a fork.
    Resuming any of them ends with `NoCheckpoint`.
-3. **The host goes on from what it kept.** It saves the last checkpoint it kept of the run into the
+3. The host goes on from what it kept. It saves the last checkpoint it kept of the run into the
    runtime (`runtime.checkpointer().save(..)`) and resumes the run. The rest is what a new runtime
    would do: same steps, same effect keys, same events, same checkpoints. Only the number that ends
    a checkpoint id differs.
@@ -42,13 +42,13 @@ checkpoint sees no change.
 Limits:
 
 - Queue again the inputs sent since that checkpoint, and make again the changes made with
-  `update_state`. An input sent to a subgraph run that the run had not reached is still queued: do
-  not send that one again.
+  `update_state`. The runtime may still hold the inputs of a subgraph run that had not started. A
+  host that sends inputs to subgraph runs resumes on a new runtime instead.
 - While that checkpoint still waits for what the refused call brought, make the same call again
   (`resume_with_signal`, `resume_for_changes`). A plain `resume` goes past the wait without it.
 - `resume` answers every gate that the checkpoint holds, those of the subgraph runs included, as on
   a new runtime.
-- A step that another item was running may still end at the host, and so may a `save` that had
+- A step that another item was running may still finish at the host, and so may a `save` that had
   started. The resume runs that step again under the same effect key, as after a crash. The tool
   call of an agent has no such key.
 - A call that the host drops is not a refusal. Resume its run on a new runtime.
