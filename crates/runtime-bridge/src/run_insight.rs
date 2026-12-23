@@ -18,7 +18,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
-use ailu_graph_runtime::{RECOVERY_NEEDS_REVIEW, SIGNALS_KEY, SUSPEND_META_KEY};
+use ailu_graph_runtime::{AGENT_RESUME_KEY, RECOVERY_NEEDS_REVIEW, SIGNALS_KEY, SUSPEND_META_KEY};
 use serde_json::{json, Map, Value};
 
 /// Lifecycle events an explanation lists, the most recent last.
@@ -119,12 +119,13 @@ fn public_channels(state: &Value) -> Vec<String> {
 }
 
 /// The tools agents wait on a person to approve: the `tool:<name>` approval requests their
-/// channels list, each name once, sorted.
+/// channels list, each name once, sorted. A continuation is never read (ADR 0053 D1).
 fn pending_tools(state: &Value) -> Vec<String> {
     let names: BTreeSet<String> = channels_of(state)
         .into_iter()
-        .flat_map(Map::values)
-        .filter_map(|value| value.get("approvalRequests").and_then(Value::as_array))
+        .flatten()
+        .filter(|(name, _)| name.as_str() != AGENT_RESUME_KEY)
+        .filter_map(|(_, value)| value.get("approvalRequests").and_then(Value::as_array))
         .flatten()
         .filter_map(|request| request.get("subject").and_then(Value::as_str))
         .filter_map(|subject| subject.strip_prefix("tool:"))
@@ -399,23 +400,33 @@ mod tests {
     }
 
     #[test]
-    fn a_continuation_left_by_a_newer_engine_is_never_explained() {
-        // ADR 0053 « Rollback » (K6): neither the name nor the transcript of `__agentResume`.
+    fn a_continuation_is_never_explained() {
+        // ADR 0053 D1, K6: neither its name nor its content, whatever the run waits for, whoever
+        // wrote it, and in a child state too.
         let transcript = "TRANSCRIPT-0053-the-customer-said-hello";
-        let explained = explain_run(
-            &state(
-                "completed",
-                "done",
-                json!({ "__agentResume": { "assistant": { "body": transcript } }, "amount": 1 }),
-            ),
-            None,
+        let continuations = json!({
+            "assistant": { "body": transcript },
+            "approvalRequests": [{ "subject": format!("tool:{transcript}") }]
+        });
+        let child = state(
+            "suspended",
+            "assistant",
+            json!({ "__agentResume": continuations }),
         );
-        assert_eq!(explained["channels"], json!(["amount"]));
-        let text = explained.to_string();
-        assert!(
-            !text.contains(transcript) && !text.contains("__agentResume"),
-            "{text}"
-        );
+        for status in ["suspended", "cancelled", "failed", "completed"] {
+            let channels = json!({
+                "__agentResume": continuations,
+                "__subgraphStates": { "run-1:child": child },
+                "amount": 1
+            });
+            let explained = explain_run(&state(status, "assistant", channels), Some(&[]));
+            assert_eq!(explained["channels"], json!(["amount"]));
+            let text = explained.to_string();
+            assert!(
+                !text.contains(transcript) && !text.contains("__agentResume"),
+                "{text}"
+            );
+        }
     }
 
     #[test]

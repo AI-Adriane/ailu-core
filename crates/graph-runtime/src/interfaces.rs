@@ -93,6 +93,20 @@ impl NodeOutput {
         }
     }
 
+    /// Hand a continuation over with this interrupt (ADR 0053 D1): what the node needs to go on
+    /// from where it stopped. The runtime keeps it in the checkpoint of the suspension, under the
+    /// node's id, and gives it back to that node alone, as [`crate::RESUME_KEY`]. On an output
+    /// without an interrupt, it is dropped.
+    ///
+    /// It travels in the interrupt patch, under [`crate::AGENT_RESUME_KEY`]. So a node that copies
+    /// received data into that patch can hand itself a continuation, but never another node.
+    pub fn with_continuation(mut self, continuation: Value) -> Self {
+        if let Some(Interrupt { patch, .. }) = &mut self.interrupt {
+            patch.insert(crate::AGENT_RESUME_KEY.to_owned(), continuation);
+        }
+        self
+    }
+
     /// An output that stops the run until a person has settled `call` (ADR 0063).
     pub fn needs_review(call: CallReference) -> Self {
         Self::interrupt(

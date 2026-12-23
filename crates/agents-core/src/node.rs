@@ -12,7 +12,9 @@ use std::sync::Arc;
 
 use ailu_graph_core::{FailureCategory, GraphState, NodeId};
 use ailu_graph_runtime::fan_out::{fan_out_concurrency, with_fan_out_scope, FanOutBatch};
-use ailu_graph_runtime::{fan_out_items, logical_run_id, NodeHandler, NodeOutput, RunEvent};
+use ailu_graph_runtime::{
+    fan_out_items, logical_run_id, NodeHandler, NodeOutput, RunEvent, RESUME_KEY,
+};
 use futures_util::StreamExt;
 use serde_json::Value;
 
@@ -51,7 +53,9 @@ pub fn agent_node_handler(
     suspend_for_approval: bool,
     todos_channel: Option<String>,
 ) -> NodeHandler {
-    Box::new(move |state: GraphState| {
+    Box::new(move |mut state: GraphState| {
+        // No agent reads its continuation yet (ADR 0053): it must not enter the seed.
+        state.channels.remove(RESUME_KEY);
         let agent = Arc::clone(&agent);
         let output_channel = output_channel.clone();
         let todos_channel = todos_channel.clone();
@@ -143,7 +147,9 @@ pub fn map_node_handler(
     suspend_for_approval: bool,
     spawn_events: Option<SpawnEventSink>,
 ) -> NodeHandler {
-    Box::new(move |state: GraphState| {
+    Box::new(move |mut state: GraphState| {
+        // No agent reads its continuation yet (ADR 0053): it must not enter the seed.
+        state.channels.remove(RESUME_KEY);
         let agent = Arc::clone(&agent);
         let node_id = node_id.clone();
         let over_channel = over_channel.clone();

@@ -22,7 +22,8 @@ pub use interfaces::{
 pub use runtime::{
     fan_out_items, logical_run_id, CancelCheck, GateRevision, GraphRuntime, RuntimeError,
     AGENT_RESUME_KEY, APPROVAL_IDS_CHANNEL, APPROVED_TOOLS_CHANNEL, GATE_REVISION, MAP_RESULTS_KEY,
-    RECOVERY_NEEDS_REVIEW, SIGNALS_KEY, SUBGRAPH_RUNS_KEY, SUBGRAPH_STATES_KEY, SUSPEND_META_KEY,
+    RECOVERY_NEEDS_REVIEW, RESUME_KEY, SIGNALS_KEY, SUBGRAPH_RUNS_KEY, SUBGRAPH_STATES_KEY,
+    SUSPEND_META_KEY,
 };
 pub use transition::{
     AuthorityLossReason, TransitionBoundary, TransitionCursor, TransitionError, TransitionEvents,
