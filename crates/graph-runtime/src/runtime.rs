@@ -686,7 +686,7 @@ fn clear_suspend_meta(channels: &mut BTreeMap<String, Value>) {
 /// The calls a run waits on a person to settle (ADR 0063); `None` when it waits on anything else.
 fn review_calls(channels: &BTreeMap<String, Value>) -> Option<Vec<Value>> {
     let meta = channels.get(SUSPEND_META_KEY)?;
-    let calls = meta.get("calls")?.as_array()?;
+    let calls = meta.get("calls")?.as_array().filter(|c| !c.is_empty())?;
     (meta.get("reason")?.as_str()? == RECOVERY_NEEDS_REVIEW).then(|| calls.clone())
 }
 

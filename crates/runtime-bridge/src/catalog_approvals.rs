@@ -342,9 +342,10 @@ fn agent_requests(
 /// Whether a state waits for a person to settle an uncertain call (ADR 0063). It waits on no agent:
 /// a request still listed in an agent's output was left there by a node the run has passed.
 fn waits_on_a_call(channels: &Map<String, Value>) -> bool {
-    channels
-        .get(SUSPEND_META_KEY)
-        .is_some_and(|meta| meta["reason"] == RECOVERY_NEEDS_REVIEW)
+    channels.get(SUSPEND_META_KEY).is_some_and(|meta| {
+        meta["reason"] == RECOVERY_NEEDS_REVIEW
+            && meta["calls"].as_array().is_some_and(|c| !c.is_empty())
+    })
 }
 
 /// One request for the human gate a run (or a child) is suspended at, if it is suspended at one.
