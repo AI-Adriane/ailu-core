@@ -138,6 +138,7 @@ Three optional fields hold what the node reads again, so that its channels are t
 
 All of `__suspend` stays in the checkpoints of the run until the node has a result: at the stop, at
 the entry of a resume and at a cancellation. Any process can go on from any of them.
+Limits lists the exceptions.
 `readSuspendMeta` therefore gives the calls whatever the status of the run, while `explainRun` lists
 them only for a suspended run. The tool approvals that a host passes to a resume (`approvedTools`)
 are added to the channels, as at any other resume.

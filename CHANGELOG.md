@@ -11,7 +11,8 @@ All notable changes to the Ailu engine are documented here. The project follows
   `recoveryNeedsReview({ callNumber })` in TypeScript or
   `ailu.recovery_needs_review(call_number=...)` in Python. The run suspends with the reason
   `recovery_needs_review` and the node is not done. Every resume gives the node the same channels
-  and the same effect key. The checkpoints of the run name the call until the node has a result.
+  and the same effect key. The checkpoints of the run name the call until the node has a result;
+  the ADR lists the exceptions.
   `readSuspendMeta` and `explainRun` (`read_suspend_meta` and `explain_run` in Python) list the
   calls to settle. A replay stops at the same place without calling the node. A governed run files
   no tool approval for this stop. `RunEvent` keeps its shape, but code that lists the known suspend
