@@ -135,6 +135,9 @@ describeIfRust("custom OpenAI-compatible endpoint (baseURL)", () => {
     { media: [record] },
     { media: [{ ...record, type: "file" }] },
     { media: [{ ...record, type: "file", source: "notion" }] },
+    { media: [{ ...record, type: "file", source: { provider: "drive", page: 3 } }] },
+    { media: [{ ...record, type: "file", source: { kind: 1, type: null } }] },
+    { media: [{ ...record, type: "file", data: "Zg==", mimeType: "text/plain" }] },
     { media: [{ ...record, type: "image_url" }] }
   ])("keeps a non-media channel out of the request: $media", async ({ media }) => {
     await agent(media);
@@ -143,6 +146,12 @@ describeIfRust("custom OpenAI-compatible endpoint (baseURL)", () => {
 
   it.each([
     ...["image", "audio", "file"].map((type) => ({ type, source: { kind: "unknown" } })),
+    { type: "file", source: { type: "unknown" } },
+    { type: "image", data: "iVBORw==", mimeType: "image/png" },
+    { type: "image", data: "iVBORw==", mediaType: "image/png" },
+    { type: "audio", data: "UklGRg==", mimeType: "audio/wav" },
+    { type: "audio", data: "UklGRg==", mediaType: "audio/wav" },
+    { type: "image", image: "data:image/png;base64,iVBORw==" },
     { type: "image_url", image_url: { url: "https://example.invalid/image" } },
     { type: "input_image", image_url: "https://example.invalid/image" }
   ])("rejects unreadable $type after a valid text block before HTTP", async (block) => {

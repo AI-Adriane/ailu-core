@@ -121,7 +121,7 @@ impl LlmGateway for DefaultLlmGateway {
 mod tests {
     use super::*;
     use crate::mock::MockAdapter;
-    use crate::types::{LlmResponse, LlmUsage};
+    use crate::types::{ContentBlock, LlmMessage, LlmResponse, LlmUsage, MediaSource};
 
     fn response(content: &str) -> LlmResponse {
         LlmResponse {
@@ -170,6 +170,29 @@ mod tests {
             gateway.complete(request()).await,
             Err(LlmError::ProviderNotFound(LlmProvider::Anthropic))
         );
+    }
+
+    #[tokio::test]
+    async fn vision_guard_rejects_an_artifact_before_streaming_without_a_resolver() {
+        let mut gateway = DefaultLlmGateway::new();
+        gateway.register_adapter(Box::new(MockAdapter::new(
+            LlmProvider::Anthropic,
+            vec![response("first"), response("second")],
+        )));
+        let mut req = request();
+        let source = MediaSource::Artifact {
+            artifact_id: "missing".to_owned(),
+            version: None,
+            media_type: "image/png".to_owned(),
+        };
+        req.messages = vec![LlmMessage::with_blocks(
+            "user",
+            vec![ContentBlock::Image { source }],
+        )];
+        let result = gateway.stream(req, &|_| panic!("unexpected delta")).await;
+        assert!(matches!(result, Err(LlmError::MediaResolution(_))));
+        // The rejected request must not consume the adapter's first response.
+        assert_eq!(gateway.complete(request()).await.unwrap().content, "first");
     }
 
     /// ADR 0033 phase 13: `stream()` routes to the registered adapter, emits the scripted

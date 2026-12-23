@@ -185,7 +185,16 @@ fn read_input_blocks(value: &Value) -> Result<Vec<ContentBlock>, LlmError> {
         return Ok(blocks);
     }
     let declares_media = |entry: &Value| match entry.get("type").and_then(Value::as_str) {
-        Some("image" | "audio" | "file") => entry.get("source").is_some_and(Value::is_object),
+        Some(kind @ ("image" | "audio")) => {
+            entry["source"].is_object()
+                || (kind == "image" && entry.get("image").is_some())
+                || (entry["data"].is_string()
+                    && (entry["mimeType"].is_string() || entry["mediaType"].is_string()))
+        }
+        Some("file") => {
+            let source = &entry["source"];
+            source["kind"].is_string() || source["type"].is_string()
+        }
         Some("image_url" | "input_image") => entry.get("image_url").is_some(),
         _ => false,
     };

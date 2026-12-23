@@ -6654,7 +6654,7 @@ mod tests {
         run(spec.to_string(), host.clone(), Entry::Start)
             .await
             .unwrap();
-        let state = host
+        let mut state = host
             .kept
             .lock()
             .unwrap()
@@ -6663,14 +6663,18 @@ mod tests {
             .find(|state| state["currentNodeId"] == "second" && state["status"] == "running")
             .cloned()
             .expect("checkpoint after the agent");
-        let error = state["channels"]["agentResult"]["error"].clone();
+        let error = &mut state["channels"]["agentResult"]["error"];
         assert!(error.as_str().unwrap().contains("invalid input blocks"));
+        *error = json!("checkpoint marker");
         spec["state"] = state;
         let resumed: Value =
             serde_json::from_str(&run(spec.to_string(), host, Entry::Resume).await.unwrap())
                 .unwrap();
         assert_eq!(resumed["status"], "completed");
-        assert_eq!(resumed["state"]["channels"]["agentResult"]["error"], error);
+        assert_eq!(
+            resumed["state"]["channels"]["agentResult"]["error"],
+            "checkpoint marker"
+        );
         assert_eq!(resumed["state"]["channels"]["receipt"], "r-1");
     }
 
