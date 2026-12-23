@@ -225,15 +225,15 @@ still lists a tool request: it expects that request to have been filed (D4).
 
 ## Limits
 
-- The host must record a call under the effect key before it makes it. Otherwise nothing tells the
-  resumed node that a call started.
+- The host must record a call under the effect key before it makes it. Otherwise the resumed
+  node can miss that a call started.
 - Each resume gives the node all its attempts again, even if some had failed before the stop. The
   checkpoint does not count attempts.
 - In Rust, `GraphRuntime::update_state` advances the state version, so a host that injects the
   decision with it before `resume` gives the node another effect key. Record the decision under the
   effect key and call `resume` alone. The node also reads the same queued input again, now under that
   other key. The items of a `mapSubgraph` are resumed by position, as in 3.0.0: a host that uses it to
-  shorten the list abandons the calls of the positions that are gone, whichever items it removed. If
+  shorten the list can lose the calls of the positions that are gone, whichever items it removed. If
   an item had already finished and its position is gone or holds another item, the node fails instead.
   With `update_state`, a host can also write `__suspend` itself. A run is stopped on a call when
   `__suspend` holds the reason `recovery_needs_review` and at least one call. The TypeScript and
@@ -249,12 +249,12 @@ still lists a tool request: it expects that request to have been filed (D4).
   does not hold: the replay is refused (`node_input_mismatch`), as it is in 3.0.0.
 - The inputs that no node has read yet live in memory only, as at any other wait of 3.0.0. A host
   that resumes in another process queues them again.
-- Only a node stopped on a call reads its input again. Any other execution that starts over reads the
+- A node stopped on a call reads its input again. Another execution that starts over can read the
   next input of its queue, as in 3.0.0: after a refused transition, including that of the first stop,
   or in a child run that starts over.
 - This record does not change what happens when the host's store refuses a checkpoint
   (ADR 0049). The start or the resume fails with `CheckpointSaveFailed`, except in an item of a
   `mapSubgraph`: the item ends in `{ error }` and the run goes on. If the item had stopped on a call,
-  the parent goes on and its next checkpoints do not name that call. The host finds it in its own
+  the parent goes on, and its checkpoints can leave that call out. The host finds it in its own
   record. Under protected persistence, a refused transition always stops the run.
 - The callbacks of the C ABI return text only, so a host over the C ABI cannot give this answer yet.
