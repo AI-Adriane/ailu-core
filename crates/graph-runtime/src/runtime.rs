@@ -1735,18 +1735,16 @@ impl GraphRuntime {
             return self.suspend(state, &node_id, "human-gate").await;
         }
 
-        // Child completed: drop its round-trip snapshot, then map channels back out.
+        // Child completed: drop its round-trip snapshot, then map channels back out. The parent's
+        // nodes, conditions and events see them next, so they get a handler's view (ADR 0053 K6).
         clear_subgraph_state(&mut state.channels, &child_run_id);
-        apply_output_mapping(
-            &mut state.channels,
-            &child_state.channels,
-            node.output_mapping.as_ref(),
-        );
+        let output = handler_view(&child_state).channels;
+        apply_output_mapping(&mut state.channels, &output, node.output_mapping.as_ref());
 
         self.emit(RunEvent::NodeCompleted {
             run_id: state.run_id.clone(),
             node_id: node_id.clone(),
-            output: mask_no_log(child_state.channels.clone(), &entry.graph.channels),
+            output: mask_no_log(output, &entry.graph.channels),
             timestamp: self.now_string(),
         });
 
@@ -1959,9 +1957,11 @@ impl GraphRuntime {
                 Ok(child_state) if child_state.status == GraphStatus::Failed => {
                     serde_json::json!({ "error": format!("subgraph '{}' failed", subgraph_id.0) })
                 }
-                Ok(child_state) => {
-                    project_output(&child_state.channels, node.output_mapping.as_ref())
-                }
+                // A handler's view, as for a single child (ADR 0053 K6).
+                Ok(child_state) => project_output(
+                    &handler_view(&child_state).channels,
+                    node.output_mapping.as_ref(),
+                ),
                 Err(error) => serde_json::json!({ "error": error.to_string() }),
             };
             clear_subgraph_state(&mut state.channels, child_run_id);
