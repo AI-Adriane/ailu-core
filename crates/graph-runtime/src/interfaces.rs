@@ -170,7 +170,8 @@ pub trait ConditionRegistry: Send + Sync {
 
 /// A host store the runtime hands each checkpoint to, awaited before the run goes on (ADR 0049
 /// D1). The runtime keeps its in-memory checkpointer either way; the sink is what lets a checkpoint
-/// outlive the host's process. `Err` stops the run with `RuntimeError::CheckpointSaveFailed`.
+/// outlive the host's process. `Err` stops the run with `RuntimeError::CheckpointSaveFailed`, and
+/// the runtime forgets that run (see `GraphRuntime::with_checkpoint_sink`).
 /// Executor-agnostic, like the rest of the crate: the future is boxed, never tied to a runtime.
 pub trait CheckpointSink: Send + Sync {
     fn keep(
@@ -335,6 +336,15 @@ pub struct InMemoryCheckpointer {
 impl InMemoryCheckpointer {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Drop every checkpoint of a run, and return them.
+    pub(crate) fn forget(&self, run_id: &RunId) -> Vec<Checkpoint> {
+        self.by_run
+            .lock()
+            .expect("checkpointer mutex poisoned")
+            .remove(run_id.as_str())
+            .unwrap_or_default()
     }
 }
 

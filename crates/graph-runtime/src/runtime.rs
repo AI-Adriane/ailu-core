@@ -17,9 +17,12 @@
 //! and live event observation via `on_event` (the TS `stream()` modes stay
 //! deferred; embedders build them on top of this callback).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::future::{poll_fn, Future};
+use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::task::{ready, Poll};
 
 /// Default cap on node executions per run when the graph declares no `recursionLimit`.
 const DEFAULT_RECURSION_LIMIT: u64 = 1000;
@@ -289,7 +292,8 @@ pub enum RuntimeError {
     #[error("run '{0}' is not waiting for signal '{1}'")]
     SignalNotAwaited(String, String),
     /// ADR 0049 D1: the host's checkpoint sink could not keep a checkpoint, so the run stopped
-    /// there rather than go on past a state the host does not hold.
+    /// there rather than go on past a state the host does not hold. The runtime forgot the run
+    /// (see [`GraphRuntime::with_checkpoint_sink`]).
     #[error("the host could not keep checkpoint '{0}': {1}")]
     CheckpointSaveFailed(String, String),
     #[error(transparent)]
@@ -459,6 +463,22 @@ fn get_subgraph_state(state: &GraphState, child_run_id: &RunId) -> Option<GraphS
         }
     }
     None
+}
+
+/// The children a state names, and those that the snapshots it holds name in turn.
+fn named_children(state: &GraphState) -> Vec<RunId> {
+    let mut children = Vec::new();
+    if let Some(Value::Object(runs)) = state.channels.get(SUBGRAPH_RUNS_KEY) {
+        children.extend(runs.values().filter_map(Value::as_str).map(RunId::from));
+    }
+    if let Some(Value::Object(snapshots)) = state.channels.get(SUBGRAPH_STATES_KEY) {
+        for child in snapshots.keys().map(|run| RunId(run.clone())) {
+            let snapshot = get_subgraph_state(state, &child);
+            children.extend(snapshot.iter().flat_map(named_children));
+            children.push(child);
+        }
+    }
+    children
 }
 
 /// Drop a completed child's snapshot from `__subgraphStates`.
@@ -737,15 +757,17 @@ pub struct GraphRuntime {
     /// Subgraphs reachable from `subgraph`-type nodes, keyed by their graph id.
     /// Child runs share this runtime's registries, checkpointer and event bus.
     subgraphs: HashMap<String, SubgraphEntry>,
-    /// Dynamic-message inbox (`send`): FIFO inputs queued per `<runId>|<nodeId>`, each
-    /// consumed by the target node's next execution (the reserved `__injected` channel).
-    inbox: Mutex<HashMap<String, Vec<Value>>>,
+    /// Dynamic-message inbox (`send`): FIFO inputs queued per run and node, each consumed by
+    /// the target node's next execution (the reserved `__injected` channel).
+    inbox: Mutex<HashMap<RunId, HashMap<NodeId, Vec<Value>>>>,
     seq: AtomicU64,
     /// The wall-clock seam (ADR 0038, replay-as-evidence). Defaults to `SystemClock` (live
     /// runs unchanged); a replay injects a `RecordedClock` so re-execution reproduces the
     /// original run's timestamps. The only non-determinism source — ids are seq-based.
     clock: Arc<dyn Clock>,
     steps: Mutex<HashMap<String, u64>>,
+    /// Each run and the children it entered, both ways: what [`Self::forget`] forgets together.
+    links: Mutex<HashMap<RunId, HashSet<RunId>>>,
     /// Cooperative cancellation (ADR 0044). `None` — the default — means no embedder asked
     /// for cancellation, so the loop behaves exactly as before.
     cancel: Option<CancelCheck>,
@@ -776,6 +798,7 @@ impl GraphRuntime {
             seq: AtomicU64::new(0),
             clock: Arc::new(SystemClock),
             steps: Mutex::new(HashMap::new()),
+            links: Mutex::new(HashMap::new()),
             cancel: None,
             checkpoint_sink: None,
             transitions: None,
@@ -796,20 +819,20 @@ impl GraphRuntime {
     /// primitive map-reduce / dynamic-dispatch seam: pre-queue N inputs for a worker node
     /// (typically inside a cycle) and each pass processes the next one.
     pub fn send(&self, run_id: &RunId, node_id: &NodeId, input: Value) {
-        let key = format!("{}|{}", run_id.0, node_id.0);
         self.inbox
             .lock()
             .expect("inbox mutex poisoned")
-            .entry(key)
+            .entry(run_id.clone())
+            .or_default()
+            .entry(node_id.clone())
             .or_default()
             .push(input);
     }
 
     /// Pop the next queued input for a node (FIFO), if any.
     fn consume_injected_input(&self, run_id: &RunId, node_id: &NodeId) -> Option<Value> {
-        let key = format!("{}|{}", run_id.0, node_id.0);
         let mut inbox = self.inbox.lock().expect("inbox mutex poisoned");
-        let queue = inbox.get_mut(&key)?;
+        let queue = inbox.get_mut(run_id)?.get_mut(node_id)?;
         if queue.is_empty() {
             None
         } else {
@@ -851,9 +874,14 @@ impl GraphRuntime {
     }
 
     /// Hand every checkpoint to a host store and await it before the run goes on (ADR 0049 D1):
-    /// node completion, state mutation, suspension, cancellation, failure. A checkpoint the sink
-    /// cannot keep stops the run with [`RuntimeError::CheckpointSaveFailed`]. Child (subgraph)
+    /// node completion, state mutation, suspension, cancellation, failure. Child (subgraph)
     /// runs share this runtime, so their checkpoints reach the same sink. Mirrors `with_clock`.
+    ///
+    /// A checkpoint the sink cannot keep ends the call at once with
+    /// [`RuntimeError::CheckpointSaveFailed`]. The runtime forgets the run, its subgraph runs and
+    /// each run that entered one of them, such as a fork: resuming one of these then ends with
+    /// [`RuntimeError::NoCheckpoint`]. To go on, give the runtime the last checkpoint the host kept
+    /// of the run (`runtime.checkpointer().save(..)`), and resume it as on a new runtime.
     pub fn with_checkpoint_sink(mut self, sink: Arc<dyn CheckpointSink>) -> Self {
         self.checkpoint_sink = Some(sink);
         self
@@ -1789,7 +1817,9 @@ impl GraphRuntime {
     /// A per-item child FAILURE (or a runtime error resuming/starting it) is captured as
     /// `{ "error": ... }` at that array index — it does NOT fail the whole node (deliberate
     /// deviation from `execute_subgraph`'s single-child behavior, matching `map_node_handler`'s
-    /// existing per-spawn convention: one bad item shouldn't sink the rest).
+    /// existing per-spawn convention: one bad item shouldn't sink the rest). A checkpoint the host
+    /// refused is no failure of its item: it ends the call (ADR 0049 D1), even while a lower-index
+    /// sibling still waits.
     async fn execute_map_subgraph(
         &self,
         node: &NodeDefinition,
@@ -1881,10 +1911,13 @@ impl GraphRuntime {
         // overlay the input-mapped shared context, item wins on collision — a non-object item
         // has nothing to overlay, so the child runs on shared context alone.
         let child_budgets = FanOutBatch::new(to_run.len(), true);
+        // The checkpoint refused in an item: no other item goes on past it.
+        let refused = OnceLock::new();
         let futures: Vec<_> = to_run
             .iter()
             .enumerate()
             .map(|(pending_index, &index)| {
+                let refused = &refused;
                 let child_run_id = &child_run_ids[index];
                 let mut child_initial = base_initial.clone();
                 if let Value::Object(fields) = &items[index] {
@@ -1894,7 +1927,7 @@ impl GraphRuntime {
                 }
                 let already_checkpointed =
                     self.restore_child(&state, child_run_id, child_ctx.graph);
-                child_budgets.run(pending_index, async move {
+                let mut item = child_budgets.run(pending_index, async move {
                     let result = match already_checkpointed {
                         Ok(true) => {
                             Box::pin(self.resume_with_ctx(child_run_id, child_ctx, None)).await
@@ -1910,6 +1943,18 @@ impl GraphRuntime {
                         Err(error) => Err(error),
                     };
                     (index, result)
+                });
+                poll_fn(move |cx| {
+                    if refused.get().is_some() {
+                        return Poll::Pending;
+                    }
+                    match ready!(Pin::new(&mut item).poll(cx)) {
+                        (_, Err(RuntimeError::CheckpointSaveFailed(id, reason))) => {
+                            let _ = refused.set((id, reason));
+                            Poll::Pending
+                        }
+                        ended => Poll::Ready(ended),
+                    }
                 })
             })
             .collect();
@@ -1927,7 +1972,17 @@ impl GraphRuntime {
             results.sort_by_key(|(index, _)| *index);
             results
         } else {
-            children.buffered(fan_out_concurrency()).collect().await
+            // `buffered` hands an item over only after those before it: a refusal is read here, in
+            // the poll that met it.
+            let mut all = pin!(children.buffered(fan_out_concurrency()).collect::<Vec<_>>());
+            poll_fn(|cx| match (all.as_mut().poll(cx), refused.get()) {
+                (_, Some((id, reason))) => Poll::Ready(Err(RuntimeError::CheckpointSaveFailed(
+                    id.clone(),
+                    reason.clone(),
+                ))),
+                (all, None) => all.map(Ok),
+            })
+            .await?
         };
 
         // One slot per item, in index order: the kept elements, then what this entry produced.
@@ -2057,6 +2112,10 @@ impl GraphRuntime {
         child: &RunId,
         graph: &GraphDefinition,
     ) -> Result<bool, RuntimeError> {
+        for (run, linked) in [(&parent.run_id, child), (child, &parent.run_id)] {
+            let mut links = self.links.lock().expect("links mutex poisoned");
+            links.entry(run.clone()).or_default().insert(linked.clone());
+        }
         if self.transitions.is_none() && self.checkpointer.load(child).is_some() {
             return Ok(true);
         }
@@ -2208,9 +2267,12 @@ impl GraphRuntime {
             let state = checkpoint.graph_state.clone();
             self.checkpointer.save(checkpoint.clone());
             if let Some(sink) = &self.checkpoint_sink {
-                sink.keep(checkpoint)
-                    .await
-                    .map_err(|reason| RuntimeError::CheckpointSaveFailed(id, reason))?;
+                if let Err(reason) = sink.keep(checkpoint).await {
+                    // Forgotten in the poll that met the refusal, before the call can be dropped.
+                    // Nothing awaits from here to its end, so nothing is written after this.
+                    self.forget(&state.run_id);
+                    return Err(RuntimeError::CheckpointSaveFailed(id, reason));
+                }
             }
             if let Some(event) = after_checkpoint(&state) {
                 self.events.emit(event);
@@ -2298,6 +2360,24 @@ impl GraphRuntime {
             self.events.emit(event);
         }
         Ok(state)
+    }
+
+    /// Forget a run whose checkpoint was refused, and each run linked to it, near or far: whatever
+    /// this runtime remembers of them, the host may not hold (ADR 0049 D1). A checkpoint also names
+    /// children that its run has not entered on this runtime, and that a fork may have ended here.
+    fn forget(&self, run_id: &RunId) {
+        let mut links = self.links.lock().expect("links mutex poisoned");
+        let mut steps = self.steps.lock().expect("steps mutex poisoned");
+        let mut inbox = self.inbox.lock().expect("inbox mutex poisoned");
+        let mut runs = vec![run_id.clone()];
+        while let Some(run) = runs.pop() {
+            for dropped in self.checkpointer.forget(&run) {
+                runs.extend(named_children(&dropped.graph_state));
+            }
+            steps.remove(run.as_str());
+            inbox.remove(&run);
+            runs.extend(links.remove(&run).into_iter().flatten());
+        }
     }
 
     fn write_checkpoint(&self, state: GraphState) -> (GraphState, Checkpoint) {

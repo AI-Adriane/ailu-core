@@ -1,0 +1,122 @@
+1 kept run:0 each Running v0
+2 node_started run each
+4 kept run:each:0:1 work Running v0
+5 node_started run:each:0 work
+7 kept run:each:1:2 work Running v0
+8 node_started run:each:1 work
+9 node_completed run:each:0 work
+11 kept run:each:0:3 check Running v1
+12 node_started run:each:0 check
+14 kept run:each:0:4 check Suspended v1
+15 run_suspended run:each:0 check
+16 node_completed run:each:1 work
+18 kept run:each:1:5 check Running v1
+19 node_started run:each:1 check
+21 kept run:each:1:6 check Suspended v1
+22 run_suspended run:each:1 check
+25 kept run:7 each Suspended v1
+26 run_suspended run each
+28 run_resumed run each
+29 kept run:8 each Running v1
+30 node_started run each
+32 run_resumed run:each:0 send
+33 kept run:each:0:9 send Running v1
+34 node_started run:each:0 send
+36 run_resumed run:each:1 send
+37 kept run:each:1:10 send Running v1
+38 node_started run:each:1 send
+39 node_completed run:each:0 send
+41 kept run:each:0:11 send Completed v2
+42 run_completed run:each:0
+43 node_completed run:each:1 send
+45 kept run:each:1:12 send Completed v2
+46 run_completed run:each:1
+48 node_completed run each
+49 kept run:13 sub Running v2
+50 node_started run sub
+52 kept run:sub:14 work Running v0
+53 node_started run:sub work
+54 node_completed run:sub work
+56 kept run:sub:15 check Running v1
+57 node_started run:sub check
+59 kept run:sub:16 check Suspended v1
+60 run_suspended run:sub check
+63 kept run:17 sub Suspended v3
+64 run_suspended run sub
+66 run_resumed run sub
+67 kept run:18 sub Running v3
+68 node_started run sub
+70 run_resumed run:sub send
+71 kept run:sub:19 send Running v1
+72 node_started run:sub send
+73 node_completed run:sub send
+75 kept run:sub:20 send Completed v2
+76 run_completed run:sub
+77 node_completed run sub
+79 kept run:21 tally Running v4
+80 node_started run tally
+81 node_completed run tally
+83 kept run:22 each Running v5
+84 node_started run each
+86 run_resumed run:each:0 send
+87 kept run:each:0:23 send Running v2
+88 node_started run:each:0 send
+90 run_resumed run:each:1 send
+91 kept run:each:1:24 send Running v2
+92 node_started run:each:1 send
+93 node_completed run:each:0 send
+95 kept run:each:0:25 send Completed v3
+96 run_completed run:each:0
+97 node_completed run:each:1 send
+99 kept run:each:1:26 send Completed v3
+100 run_completed run:each:1
+102 node_completed run each
+103 kept run:27 sub Running v6
+104 node_started run sub
+106 run_resumed run:sub send
+107 kept run:sub:28 send Running v2
+108 node_started run:sub send
+109 node_completed run:sub send
+111 kept run:sub:29 send Completed v3
+112 run_completed run:sub
+113 node_completed run sub
+115 kept run:30 tally Running v7
+116 node_started run tally
+117 node_completed run tally
+119 kept run:31 done Running v8
+120 node_started run done
+121 node_completed run done
+123 kept run:32 done Completed v9
+124 run_completed run
+1 kept run:0 each Running v0
+2 node_started run each
+4 kept run:each:0:1 work Running v0
+5 node_started run:each:0 work
+7 kept run:each:1:2 work Running v0
+8 node_started run:each:1 work
+9 node_completed run:each:1 work
+11 kept run:each:1:3 send Running v1
+12 node_started run:each:1 send
+13 node_completed run:each:1 send
+15 kept run:each:1:4 send Completed v2
+16 run_completed run:each:1
+17 node_completed run:each:0 work
+19 kept run:each:0:5 send Running v1
+20 node_started run:each:0 send
+21 node_completed run:each:0 send
+23 kept run:each:0:6 send Completed v2
+24 run_completed run:each:0
+26 kept run:each:2:7 work Running v0
+27 node_started run:each:2 work
+28 node_completed run:each:2 work
+30 kept run:each:2:8 send Running v1
+31 node_started run:each:2 send
+32 node_completed run:each:2 send
+34 kept run:each:2:9 send Completed v2
+35 run_completed run:each:2
+37 node_completed run each
+38 kept run:10 after Running v1
+39 node_started run after
+40 node_completed run after
+42 kept run:11 after Completed v2
+43 run_completed run
