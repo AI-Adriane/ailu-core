@@ -163,16 +163,9 @@ fn holds_hidden(channels: &BTreeMap<String, Value>) -> bool {
         || children_hold_hidden(channels.get(SUBGRAPH_STATES_KEY))
 }
 
-/// The [`HIDDEN_FROM_HANDLERS`] channels dropped from a channel map, nested child states
-/// included: what a node handler, or a child run started from these channels, may see.
-fn without_hidden(mut channels: BTreeMap<String, Value>) -> BTreeMap<String, Value> {
-    strip_hidden(&mut channels);
-    channels
-}
-
-/// The state a node handler or a named condition receives: the run's state without the
-/// [`HIDDEN_FROM_HANDLERS`] channels, in it or in any child state it keeps (ADR 0045 rev. 1 N3).
-/// The one place the engine hides its sensitive bookkeeping from host code.
+/// The state a node handler, a named condition or a child run's input mapping receives: the run's
+/// state without the [`HIDDEN_FROM_HANDLERS`] channels, in it or in any child state it keeps (ADR
+/// 0045 rev. 1 N3). The one place the engine hides its sensitive bookkeeping from host code.
 fn handler_view(state: &GraphState) -> GraphState {
     let mut view = state.clone();
     strip_hidden(&mut view.channels);
@@ -1676,10 +1669,8 @@ impl GraphRuntime {
         };
 
         let child_run_id = subgraph_run_id(&state, &node_id);
-        let child_initial = without_hidden(apply_input_mapping(
-            &state.channels,
-            node.input_mapping.as_ref(),
-        ));
+        let child_initial =
+            apply_input_mapping(&handler_view(&state).channels, node.input_mapping.as_ref());
 
         // Across a napi boundary every call rebuilds the checkpointer, so a child that
         // suspended on a prior call is absent from `self.checkpointer`. The parent state
@@ -1735,18 +1726,16 @@ impl GraphRuntime {
             return self.suspend(state, &node_id, "human-gate").await;
         }
 
-        // Child completed: drop its round-trip snapshot, then map channels back out.
+        // Child completed: drop its round-trip snapshot, then map channels back out. The parent's
+        // nodes, conditions and events see them next, so they get a handler's view (ADR 0053 K6).
         clear_subgraph_state(&mut state.channels, &child_run_id);
-        apply_output_mapping(
-            &mut state.channels,
-            &child_state.channels,
-            node.output_mapping.as_ref(),
-        );
+        let output = handler_view(&child_state).channels;
+        apply_output_mapping(&mut state.channels, &output, node.output_mapping.as_ref());
 
         self.emit(RunEvent::NodeCompleted {
             run_id: state.run_id.clone(),
             node_id: node_id.clone(),
-            output: mask_no_log(child_state.channels.clone(), &entry.graph.channels),
+            output: mask_no_log(output, &entry.graph.channels),
             timestamp: self.now_string(),
         });
 
@@ -1843,10 +1832,8 @@ impl GraphRuntime {
                 return self.fail_run(state, error).await;
             }
         };
-        let base_initial = without_hidden(apply_input_mapping(
-            &state.channels,
-            node.input_mapping.as_ref(),
-        ));
+        let base_initial =
+            apply_input_mapping(&handler_view(&state).channels, node.input_mapping.as_ref());
         let child_run_ids: Vec<RunId> = (0..items.len())
             .map(|index| RunId(format!("{}:{}:{}", state.run_id.0, node_id.0, index)))
             .collect();
@@ -1959,9 +1946,11 @@ impl GraphRuntime {
                 Ok(child_state) if child_state.status == GraphStatus::Failed => {
                     serde_json::json!({ "error": format!("subgraph '{}' failed", subgraph_id.0) })
                 }
-                Ok(child_state) => {
-                    project_output(&child_state.channels, node.output_mapping.as_ref())
-                }
+                // A handler's view, as for a single child (ADR 0053 K6).
+                Ok(child_state) => project_output(
+                    &handler_view(&child_state).channels,
+                    node.output_mapping.as_ref(),
+                ),
                 Err(error) => serde_json::json!({ "error": error.to_string() }),
             };
             clear_subgraph_state(&mut state.channels, child_run_id);
@@ -5664,6 +5653,173 @@ mod tests {
         );
     }
 
+    /// A child graph that waits at its gate.
+    fn waiting_child() -> GraphDefinition {
+        GraphDefinition {
+            id: GraphId::from("child"),
+            ..graph(
+                vec![node("gate", NodeType::HumanGate)],
+                vec![],
+                "gate",
+                vec![],
+            )
+        }
+    }
+
+    /// The state of a [`waiting_child`] as a newer engine leaves it (ADR 0053 « Rollback », K6): it
+    /// holds `continuations`, and so does a child state it keeps.
+    fn left_waiting(run_id: &str, continuations: &Value) -> Value {
+        json!({
+            "runId": run_id, "graphId": "child", "currentNodeId": "gate", "status": "suspended",
+            "channels": { AGENT_RESUME_KEY: continuations, SUBGRAPH_STATES_KEY: {
+                "inner": { "channels": { AGENT_RESUME_KEY: continuations } } } },
+            "version": 1, "createdAt": "0", "updatedAt": "0"
+        })
+    }
+
+    #[tokio::test]
+    async fn a_finished_child_gives_no_continuation_to_its_parent() {
+        // ADR 0053 « Rollback » (K6): this engine finishes a child that a newer one left waiting.
+        // The next node reads what the child gives back, and an event shows it.
+        let transcript = "TRANSCRIPT-0053-the-customer-said-hello";
+        let continuations = json!({ "assistant": { "v": 1, "body": transcript } });
+        let map = MapSubgraph {
+            over_channel: "items".to_owned(),
+            join_at: "results".to_owned(),
+        };
+        let named = [("loop", AGENT_RESUME_KEY), ("states", SUBGRAPH_STATES_KEY)]
+            .map(|(to, from)| (to.to_owned(), from.to_owned()));
+        let mut holders = Vec::new();
+        for (child_run, map_subgraph) in [("run:sub:0", Some(map)), ("run:sub", None)] {
+            for output_mapping in [None, Some(BTreeMap::from(named.clone()))] {
+                let case = format!("{child_run}, mapping: {}", output_mapping.is_some());
+                let sub = NodeDefinition {
+                    subgraph_id: Some(GraphId::from("child")),
+                    map_subgraph: map_subgraph.clone(),
+                    output_mapping,
+                    ..node("sub", NodeType::Subgraph)
+                };
+                let runtime = GraphRuntime::new(
+                    graph(vec![sub], vec![], "sub", vec![]),
+                    InMemoryNodeRegistry::new(),
+                    InMemoryConditionRegistry::new(),
+                )
+                .with_subgraphs(vec![waiting_child()]);
+                let waiting = json!({
+                    "runId": "run", "graphId": "g", "currentNodeId": "sub", "status": "suspended",
+                    "channels": { "items": [{}], SUBGRAPH_STATES_KEY: {
+                        child_run: left_waiting(child_run, &continuations) } },
+                    "version": 1, "createdAt": "0", "updatedAt": "0"
+                });
+                let run_id = RunId::from("run");
+                runtime.checkpointer().save(Checkpoint {
+                    id: CheckpointId("run:left".to_owned()),
+                    run_id: run_id.clone(),
+                    graph_state: serde_json::from_value(waiting).unwrap(),
+                    created_at: "0".to_owned(),
+                });
+                let done = runtime.resume(&run_id).await.unwrap();
+                assert_eq!(done.status, GraphStatus::Completed, "{case}");
+                let events = json!(runtime.events().events());
+                for (place, value) in [("state", json!(done.channels)), ("events", events)] {
+                    if value.to_string().contains(transcript) {
+                        holders.push(format!("{case}, {place}"));
+                    }
+                }
+            }
+        }
+        assert_eq!(holders, Vec::<String>::new());
+    }
+
+    /// What the node of a child run reads when the run of its parent resumes from `channels`: once
+    /// for a subgraph, once for an item of a `mapSubgraph`.
+    async fn read_by_a_child(
+        input_mapping: Option<BTreeMap<String, String>>,
+        channels: Value,
+    ) -> [Value; 2] {
+        let map = MapSubgraph {
+            over_channel: "items".to_owned(),
+            join_at: "results".to_owned(),
+        };
+        let read = Arc::new(Mutex::new(Vec::new()));
+        for map_subgraph in [None, Some(map)] {
+            let seen = Arc::clone(&read);
+            let mut nodes = InMemoryNodeRegistry::new();
+            nodes.register(
+                NodeId::from("look"),
+                sync_handler(move |s| {
+                    seen.lock().unwrap().push(json!(s.channels));
+                    NodeOutput::default()
+                }),
+            );
+            let child = GraphDefinition {
+                id: GraphId::from("child"),
+                ..graph(vec![node("look", NodeType::Action)], vec![], "look", vec![])
+            };
+            let sub = NodeDefinition {
+                subgraph_id: Some(GraphId::from("child")),
+                map_subgraph,
+                input_mapping: input_mapping.clone(),
+                ..node("sub", NodeType::Subgraph)
+            };
+            let def = graph(
+                vec![node("gate", NodeType::HumanGate), sub],
+                vec![edge("e", "gate", "sub", EdgeType::Default, None)],
+                "gate",
+                vec![],
+            );
+            let runtime = GraphRuntime::new(def, nodes, InMemoryConditionRegistry::new())
+                .with_subgraphs(vec![child]);
+            let waiting = json!({
+                "runId": "run", "graphId": "g", "currentNodeId": "gate", "status": "suspended",
+                "channels": channels, "version": 1, "createdAt": "0", "updatedAt": "0"
+            });
+            let run_id = RunId::from("run");
+            runtime.checkpointer().save(Checkpoint {
+                id: CheckpointId("run:left".to_owned()),
+                run_id: run_id.clone(),
+                graph_state: serde_json::from_value(waiting).unwrap(),
+                created_at: "0".to_owned(),
+            });
+            let done = runtime.resume(&run_id).await.unwrap();
+            assert_eq!(done.status, GraphStatus::Completed);
+        }
+        let read = std::mem::take(&mut *read.lock().unwrap());
+        read.try_into().expect("each child reads once")
+    }
+
+    #[tokio::test]
+    async fn an_input_mapping_gives_no_continuation_to_a_child() {
+        // ADR 0053 « Rollback » (K6): the mapping reads the state as a handler does.
+        let continuations = json!({ "assistant": { "v": 1, "body": "TRANSCRIPT-0053" } });
+        let named = [("loop", AGENT_RESUME_KEY), ("states", SUBGRAPH_STATES_KEY)]
+            .map(|(to, from)| (to.to_owned(), from.to_owned()));
+        let channels = json!({
+            "items": [{}],
+            AGENT_RESUME_KEY: continuations,
+            SUBGRAPH_STATES_KEY: { "run:other": left_waiting("run:other", &continuations) }
+        });
+        for read in read_by_a_child(Some(BTreeMap::from(named)), channels).await {
+            assert_eq!(read["states"]["run:other"]["status"], "suspended");
+            let text = read.to_string();
+            assert!(!text.contains("TRANSCRIPT-0053"), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_input_mapping_gives_a_child_the_channels_it_names() {
+        let channels = json!({ "n": 1, "secret": 2, "items": [{ "own": 3 }] });
+        let mapping =
+            [("m", "n"), ("absent", "missing")].map(|(to, from)| (to.to_owned(), from.to_owned()));
+        let read = read_by_a_child(Some(BTreeMap::from(mapping)), channels.clone()).await;
+        assert_eq!(read, [json!({ "m": 1 }), json!({ "m": 1, "own": 3 })]);
+
+        let mut with_its_item = channels.clone();
+        with_its_item["own"] = json!(3);
+        let read = read_by_a_child(None, channels.clone()).await;
+        assert_eq!(read, [channels, with_its_item]);
+    }
+
     #[tokio::test]
     async fn a_continuation_left_by_a_newer_engine_reaches_no_handler_condition_or_event() {
         // ADR 0053 « Rollback » (K6): a run checkpointed by a 2.8 engine holds an agent's loop in
@@ -5693,22 +5849,30 @@ mod tests {
                 true
             }),
         );
+        // The item that `each` resumes was left waiting too. `peek` and `look` come after it.
+        let each = NodeDefinition {
+            subgraph_id: Some(GraphId::from("child")),
+            map_subgraph: Some(MapSubgraph {
+                over_channel: "items".to_owned(),
+                join_at: "results".to_owned(),
+            }),
+            ..node("each", NodeType::Subgraph)
+        };
         let def = graph(
             vec![
                 node("gate", NodeType::HumanGate),
+                each,
                 node("look", NodeType::Action),
             ],
-            vec![edge(
-                "e1",
-                "gate",
-                "look",
-                EdgeType::Conditional,
-                Some("peek"),
-            )],
+            vec![
+                edge("e0", "gate", "each", EdgeType::Default, None),
+                edge("e1", "each", "look", EdgeType::Conditional, Some("peek")),
+            ],
             "gate",
             vec![],
         );
-        let runtime = GraphRuntime::new(def, nodes, conditions);
+        let runtime =
+            GraphRuntime::new(def, nodes, conditions).with_subgraphs(vec![waiting_child()]);
         let run_id = RunId::from("run-k6");
         let mut planted = runtime
             .start(run_id.clone(), BTreeMap::new())
@@ -5723,8 +5887,11 @@ mod tests {
             SUBGRAPH_STATES_KEY.to_owned(),
             json!({ "run-k6:sub": { "runId": "run-k6:sub", "channels": {
                 SUBGRAPH_STATES_KEY: { "run-k6:sub:inner": { "channels": {
-                    AGENT_RESUME_KEY: { "agent": { "body": transcript } } } } } } } }),
+                    AGENT_RESUME_KEY: { "agent": { "body": transcript } } } } } } },
+                "run-k6:each:0": left_waiting(
+                    "run-k6:each:0", &json!({ "agent": { "body": transcript } })) }),
         );
+        planted.channels.insert("items".to_owned(), json!([{}]));
         runtime.checkpointer().save(Checkpoint {
             id: CheckpointId("run-k6:planted".to_owned()),
             run_id: run_id.clone(),
