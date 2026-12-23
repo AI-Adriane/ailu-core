@@ -252,6 +252,15 @@ fn main_graph(first: NodeDefinition) -> GraphDefinition {
     chain("main", vec![first, action("after")])
 }
 
+/// `first`, a gate, then `tally`, which goes round to `first` again until `passes` is 2.
+fn looping(first: NodeDefinition) -> GraphDefinition {
+    let back = edge("tally", &first.id.0, Some("again"));
+    let nodes = vec![first, gate("check"), action("tally"), action("done")];
+    let mut main = chain("main", nodes);
+    main.edges.insert(0, back);
+    main
+}
+
 fn plain(id: &str) -> GraphDefinition {
     chain(id, vec![action("work"), action("send")])
 }
@@ -266,13 +275,15 @@ fn two_items() -> Value {
 }
 
 /// A run: its graph then its subgraphs, its first channels, the inputs sent to its step `tally`,
-/// how many items a map runs at a time, and whether a fork of it goes first (see [`Case::begin`]).
+/// how many items a map runs at a time, and whether a fork of it goes first or its host comes late
+/// (see [`Case::begin`]).
 struct Case {
     graphs: Vec<GraphDefinition>,
     channels: Value,
     inputs: &'static [&'static str],
     at_a_time: usize,
     forked: bool,
+    late: bool,
 }
 
 impl Case {
@@ -283,6 +294,7 @@ impl Case {
             inputs: &[],
             at_a_time: 8,
             forked: false,
+            late: false,
         }
     }
 
@@ -312,18 +324,22 @@ impl Case {
     /// A subgraph that has ended when the run waits at its own gate, and that the run then enters
     /// again: only the list of its children names it.
     fn forked_loop() -> Self {
-        let nodes = vec![
-            subgraph("sub", "child"),
-            gate("check"),
-            action("tally"),
-            action("done"),
-        ];
-        let mut main = chain("main", nodes);
-        main.edges.insert(0, edge("tally", "sub", Some("again")));
         Case {
-            graphs: vec![main, plain("child")],
+            graphs: vec![looping(subgraph("sub", "child")), plain("child")],
             channels: json!({ "passes": 0 }),
             ..Case::forked()
+        }
+    }
+
+    /// A map whose items have ended before the host comes, and that the run then enters again:
+    /// the run names none of them.
+    fn late_host() -> Self {
+        let mut channels = two_items();
+        channels["passes"] = json!(0);
+        let graphs = vec![looping(each_item("each", "item")), plain("item")];
+        Case {
+            late: true,
+            ..Case::new(graphs, channels)
         }
     }
 
@@ -361,6 +377,11 @@ impl Case {
     }
 
     fn engine(&self, host: &Arc<Host>) -> GraphRuntime {
+        self.unkept(host).with_checkpoint_sink(host.clone())
+    }
+
+    /// A runtime whose checkpoints no host keeps yet.
+    fn unkept(&self, host: &Arc<Host>) -> GraphRuntime {
         let mut nodes = InMemoryNodeRegistry::new();
         for node in self.graphs.iter().flat_map(|graph| &graph.nodes) {
             if node.node_type == NodeType::Action {
@@ -375,8 +396,7 @@ impl Case {
         let runtime = GraphRuntime::new(self.graphs[0].clone(), nodes, conditions)
             .with_subgraphs(self.graphs[1..].to_vec())
             .with_fan_out_limits(FanOutLimits::new(128, self.at_a_time, 512).unwrap())
-            .with_clock(host.clone())
-            .with_checkpoint_sink(host.clone());
+            .with_clock(host.clone());
         let host = host.clone();
         runtime.on_event(Box::new(move |event: &RunEvent| {
             host.sees(Seen::Event(event.clone()));
@@ -389,11 +409,18 @@ impl Case {
     }
 
     /// The runtime that goes on with the run. When `forked`, the run waits already and this runtime
-    /// is new: it is given the run back, and a fork of the run goes to its end first.
+    /// is new: it is given the run back, and a fork of the run goes to its end first. When the host
+    /// is `late`, this runtime has made the first call without it: it keeps the run as it stands.
     fn begin(&self, host: &Arc<Host>) -> GraphRuntime {
+        let run = RunId::from(RUN);
+        if self.late {
+            let runtime = self.unkept(host);
+            ended(host, runtime.start(run.clone(), self.first_channels()));
+            host.sees(Seen::Kept(runtime.checkpointer().load(&run).unwrap()));
+            return runtime.with_checkpoint_sink(host.clone());
+        }
         let runtime = self.engine(host);
         if self.forked {
-            let run = RunId::from(RUN);
             ended(
                 host,
                 self.engine(host).start(run.clone(), self.first_channels()),
@@ -708,6 +735,33 @@ fn a_child_of_an_item_that_a_fork_ended_is_forgotten_too() {
 }
 
 #[test]
+fn a_child_that_ended_before_the_host_came_is_forgotten_too() {
+    assert_eq!(
+        trace_of(Case::late_host(), "run each Running"),
+        [
+            "run:each:0/work@0",
+            "run:each:1/work@0",
+            "run:each:0/send@1",
+            "run:each:1/send@1",
+            "Suspended",
+            // The host has come.
+            "run/tally@1",
+            "refused",
+            UNKNOWN,
+            "run/tally@1",
+            "run:each:0/work@0",
+            "run:each:1/work@0",
+            "run:each:0/send@1",
+            "run:each:1/send@1",
+            "Suspended",
+            "run/tally@3",
+            "run/done@4",
+            "Completed"
+        ]
+    );
+}
+
+#[test]
 fn a_run_beside_the_refused_one_is_remembered() {
     let graphs = vec![main_graph(subgraph("sub", "child")), gated("child")];
     let host = Host::new(&["run sub Suspended"]);
@@ -765,6 +819,7 @@ fn after_any_refusal_the_run_goes_on_as_on_a_new_runtime() {
         ("forked", Case::forked()),
         ("forked items", Case::forked_items()),
         ("forked loop", Case::forked_loop()),
+        ("late host", Case::late_host()),
     ];
     let mut wrong = Vec::new();
     for (name, mut case) in cases {
