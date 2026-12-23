@@ -4,7 +4,8 @@
   review (the questions of its §8 and §9; the answers adopted are the recommended ones under « Open
   questions for the owner »). Revised the same day after that review (« VALIDÉ SOUS RÉSERVE »: D1,
   D2, D3, D5 under reserve; D4, D6 validated — see Revision 1). Nothing here is implemented yet; the
-  code lands in the order of the implementation plan, one batch per pull request.
+  code lands in the order of the implementation plan, one batch per pull request. Revision 2, which
+  comes with batch 0053-a, is **Proposed**.
 - Date: 2026-10-10
 - Deciders: Mathieu (owner)
 - Driven by the architect's review of ADR 0051 (2026-10-10: D6 « refusé tel que proposé », §4 « Un
@@ -51,6 +52,21 @@ The design is unchanged. The review asked for these changes, all made below:
 | K17 | Verification aggregates every segment; a partial check says so | D5 |
 | §6, §7 | `release/2.7` branch; 0053-c split in two; 0053-e eligible for 2.7.0; the owner's decision 4 (spend every key grant) ships only in 2.8.0 with 0053-c/d | Plan |
 | §8, §9 | The open questions carry the architect's recommended answers; Q-A–Q-E added | Open questions |
+
+## Revision 2 (2026-12-23, proposed)
+
+The sections below keep the accepted text. Where a row differs from it, the row says what batch
+0053-a does, or what a later batch will do. No row adds a field to a public struct, so a Rust program
+written for 3.0.0 still compiles.
+
+| Subject | Proposed | Replaces |
+|---|---|---|
+| `with_continuation` | The continuation travels in the interrupt's patch, under `AGENT_RESUME_KEY`. The runtime takes it out, applies the patch and keeps it under the node's id, in one mutation. A Rust node that copies received data into that patch can hand itself a continuation, never another node. A TypeScript or Python node cannot hand one over. | `NodeOutput.continuation` in D1 « The node hands its loop over », « Public API » and plan step 6 |
+| `__resume`, `handler_view` | `RESUME_KEY` is public. `handler_view` stays private: the engine already gives that view to every handler, condition and host payload. The input mapping of a child run reads the same view. | « Public API » |
+| When it goes | The whole channel goes when the run completes, child states included. A cancelled or failed run can be resumed ([ADR 0044](./0044-cooperative-run-cancellation.md)), so its continuations stay. A host that will not resume it removes them from its last checkpoint; the checkpoint before that one still holds them. | Failure and cancellation in D1 « When it goes », K5, the checkpoint invariant, « Cost » and plan step 6 |
+| `ToolCallCtx` | It does not change: `AgentMiddleware` gets a method with a default body, which receives the call with its effect key and calls `before_tool`. | D2 step 2, « Public API » |
+| `ApprovalRequestItem` | It does not change: the agent node writes each request as a new type, the item flattened with `effectKey` beside it. | D3 « Where it goes », « Public API » |
+| `AgentResult` | It does not change: `run_resumable` and `resume_from` return a new type, the result with its granted calls and its continuation, while `run` and `run_scoped` still return `AgentResult`. | D2 « What the result says », « Public API » |
 
 ## Context
 
