@@ -53,7 +53,7 @@ Limits:
   call of an agent has no such key.
 - A call that the host drops is not a refusal. Resume its run on a new runtime.
 - Make one call at a time on a run and its forks.
-- A host added after a first call first takes the run's last checkpoint from the runtime
+- A host added after a first call starts by taking the run's last checkpoint from the runtime
   (`runtime.checkpointer().load(..)`), since a refusal forgets that one too.
 
 ## Context
