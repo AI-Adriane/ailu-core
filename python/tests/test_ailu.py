@@ -663,6 +663,55 @@ def test_a_store_that_cannot_keep_a_checkpoint_stops_the_run_before_its_step():
     assert calls == []
 
 
+def test_a_store_that_cannot_keep_a_checkpoint_of_a_map_item_stops_the_run():
+    send, calls = _recording_send()
+    after, after_calls = _recording_send()
+    item = {**_catalog_graph([_SEND_NODE]), "id": "item"}
+    each = {
+        "id": "each",
+        "type": "subgraph",
+        "label": "each",
+        "subgraphId": "item",
+        "inputMapping": {},
+        "mapSubgraph": {"overChannel": "items", "joinAt": "results"},
+    }
+    graph = _catalog_graph(
+        [each, {"id": "after", "type": "action", "label": "after"}],
+        [{"from": "each", "to": "after", "type": "default"}],
+    )
+    options = {"subgraphs": [item], "nodes": {"send": send, "after": after}}
+
+    class _ItemStoreDown(_KeepingStore):
+        def save(self, checkpoint):
+            state = checkpoint["graphState"]
+            if state["runId"] == "run-item:each:1" and state["status"] == "completed":
+                raise OSError("store down")
+            super().save(checkpoint)
+
+    store = _ItemStoreDown()
+    try:
+        ailu.run_catalog_graph(
+            graph,
+            run_id="run-item",
+            initial_data={"items": [{}, {}]},
+            checkpointer=store,
+            **options,
+        )
+        raise AssertionError("expected the run to stop")
+    except ailu.RunError as error:
+        assert "store down" in str(error), str(error)
+    assert after_calls == []
+
+    # The run goes on from its last kept checkpoint, and each item's step keeps its key.
+    last = [kept for kept in store.kept if kept["runId"] == "run-item"][-1]
+    done = ailu.resume_catalog_graph(graph, last["graphState"], **options)
+    assert done["status"] == "completed", done
+    receipts = [result["receipt"] for result in done["state"]["channels"]["results"]]
+    assert receipts == ["r-1", "r-1"], receipts
+    assert len({call.effect_key for call in calls}) == 2, calls
+    assert len(after_calls) == 1
+
+
 def test_a_resumed_run_hands_its_checkpoints_to_the_store_too():
     send, _calls = _recording_send()
     store = _KeepingStore()
