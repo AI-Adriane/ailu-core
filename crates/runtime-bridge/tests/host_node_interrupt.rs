@@ -208,6 +208,38 @@ async fn data_that_a_node_relays_cannot_stop_the_run_or_leave_a_reference() {
     assert_eq!(outcome["state"]["channels"], kept, "only ordinary channels");
 }
 
+/// ADR 0053 D1: a Rust node can hand a continuation over with its interrupt, a host node cannot. So
+/// one kept under its id is not its own, and it does not read it.
+#[tokio::test]
+async fn a_host_node_neither_hands_a_continuation_over_nor_reads_one() {
+    let relayed =
+        json!({ "pass": 1, "__resume": "relayed", "__agentResume": { "send": "relayed" } });
+    let host = Host::new([
+        HostNodeReply::Update(relayed.to_string()),
+        unsure(1),
+        sent(2),
+    ]);
+    let stopped = drive(&spec(), &host, Entry::Start).await;
+    assert_eq!(stopped["status"], "suspended");
+    assert!(!stopped.to_string().contains("relayed"), "{stopped}");
+    let mut state = stopped["state"].clone();
+    state["channels"]["__agentResume"] = json!({ "send": "kept" });
+    let done = resume(&spec(), &host, &state).await;
+    assert_eq!(done["status"], "completed");
+    for asked in &host.asked()[1..] {
+        assert_eq!(asked["state"], json!({ "order": "o-1", "pass": 1 }));
+    }
+
+    for key in ["__resume", "__agentResume", "continuation", "patch"] {
+        let mut interruption = json!({ "reason": "recovery_needs_review", "callNumber": 1 });
+        interruption[key] = json!({ "send": "relayed" });
+        let host = Host::new([HostNodeReply::Interrupt(interruption.to_string())]);
+        let outcome = drive(&spec(), &host, Entry::Start).await;
+        assert_eq!(outcome["status"], "failed", "{key}");
+        assert!(!outcome.to_string().contains("relayed"), "{outcome}");
+    }
+}
+
 fn plan(spec: &Value, state: &Value, previous: &Value) -> FilingPlan {
     let input = json!({ "graph": spec["graph"], "subgraphs": spec["subgraphs"], "state": state,
                         "previousState": previous });

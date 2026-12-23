@@ -74,17 +74,25 @@ pub const SUBGRAPH_STATES_KEY: &str = "__subgraphStates";
 /// nested child states included ([`handler_view`]).
 pub const MAP_RESULTS_KEY: &str = "__mapResults";
 
-/// Channel in which a 2.8 engine keeps a suspended agent's loop (ADR 0053 D1): its conversation,
-/// the call it stopped at. This engine never writes it, never reads it and keeps it as it finds
-/// it; it only hides it (ADR 0053 « Rollback », K6): a run checkpointed by a 2.8 engine and
-/// resumed by this one restarts its agent (2.7 semantics) without the transcript reaching a seed,
-/// a host node, a condition or an event — no node may write it either.
+/// Channel holding the continuation each interrupted node handed over (ADR 0053 D1): `{ <nodeId>:
+/// <continuation> }`, for an agent its conversation and the call it stopped at. It is written in
+/// the mutation of the interrupt ([`crate::NodeOutput::with_continuation`]), and its node reads it
+/// under [`RESUME_KEY`]. A node's entry is dropped in the mutation that ends the node, or by its
+/// next interrupt; the whole channel when the run completes, child states included. A cancelled or
+/// failed run keeps it, since it can be resumed (ADR 0044). Engine-owned, hidden from every node
+/// handler and named condition ([`handler_view`]), and masked in events ([`mask_no_log`]).
 pub const AGENT_RESUME_KEY: &str = "__agentResume";
 
-/// Engine-owned channels no node handler receives (ADR 0045 rev. 1 N3; ADR 0053 K6): they can be
+/// Reserved channel giving a node its own continuation back (ADR 0053 D1), for the current
+/// execution only. Like [`INJECTED_KEY`], it is a copy for the call, made for each attempt and
+/// never kept. A channel of that name found in a state is not one: it is dropped or hidden.
+pub const RESUME_KEY: &str = "__resume";
+
+/// Engine-owned channels no node handler receives (ADR 0045 rev. 1 N3; ADR 0053 D1): they can be
 /// large and personal (a finished item's whole result, an agent's transcript), and an agent's seed
 /// serializes the state it is given.
-const HIDDEN_FROM_HANDLERS: &[&str] = &[MAP_RESULTS_KEY, AGENT_RESUME_KEY, GATE_REVISION];
+const HIDDEN_FROM_HANDLERS: &[&str] =
+    &[MAP_RESULTS_KEY, AGENT_RESUME_KEY, RESUME_KEY, GATE_REVISION];
 
 /// Channel holding the human-granted tool approvals an agent node checks before running a
 /// gated tool (re-exported by `ailu-agents-core`). Written only through the control plane's
@@ -121,20 +129,22 @@ const ENGINE_OWNED_CHANNELS: &[&str] = &[
     SUBGRAPH_STATES_KEY,
     MAP_RESULTS_KEY,
     AGENT_RESUME_KEY,
+    RESUME_KEY,
 ];
 
-/// Drop the [`HIDDEN_FROM_HANDLERS`] channels from every child state kept under
-/// `__subgraphStates` (a serialized [`GraphState`]), at any depth.
-fn strip_hidden_children(subgraph_states: Option<&mut Value>) {
+/// Apply `change` to the channels of every child state kept under `__subgraphStates` (a serialized
+/// [`GraphState`]), at any depth.
+fn each_child(
+    subgraph_states: Option<&mut Value>,
+    change: &dyn Fn(&mut serde_json::Map<String, Value>),
+) {
     let Some(Value::Object(children)) = subgraph_states else {
         return;
     };
     for child in children.values_mut() {
         if let Some(Value::Object(channels)) = child.get_mut("channels") {
-            for key in HIDDEN_FROM_HANDLERS {
-                channels.remove(*key);
-            }
-            strip_hidden_children(channels.get_mut(SUBGRAPH_STATES_KEY));
+            change(channels);
+            each_child(channels.get_mut(SUBGRAPH_STATES_KEY), change);
         }
     }
 }
@@ -161,7 +171,11 @@ fn strip_hidden(channels: &mut BTreeMap<String, Value>) {
     for key in HIDDEN_FROM_HANDLERS {
         channels.remove(*key);
     }
-    strip_hidden_children(channels.get_mut(SUBGRAPH_STATES_KEY));
+    each_child(channels.get_mut(SUBGRAPH_STATES_KEY), &|child| {
+        for key in HIDDEN_FROM_HANDLERS {
+            child.remove(*key);
+        }
+    });
 }
 
 /// Whether a channel map, or a child state it keeps, holds a [`HIDDEN_FROM_HANDLERS`] channel.
@@ -172,16 +186,9 @@ fn holds_hidden(channels: &BTreeMap<String, Value>) -> bool {
         || children_hold_hidden(channels.get(SUBGRAPH_STATES_KEY))
 }
 
-/// The [`HIDDEN_FROM_HANDLERS`] channels dropped from a channel map, nested child states
-/// included: what a node handler, or a child run started from these channels, may see.
-fn without_hidden(mut channels: BTreeMap<String, Value>) -> BTreeMap<String, Value> {
-    strip_hidden(&mut channels);
-    channels
-}
-
-/// The state a node handler or a named condition receives: the run's state without the
-/// [`HIDDEN_FROM_HANDLERS`] channels, in it or in any child state it keeps (ADR 0045 rev. 1 N3).
-/// The one place the engine hides its sensitive bookkeeping from host code.
+/// The state a node handler, a named condition or a child run's input mapping receives: the run's
+/// state without the [`HIDDEN_FROM_HANDLERS`] channels, in it or in any child state it keeps (ADR
+/// 0045 rev. 1 N3). The one place the engine hides its sensitive bookkeeping from host code.
 fn handler_view(state: &GraphState) -> GraphState {
     let mut view = state.clone();
     strip_hidden(&mut view.channels);
@@ -239,20 +246,29 @@ const NO_LOG_SENTINEL: &str = "[REDACTED_NO_LOG]";
 /// no-log channel's value with [`NO_LOG_SENTINEL`] so streaming UIs still see the channel
 /// changed. Operates on a clone destined for the event — `apply_update`/checkpoint keep the
 /// unmasked values, so determinism + resume are unaffected (durability ≠ observability).
+///
+/// No graph declares [`AGENT_RESUME_KEY`], so it is masked here, at any depth (ADR 0053 D1).
 fn mask_no_log(
     output: BTreeMap<String, Value>,
     channels: &BTreeMap<String, ChannelDefinition>,
 ) -> BTreeMap<String, Value> {
-    output
+    let mut masked: BTreeMap<String, Value> = output
         .into_iter()
         .map(|(key, value)| {
-            if channels.get(&key).map(|c| c.no_log).unwrap_or(false) {
+            let no_log = channels.get(&key).map(|c| c.no_log).unwrap_or(false);
+            if no_log || key == AGENT_RESUME_KEY {
                 (key, Value::String(NO_LOG_SENTINEL.to_owned()))
             } else {
                 (key, value)
             }
         })
-        .collect()
+        .collect();
+    each_child(masked.get_mut(SUBGRAPH_STATES_KEY), &|child| {
+        if let Some(continuations) = child.get_mut(AGENT_RESUME_KEY) {
+            *continuations = Value::String(NO_LOG_SENTINEL.to_owned());
+        }
+    });
+    masked
 }
 
 /// ADR 0076 — the node's outgoing `"error"` edge, if any. At most one is enforced at
@@ -635,6 +651,31 @@ fn drop_map_results(channels: &mut BTreeMap<String, Value>, child_run_ids: &[Run
     }
 }
 
+/// Keep the continuation an interrupted node handed over (ADR 0053 D1), under the node's id.
+fn keep_continuation(
+    channels: &mut BTreeMap<String, Value>,
+    node_id: &NodeId,
+    continuation: Value,
+) {
+    let mut kept = match channels.remove(AGENT_RESUME_KEY) {
+        Some(Value::Object(existing)) => existing,
+        _ => serde_json::Map::new(),
+    };
+    kept.insert(node_id.0.clone(), continuation);
+    channels.insert(AGENT_RESUME_KEY.to_owned(), Value::Object(kept));
+}
+
+/// Drop a node's continuation; the channel goes when nothing is left.
+fn drop_continuation(channels: &mut BTreeMap<String, Value>, node_id: &NodeId) {
+    let Some(Value::Object(kept)) = channels.get_mut(AGENT_RESUME_KEY) else {
+        return;
+    };
+    kept.remove(node_id.as_str());
+    if kept.is_empty() {
+        channels.remove(AGENT_RESUME_KEY);
+    }
+}
+
 /// Record why a run suspended (durable timer / signal wait), with the scheduler hints
 /// the control plane needs: `wakeAt` (when to resume a timer) and `awaitingSignal`
 /// (the signal name a `resume_with_signal` must deliver).
@@ -732,14 +773,20 @@ fn set_signal_payload(channels: &mut BTreeMap<String, Value>, name: &str, payloa
 }
 
 /// Clone `state`, exposing a `send`-injected input under the reserved `__injected`
-/// channel when present. Used only for the handler call; the returned state is never
-/// persisted.
-fn with_injected(state: &GraphState, injected: Option<&Value>) -> GraphState {
+/// channel when present, and the continuation of `node_id` under [`RESUME_KEY`] when it
+/// has one. Used only for the handler call; the returned state is never persisted.
+fn with_injected(state: &GraphState, node_id: &NodeId, injected: Option<&Value>) -> GraphState {
     let mut clone = handler_view(state);
     if let Some(value) = injected {
         clone
             .channels
             .insert(INJECTED_KEY.to_owned(), value.clone());
+    }
+    let kept = state.channels.get(AGENT_RESUME_KEY);
+    if let Some(continuation) = kept.and_then(|kept| kept.get(node_id.as_str())) {
+        clone
+            .channels
+            .insert(RESUME_KEY.to_owned(), continuation.clone());
     }
     clone
 }
@@ -1407,7 +1454,7 @@ impl GraphRuntime {
                     .nodes
                     .resolve(&node_id)
                     .ok_or_else(|| RuntimeError::NoHandler(node_id.0.clone()))?;
-                handler(with_injected(&state, injected.as_ref()))
+                handler(with_injected(&state, &node_id, injected.as_ref()))
             };
             let output = future.await;
 
@@ -1442,6 +1489,7 @@ impl GraphRuntime {
                     state
                         .channels
                         .insert("__lastError".to_owned(), Value::Object(last_error));
+                    drop_continuation(&mut state.channels, &node_id);
                     state.current_node_id = error_edge.to.clone();
                     state.version += 1;
                     state.updated_at = self.now_string();
@@ -1500,9 +1548,12 @@ impl GraphRuntime {
                 .await;
         }
 
-        // A node's update / interrupt patch never writes engine-owned channels.
+        // A node's update / interrupt patch never writes engine-owned channels. The patch only
+        // brings the node's own continuation (ADR 0053 D1).
         output.update = without_engine_owned(output.update);
+        let mut continuation = None;
         if let Some(interrupt) = output.interrupt.as_mut() {
+            continuation = interrupt.patch.remove(AGENT_RESUME_KEY);
             interrupt.patch = without_engine_owned(std::mem::take(&mut interrupt.patch));
         }
 
@@ -1511,6 +1562,10 @@ impl GraphRuntime {
         if let Some(interrupt) = output.interrupt {
             let mut channels = state.channels.clone();
             self.apply_update(&mut channels, interrupt.patch, ctx.graph);
+            match continuation {
+                Some(value) => keep_continuation(&mut channels, &node_id, value),
+                None => drop_continuation(&mut channels, &node_id),
+            }
             state.channels = channels;
             state.version += 1;
             state.updated_at = self.now_string();
@@ -1535,6 +1590,7 @@ impl GraphRuntime {
                 output.sleep_until.as_deref(),
                 output.wait_for_signal.as_deref(),
             );
+            drop_continuation(&mut channels, &node_id);
             state.channels = channels;
             self.emit(RunEvent::NodeCompleted {
                 run_id: state.run_id.clone(),
@@ -1691,6 +1747,9 @@ impl GraphRuntime {
                 },
             }
         };
+        // The node is done, and so is its continuation (ADR 0053 D1). A run that failed above
+        // keeps it: it can be resumed.
+        drop_continuation(&mut state.channels, &node_id);
         match next {
             Some(target) => {
                 state.current_node_id = target;
@@ -1769,10 +1828,8 @@ impl GraphRuntime {
         };
 
         let child_run_id = subgraph_run_id(&state, &node_id);
-        let child_initial = without_hidden(apply_input_mapping(
-            &state.channels,
-            node.input_mapping.as_ref(),
-        ));
+        let child_initial =
+            apply_input_mapping(&handler_view(&state).channels, node.input_mapping.as_ref());
 
         // Across a napi boundary every call rebuilds the checkpointer, so a child that
         // suspended on a prior call is absent from `self.checkpointer`. The parent state
@@ -1946,10 +2003,8 @@ impl GraphRuntime {
                 return self.fail_run(state, error).await;
             }
         };
-        let base_initial = without_hidden(apply_input_mapping(
-            &state.channels,
-            node.input_mapping.as_ref(),
-        ));
+        let base_initial =
+            apply_input_mapping(&handler_view(&state).channels, node.input_mapping.as_ref());
         let child_run_ids: Vec<RunId> = (0..items.len())
             .map(|index| RunId(format!("{}:{}:{}", state.run_id.0, node_id.0, index)))
             .collect();
@@ -2429,6 +2484,14 @@ impl GraphRuntime {
         // Only a run that can still be resumed needs the kept map results (ADR 0045 rev. 1 R4).
         if matches!(state.status, GraphStatus::Completed | GraphStatus::Failed) {
             state.channels.remove(MAP_RESULTS_KEY);
+        }
+        // A completed run needs no continuation (ADR 0053 D1). A child state it still holds is that
+        // of an item its list no longer has.
+        if state.status == GraphStatus::Completed {
+            state.channels.remove(AGENT_RESUME_KEY);
+            each_child(state.channels.get_mut(SUBGRAPH_STATES_KEY), &|child| {
+                child.remove(AGENT_RESUME_KEY);
+            });
         }
         let id = self.next_checkpoint_id(&state.run_id);
         state.checkpoint_id = Some(id.0.clone());
@@ -5784,10 +5847,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_continuation_left_by_a_newer_engine_reaches_no_handler_condition_or_event() {
-        // ADR 0053 « Rollback » (K6): a run checkpointed by a 2.8 engine holds an agent's loop in
-        // `__agentResume` (its transcript). This engine restarts the agent, as 2.7 does, but no
-        // handler (an agent's seed, a host node), no named condition and no event may carry it —
-        // at the top level or in a nested child state — and no node may write it.
+        // ADR 0053 « Rollback » (K6): a run checkpointed by another engine holds an agent's loop in
+        // `__agentResume` (its transcript). No handler but that agent's (another agent's seed, a
+        // host node), no named condition and no event may carry it — at the top level or in a
+        // nested child state — and no node may write it.
         let transcript = "TRANSCRIPT-0053-the-customer-said-hello";
         let seen = Arc::new(Mutex::new(Vec::<(String, bool)>::new()));
         let mut nodes = InMemoryNodeRegistry::new();
@@ -5836,7 +5899,7 @@ mod tests {
         let continuation = json!({ "assistant": { "v": 1, "body": transcript } });
         planted
             .channels
-            .insert(AGENT_RESUME_KEY.to_owned(), continuation.clone());
+            .insert(AGENT_RESUME_KEY.to_owned(), continuation);
         planted.channels.insert(
             SUBGRAPH_STATES_KEY.to_owned(),
             json!({ "run-k6:sub": { "runId": "run-k6:sub", "channels": {
@@ -5858,8 +5921,24 @@ mod tests {
         let events = serde_json::to_string(&runtime.events().events()).unwrap();
         assert!(!events.contains(transcript), "{events}");
         assert!(!events.contains("forged"), "{events}");
-        // Read-only: the state keeps what it found, and nothing a node wrote.
-        assert_eq!(done.channels.get(AGENT_RESUME_KEY), Some(&continuation));
+        // The run is over: its state keeps none, at any depth, and nothing a node wrote.
+        let kept = serde_json::to_string(&done).unwrap();
+        assert!(!kept.contains(AGENT_RESUME_KEY), "{kept}");
+    }
+
+    #[test]
+    fn an_event_never_carries_a_continuation() {
+        // ADR 0053 D1: no graph declares its channel, so the engine masks it, at any depth.
+        let output = |held: Value| {
+            let mut channels = json!({ "n": 1, AGENT_RESUME_KEY: held });
+            for run in ["run:a:b", "run:a"] {
+                channels = json!({ "n": 1, AGENT_RESUME_KEY: held,
+                                   SUBGRAPH_STATES_KEY: { run: { "channels": channels } } });
+            }
+            serde_json::from_value::<BTreeMap<String, Value>>(channels).unwrap()
+        };
+        let masked = mask_no_log(output(json!({ "work": "kept" })), &BTreeMap::new());
+        assert_eq!(masked, output(json!(NO_LOG_SENTINEL)));
     }
 
     #[tokio::test]

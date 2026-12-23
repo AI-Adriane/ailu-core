@@ -27,7 +27,7 @@ use ailu_graph_runtime::{
     CallReference, Checkpoint, CheckpointId, CheckpointSink, Checkpointer, Clock, GraphRuntime,
     InMemoryConditionRegistry, InMemoryNodeRegistry, NodeOutput, NodeRegistry, RecordedClock,
     RecordingClock, RunEvent, RuntimeError, SystemClock, TransitionError, TransitionEvents,
-    TransitionMode, RECOVERY_NEEDS_REVIEW,
+    TransitionMode, RECOVERY_NEEDS_REVIEW, RESUME_KEY,
 };
 use ailu_llm_gateway::{missing_credentials_message, offline_mock_enabled, provider_key_from_env};
 use ailu_llm_gateway::{
@@ -2388,12 +2388,15 @@ pub fn parse_bool(text: &str) -> bool {
     }
 }
 
-/// The channels of a state as a JSON object — what host closures see as `state`.
+/// The channels of a state as a JSON object — what host closures see as `state`. [`RESUME_KEY`] is
+/// left out: a host node hands no continuation over, so one kept under its id is not its own (ADR
+/// 0053 D1).
 fn channels_value(state: &GraphState) -> Value {
     Value::Object(
         state
             .channels
             .iter()
+            .filter(|(key, _)| key.as_str() != RESUME_KEY)
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect(),
     )

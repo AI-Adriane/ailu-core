@@ -6,12 +6,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ailu_agents_core::{
-    sync_tool, trim_seed, AgentMiddleware, AgentResult, ApprovalCondition, BudgetTrim,
-    CompressMiddleware, ContextBudgetMiddleware, Flow, InMemoryToolRegistry, MemoryWrite,
-    MiddlewareStack, PlanExecuteAgent, PlanStep, ReActAgent, ReflectionMiddleware, RunCtx,
-    StructuredOutputMiddleware, ToolCallCtx, ToolControl, ToolDefinition, DEFAULT_MAX_ITERATIONS,
-    REMEMBER_MEMORY_TOOL,
+    agent_node_handler, map_node_handler, sync_tool, trim_seed, AgentMiddleware, AgentResult,
+    ApprovalCondition, BudgetTrim, CompressMiddleware, ContextBudgetMiddleware, Flow,
+    InMemoryToolRegistry, MemoryWrite, MiddlewareStack, PlanExecuteAgent, PlanStep, ReActAgent,
+    ReflectionMiddleware, RunCtx, StructuredOutputMiddleware, ToolCallCtx, ToolControl,
+    ToolDefinition, DEFAULT_MAX_ITERATIONS, REMEMBER_MEMORY_TOOL,
 };
+use ailu_graph_runtime::RESUME_KEY;
 use ailu_llm_gateway::{
     LlmError, LlmGateway, LlmMessage, LlmProvider, LlmRequest, LlmResponse, LlmUsage,
     PromptCompressor,
@@ -182,6 +183,34 @@ fn a_cut_state_entry_must_show_part_of_its_value_or_go() {
         trim_seed(&text, 40, BudgetTrim::KeepRequest).as_deref(),
         Some("Input: null\nState: {\"a\":\"…,\"input\":\"i\"}…")
     );
+}
+
+/// ADR 0053 D1: an agent does not read its continuation yet, and its seed copies every channel.
+#[tokio::test]
+async fn a_continuation_is_no_part_of_the_seed() {
+    let gateway = Scripted::new(vec![reply("FINAL: done")]);
+    let agent = Arc::new(ReActAgent::new("worker", "an agent", gateway.clone()));
+    let out = || "report".to_owned();
+    let single = agent_node_handler(agent.clone(), out(), true, None);
+    let mapped = map_node_handler(agent, "work".into(), "items".into(), out(), true, None);
+    for handler in [single, mapped] {
+        let state = json!({
+            "runId": "run", "graphId": "g", "currentNodeId": "work", "status": "running",
+            "channels": { "items": ["x"], RESUME_KEY: "kept-loop" },
+            "version": 1, "createdAt": "0", "updatedAt": "0"
+        });
+        handler(serde_json::from_value(state).unwrap()).await;
+    }
+    let requests = gateway.requests();
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        let sent = json!(request).to_string();
+        assert!(sent.contains("items"), "{sent}");
+        assert!(
+            !sent.contains(RESUME_KEY) && !sent.contains("kept-loop"),
+            "{sent}"
+        );
+    }
 }
 
 #[tokio::test]
