@@ -309,6 +309,24 @@ impl Case {
         }
     }
 
+    /// A subgraph that has ended when the run waits at its own gate, and that the run then enters
+    /// again: only the list of its children names it.
+    fn forked_loop() -> Self {
+        let nodes = vec![
+            subgraph("sub", "child"),
+            gate("check"),
+            action("tally"),
+            action("done"),
+        ];
+        let mut main = chain("main", nodes);
+        main.edges.insert(0, edge("tally", "sub", Some("again")));
+        Case {
+            graphs: vec![main, plain("child")],
+            channels: json!({ "passes": 0 }),
+            ..Case::forked()
+        }
+    }
+
     /// A map of gated items, a gated subgraph and `tally`, which goes round again until `passes`
     /// is 2.
     fn tour() -> Self {
@@ -371,7 +389,7 @@ impl Case {
     }
 
     /// The runtime that goes on with the run. When `forked`, the run waits already and this runtime
-    /// is new: it is given the run back, and a fork of the run ends the children that both name.
+    /// is new: it is given the run back, and a fork of the run goes to its end first.
     fn begin(&self, host: &Arc<Host>) -> GraphRuntime {
         let runtime = self.engine(host);
         if self.forked {
@@ -382,7 +400,10 @@ impl Case {
             );
             let waiting = host.last().unwrap();
             runtime.checkpointer().save(waiting.clone());
-            ended(host, runtime.replay_from(&run, &waiting.id));
+            let mut end = ended(host, runtime.replay_from(&run, &waiting.id));
+            while end == "Suspended" {
+                end = ended(host, runtime.resume(&RunId::from("run:fork:0")));
+            }
         }
         runtime
     }
@@ -743,6 +764,7 @@ fn after_any_refusal_the_run_goes_on_as_on_a_new_runtime() {
         ("nested", Case::nested()),
         ("forked", Case::forked()),
         ("forked items", Case::forked_items()),
+        ("forked loop", Case::forked_loop()),
     ];
     let mut wrong = Vec::new();
     for (name, mut case) in cases {
