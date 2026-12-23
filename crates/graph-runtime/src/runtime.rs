@@ -5664,6 +5664,84 @@ mod tests {
         );
     }
 
+    /// A child graph that waits at its gate.
+    fn waiting_child() -> GraphDefinition {
+        GraphDefinition {
+            id: GraphId::from("child"),
+            ..graph(
+                vec![node("gate", NodeType::HumanGate)],
+                vec![],
+                "gate",
+                vec![],
+            )
+        }
+    }
+
+    /// The state of a [`waiting_child`] as a newer engine leaves it (ADR 0053 « Rollback », K6): it
+    /// holds `continuations`, and so does a child state it keeps.
+    fn left_waiting(run_id: &str, continuations: &Value) -> Value {
+        json!({
+            "runId": run_id, "graphId": "child", "currentNodeId": "gate", "status": "suspended",
+            "channels": { AGENT_RESUME_KEY: continuations, SUBGRAPH_STATES_KEY: {
+                "inner": { "channels": { AGENT_RESUME_KEY: continuations } } } },
+            "version": 1, "createdAt": "0", "updatedAt": "0"
+        })
+    }
+
+    #[tokio::test]
+    async fn a_finished_child_gives_no_continuation_to_its_parent() {
+        // ADR 0053 « Rollback » (K6): this engine finishes a child that a newer one left waiting.
+        // The next node reads what the child gives back, and an event shows it.
+        let transcript = "TRANSCRIPT-0053-the-customer-said-hello";
+        let continuations = json!({ "assistant": { "v": 1, "body": transcript } });
+        let map = MapSubgraph {
+            over_channel: "items".to_owned(),
+            join_at: "results".to_owned(),
+        };
+        let named = [("loop", AGENT_RESUME_KEY), ("states", SUBGRAPH_STATES_KEY)]
+            .map(|(to, from)| (to.to_owned(), from.to_owned()));
+        let mut holders = Vec::new();
+        for (child_run, map_subgraph) in [("run:sub:0", Some(map)), ("run:sub", None)] {
+            for output_mapping in [None, Some(BTreeMap::from(named.clone()))] {
+                let case = format!("{child_run}, mapping: {}", output_mapping.is_some());
+                let sub = NodeDefinition {
+                    subgraph_id: Some(GraphId::from("child")),
+                    map_subgraph: map_subgraph.clone(),
+                    output_mapping,
+                    ..node("sub", NodeType::Subgraph)
+                };
+                let runtime = GraphRuntime::new(
+                    graph(vec![sub], vec![], "sub", vec![]),
+                    InMemoryNodeRegistry::new(),
+                    InMemoryConditionRegistry::new(),
+                )
+                .with_subgraphs(vec![waiting_child()]);
+                let waiting = json!({
+                    "runId": "run", "graphId": "g", "currentNodeId": "sub", "status": "suspended",
+                    "channels": { "items": [{}], SUBGRAPH_STATES_KEY: {
+                        child_run: left_waiting(child_run, &continuations) } },
+                    "version": 1, "createdAt": "0", "updatedAt": "0"
+                });
+                let run_id = RunId::from("run");
+                runtime.checkpointer().save(Checkpoint {
+                    id: CheckpointId("run:left".to_owned()),
+                    run_id: run_id.clone(),
+                    graph_state: serde_json::from_value(waiting).unwrap(),
+                    created_at: "0".to_owned(),
+                });
+                let done = runtime.resume(&run_id).await.unwrap();
+                assert_eq!(done.status, GraphStatus::Completed, "{case}");
+                let events = json!(runtime.events().events());
+                for (place, value) in [("state", json!(done.channels)), ("events", events)] {
+                    if value.to_string().contains(transcript) {
+                        holders.push(format!("{case}, {place}"));
+                    }
+                }
+            }
+        }
+        assert_eq!(holders, Vec::<String>::new());
+    }
+
     #[tokio::test]
     async fn a_continuation_left_by_a_newer_engine_reaches_no_handler_condition_or_event() {
         // ADR 0053 « Rollback » (K6): a run checkpointed by a 2.8 engine holds an agent's loop in
@@ -5693,22 +5771,30 @@ mod tests {
                 true
             }),
         );
+        // The item that `each` resumes was left waiting too. `peek` and `look` come after it.
+        let each = NodeDefinition {
+            subgraph_id: Some(GraphId::from("child")),
+            map_subgraph: Some(MapSubgraph {
+                over_channel: "items".to_owned(),
+                join_at: "results".to_owned(),
+            }),
+            ..node("each", NodeType::Subgraph)
+        };
         let def = graph(
             vec![
                 node("gate", NodeType::HumanGate),
+                each,
                 node("look", NodeType::Action),
             ],
-            vec![edge(
-                "e1",
-                "gate",
-                "look",
-                EdgeType::Conditional,
-                Some("peek"),
-            )],
+            vec![
+                edge("e0", "gate", "each", EdgeType::Default, None),
+                edge("e1", "each", "look", EdgeType::Conditional, Some("peek")),
+            ],
             "gate",
             vec![],
         );
-        let runtime = GraphRuntime::new(def, nodes, conditions);
+        let runtime =
+            GraphRuntime::new(def, nodes, conditions).with_subgraphs(vec![waiting_child()]);
         let run_id = RunId::from("run-k6");
         let mut planted = runtime
             .start(run_id.clone(), BTreeMap::new())
@@ -5723,8 +5809,11 @@ mod tests {
             SUBGRAPH_STATES_KEY.to_owned(),
             json!({ "run-k6:sub": { "runId": "run-k6:sub", "channels": {
                 SUBGRAPH_STATES_KEY: { "run-k6:sub:inner": { "channels": {
-                    AGENT_RESUME_KEY: { "agent": { "body": transcript } } } } } } } }),
+                    AGENT_RESUME_KEY: { "agent": { "body": transcript } } } } } } },
+                "run-k6:each:0": left_waiting(
+                    "run-k6:each:0", &json!({ "agent": { "body": transcript } })) }),
         );
+        planted.channels.insert("items".to_owned(), json!([{}]));
         runtime.checkpointer().save(Checkpoint {
             id: CheckpointId("run-k6:planted".to_owned()),
             run_id: run_id.clone(),
