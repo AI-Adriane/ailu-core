@@ -39,9 +39,9 @@ npm install @ailu-ai/graph-sdk      # or: pnpm add / yarn add
 > Windows (x64) — installed automatically, nothing to compile. On an **Intel Mac** there is no
 > prebuilt: `npm install` succeeds, `rustEngineAvailable()` returns `false` and `compile()` throws
 > `RustEngineRequiredError` (in a checkout of this repository, `pnpm napi:build` builds the addon
-> for your machine). On **musl** (e.g. `node:*-alpine`
-> Docker images) there is no prebuilt yet: use a glibc base image such as `node:20-slim`, or
-> install the Rust toolchain so the addon builds from source. (A musl prebuild is on the roadmap.)
+> for your machine). On **musl** (e.g. `node:*-alpine` Docker images) there is no prebuilt yet: use
+> a glibc base image such as `node:20-slim`. In a checkout of this repository, `pnpm napi:build`
+> compiles the addon. (A musl prebuild is on the roadmap.)
 
 Ailu's core is **governance**: a run pauses at a human-approval gate and **resumes from
 its checkpoint** — deterministically, even across process restarts. Here it is, end to end:
