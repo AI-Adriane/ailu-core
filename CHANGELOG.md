@@ -3,6 +3,17 @@
 All notable changes to the Ailu engine are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Changed
+
+- A checkpoint that the host refuses now always ends the call with `CheckpointSaveFailed`. Before,
+  in an item of a `mapSubgraph`, it became the `{ error }` of that item and the run went on, in
+  every SDK. In Rust, the runtime also forgets the run, so `resume` ends with `NoCheckpoint` until
+  you save into `runtime.checkpointer()` the last checkpoint you kept. A host that refuses no
+  checkpoint sees no change. See
+  [ADR 0049, revision 1](docs/adr/0049-the-host-keeps-each-checkpoint.md).
+
 ## 3.0.1 — 2026-12-22
 
 ### Fixed
