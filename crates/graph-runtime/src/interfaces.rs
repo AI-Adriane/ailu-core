@@ -338,12 +338,13 @@ impl InMemoryCheckpointer {
         Self::default()
     }
 
-    /// Drop every checkpoint of a run.
-    pub(crate) fn forget(&self, run_id: &RunId) {
+    /// Drop every checkpoint of a run, and return them.
+    pub(crate) fn forget(&self, run_id: &RunId) -> Vec<Checkpoint> {
         self.by_run
             .lock()
             .expect("checkpointer mutex poisoned")
-            .remove(run_id.as_str());
+            .remove(run_id.as_str())
+            .unwrap_or_default()
     }
 }
 

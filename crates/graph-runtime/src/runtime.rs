@@ -465,6 +465,22 @@ fn get_subgraph_state(state: &GraphState, child_run_id: &RunId) -> Option<GraphS
     None
 }
 
+/// The children a state names, and those that the snapshots it holds name in turn.
+fn named_children(state: &GraphState) -> Vec<RunId> {
+    let mut children = Vec::new();
+    if let Some(Value::Object(runs)) = state.channels.get(SUBGRAPH_RUNS_KEY) {
+        children.extend(runs.values().filter_map(Value::as_str).map(RunId::from));
+    }
+    if let Some(Value::Object(snapshots)) = state.channels.get(SUBGRAPH_STATES_KEY) {
+        for child in snapshots.keys().map(|run| RunId(run.clone())) {
+            let snapshot = get_subgraph_state(state, &child);
+            children.extend(snapshot.iter().flat_map(named_children));
+            children.push(child);
+        }
+    }
+    children
+}
+
 /// Drop a completed child's snapshot from `__subgraphStates`.
 fn clear_subgraph_state(channels: &mut BTreeMap<String, Value>, child_run_id: &RunId) {
     if let Some(Value::Object(map)) = channels.get_mut(SUBGRAPH_STATES_KEY) {
@@ -863,7 +879,7 @@ impl GraphRuntime {
     ///
     /// A checkpoint the sink cannot keep ends the call at once with
     /// [`RuntimeError::CheckpointSaveFailed`]. The runtime forgets the run, its subgraph runs and
-    /// each run that shares one of them, such as a fork: resuming one of these then ends with
+    /// each run that entered one of them, such as a fork: resuming one of these then ends with
     /// [`RuntimeError::NoCheckpoint`]. To go on, give the runtime the last checkpoint the host kept
     /// of the run (`runtime.checkpointer().save(..)`), and resume it as on a new runtime.
     pub fn with_checkpoint_sink(mut self, sink: Arc<dyn CheckpointSink>) -> Self {
@@ -2347,14 +2363,17 @@ impl GraphRuntime {
     }
 
     /// Forget a run whose checkpoint was refused, and each run linked to it, near or far: whatever
-    /// this runtime remembers of them, the host may not hold (ADR 0049 D1).
+    /// this runtime remembers of them, the host may not hold (ADR 0049 D1). A checkpoint also names
+    /// children that its run has not entered on this runtime, and that a fork may have ended here.
     fn forget(&self, run_id: &RunId) {
         let mut links = self.links.lock().expect("links mutex poisoned");
         let mut steps = self.steps.lock().expect("steps mutex poisoned");
         let mut inbox = self.inbox.lock().expect("inbox mutex poisoned");
         let mut runs = vec![run_id.clone()];
         while let Some(run) = runs.pop() {
-            self.checkpointer.forget(&run);
+            for dropped in self.checkpointer.forget(&run) {
+                runs.extend(named_children(&dropped.graph_state));
+            }
             steps.remove(run.as_str());
             inbox.remove(&run);
             runs.extend(links.remove(&run).into_iter().flatten());
