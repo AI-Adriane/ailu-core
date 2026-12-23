@@ -179,29 +179,38 @@ fn the_continuation_travels_only_in_the_interrupt_patch() {
     assert_eq!(handed_over.with_continuation(continuation()), written_out);
 }
 
-#[tokio::test]
-async fn without_an_interrupt_there_is_no_continuation() {
+#[test]
+fn only_an_interrupt_carries_a_continuation() {
+    let carries = |output: NodeOutput| output.clone().with_continuation(continuation()) != output;
+    assert!(carries(NodeOutput::interrupt("wait", Channels::new())));
     for output in [
         NodeOutput::update(Channels::from([("n".to_owned(), json!(1))])),
         NodeOutput::sleep("0"),
         NodeOutput::wait_for_signal("paid"),
         NodeOutput::failure("down"),
     ] {
-        assert_eq!(output.clone().with_continuation(continuation()), output);
+        assert!(!carries(output.clone()), "{output:?}");
     }
+}
 
-    // A parallel branch cannot suspend the run, so it hands nothing over either.
+#[tokio::test]
+async fn a_parallel_branch_hands_no_continuation_over() {
+    // `before` waits with a continuation, then runs `work` as a branch. A branch cannot suspend the
+    // run, so the run fails: it keeps what `before` handed over, and nothing from `work`.
     let mut split = graph(
         "root",
         json!([node("before"), node("work"), node("join")]),
         json!([]),
     );
     split["nodes"][0]["fanOut"] = json!({ "parallelTo": ["work"], "joinAt": "join" });
-    let runtime = runtime(&[split], &Reads::default(), act_once);
-    let started = runtime.start(RunId::from("run"), Channels::new()).await;
-    let failed = started.unwrap();
+    let runtime = runtime(&[split], &Reads::default(), |_, entry, read| {
+        act_once("work", entry, read)
+    });
+    let run = RunId::from("run");
+    runtime.start(run.clone(), Channels::new()).await.unwrap();
+    let failed = runtime.resume(&run).await.unwrap();
     assert_eq!(failed.status, GraphStatus::Failed);
-    assert_eq!(kept(&failed), None);
+    assert_eq!(kept(&failed), Some(&json!({ "before": continuation() })));
 }
 
 #[tokio::test]
@@ -460,8 +469,10 @@ async fn a_failed_run_gives_it_back_when_it_is_resumed() {
             assert_eq!(failed.graph_state.status, GraphStatus::Failed, "{case}");
             assert_eq!(read_back(&reads), [None, same()], "{case}");
 
+            // The other process gets the last checkpoint of each run, so the failed one too.
             let last = first.checkpoints(&run).pop().unwrap().graph_state;
             let next = if another_process { build() } else { first };
+            next.checkpointer().save(failed);
             let done = resume_from(&next, &last).await;
             assert_eq!(read_back(&reads), [None, same(), same()], "{case}");
             assert_eq!(done.status, GraphStatus::Completed, "{case}");
@@ -621,8 +632,7 @@ async fn a_suspended_child_holding_an_agent_leaks_nothing_to_its_parent() {
         let text = serde_json::to_string(read).unwrap();
         assert!(!text.contains(MARK), "{name}: {text}");
     }
-    let events = serde_json::to_string(&runtime.events().events()).unwrap();
-    assert!(!events.contains(MARK), "{events}");
+    // The mask of the events has its own test: `an_event_never_carries_a_continuation`.
     let text = serde_json::to_string(&done).unwrap();
     assert!(!text.contains(MARK), "{text}");
 }
@@ -725,7 +735,7 @@ async fn a_queued_input_is_read_beside_it() {
 }
 
 #[tokio::test]
-async fn a_fork_of_the_suspension_reads_it_and_the_run_still_waits_with_it() {
+async fn a_fork_of_a_one_node_run_reads_it_and_leaves_the_run_as_it_was() {
     let reads = Reads::default();
     let runtime = runtime(&[single("root")], &reads, act_once);
     let run = RunId::from("run");

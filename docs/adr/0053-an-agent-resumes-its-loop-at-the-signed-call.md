@@ -56,17 +56,22 @@ The design is unchanged. The review asked for these changes, all made below:
 ## Revision 2 (2026-12-23, proposed)
 
 The sections below keep the accepted text. Where a row differs from it, the row says what batch
-0053-a does, or what a later batch will do. No row adds a field to a public struct, so a Rust program
-written for 3.0.0 still compiles.
+0053-a does, or what a later batch will do. No row adds a field to a struct that a Rust program can
+build, so a program written for 3.0.0 still compiles. In JSON, each new field sits beside the ones an
+older engine reads, so that engine ignores it.
 
 | Subject | Proposed | Replaces |
 |---|---|---|
 | `with_continuation` | The continuation travels in the interrupt's patch, under `AGENT_RESUME_KEY`. The runtime takes it out, applies the patch and keeps it under the node's id, in one mutation. A Rust node that copies received data into that patch can hand itself a continuation, never another node. A TypeScript or Python node cannot hand one over, nor read one. | `NodeOutput.continuation` in D1 « The node hands its loop over », « Public API » and plan step 6 |
-| `__resume`, `handler_view` | `RESUME_KEY` is public. `handler_view` stays private: the engine already gives that view to every handler, condition and host payload. The input mapping of a child run reads the same view. | « Public API » |
-| When it goes | The whole channel goes when the run completes, child states included. A cancelled or failed run can be resumed ([ADR 0044](./0044-cooperative-run-cancellation.md)), so its continuations stay. A host that will not resume it removes them from its last checkpoint; the checkpoint before that one still holds them. | Failure and cancellation in D1 « When it goes », K5, the checkpoint invariant, « Cost » and plan step 6 |
-| `ToolCallCtx` | It does not change: `AgentMiddleware` gets a method with a default body, which receives the call with its effect key and calls `before_tool`. | D2 step 2, « Public API » |
-| `ApprovalRequestItem` | It does not change: the agent node writes each request as a new type, the item flattened with `effectKey` beside it. | D3 « Where it goes », « Public API » |
-| `AgentResult` | It does not change: `run_resumable` and `resume_from` return a new type, the result with its granted calls and its continuation, while `run` and `run_scoped` still return `AgentResult`. | D2 « What the result says », « Public API » |
+| `__resume`, `handler_view` | `RESUME_KEY` is public, and the name is reserved: a channel a graph calls `__resume` reaches no node, condition or child run. `handler_view` stays private: the engine already gives that view to every handler, condition and host payload. The input mapping of a child run reads the same view. | « Public API » |
+| When it goes | The whole channel goes when the run completes, child states included. A cancelled or failed run can be resumed ([ADR 0044](./0044-cooperative-run-cancellation.md)), so its continuations stay. A host that will not resume it removes them from its last checkpoint; an earlier checkpoint can still hold them. | Failure and cancellation in D1 « When it goes », K5, the checkpoint invariant, « Cost » and plan step 6 |
+| `ToolCallCtx` | It does not change. `MiddlewareStack` gets a method that takes the call and its effect key. Its built-in gate, which decides before any middleware, compares the grants with that key. The stack then hands both to each middleware, through a new method of `AgentMiddleware` whose default body calls `before_tool`. `MiddlewareStack::before_tool` stays, for a call without a key. | D2 step 2, « Public API » |
+| `ApprovalRequestItem` | It does not change: a new type holds the item, flattened, with `effectKey` beside it. The loop adds the key to the request the gate returns, and the agent node writes that type. The bridge reads it back as that type: `collect_pending_approvals` reads the item alone today and would drop the key. `RunOutcome` keeps its fields, and the key is added where the outcome becomes JSON. | D3 « Where it goes », « Public API » |
+| `AgentResult` | It does not change: `run_resumable` and `resume_from` return a new type, the result with the effect key of each request, its granted calls and its continuation, while `run` and `run_scoped` still return `AgentResult`. | D2 « What the result says », « Public API » |
+| `ApprovalSubject` | It does not change, in Rust or in JSON. The key is a field of the filed request, `ApprovalToFile`, beside `subject` as `changeRound` is; that struct has a private field, so no other crate builds one. A key inside `subject` would break a rollback: 3.0.0 compares a stored subject whole, and would refuse the resume. The host stores the key and gives it back with the request. | D3 « Where it goes », product change 4 |
+| `ApprovedTool` | It does not change: `key` is the grant itself, so it holds `<callKey>@<effectKey>`. In the host's JSON, `effectKey` is beside `key`; a private type of the bridge reads both and joins them. | D3 « Grants », « Public API » |
+| `ResumeCheckInput` | It does not change: its grants hold the key as above, and its stored requests are already JSON. `now` is an argument of a new function, and the JSON entry reads it beside the other fields. | D2 « Age », « Public API » |
+| `ToolResultWire` | It does not change: the journal is a private type, and writes each result as a new type, the entry flattened with `effectKey` beside it. `ToolReplayLog::new` stays, for entries without a key. | D3 « Where it goes », « Public API » |
 
 ## Context
 
