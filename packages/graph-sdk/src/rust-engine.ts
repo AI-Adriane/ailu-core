@@ -21,6 +21,7 @@ import type {
   SkillRecord
 } from "./agent-node.js";
 import type { RustComponentConfig } from "./components.js";
+import { RECOVERY_NEEDS_REVIEW, ReviewRequest } from "./durable.js";
 import type { ChannelValues, TypedGraphState } from "./typed.js";
 
 import {
@@ -50,12 +51,15 @@ import {
  * Boundary contract (napi 2.16, Phase F): the Rust seam now **awaits** the JS
  * callback's returned `Promise` — `call_async::<Promise<T>>(..).await?.await?` drives
  * a returned thenable to its resolved value. So `on_node` returns a `Promise<string>`
- * (channel-update / tool-result JSON) and `on_condition` returns a `Promise<string>`
+ * (channel-update / tool-result JSON), or `{ interrupt }` when a host node stops the run
+ * (ADR 0063), and `on_condition` returns a `Promise<string>`
  * (a boolean-ish string the Rust side reads with `parse_bool`). This is what lets the
  * SDK's genuinely-async TS node handlers and tool `execute` fns round-trip through
  * Rust without aborting the process. `on_event` stays fire-and-forget.
  */
 export type EngineNodeCallback = (payloadJson: string) => Promise<string>;
+// The native adapter alone handles the interruption envelope (ADR 0063).
+type NativeNodeCallback = (payloadJson: string) => Promise<string | { interrupt: string }>;
 export type EngineConditionCallback = (payloadJson: string) => Promise<string>;
 export type EngineEventCallback = (payloadJson: string) => void;
 /**
@@ -73,7 +77,7 @@ export type EngineCheckpointCallback = (checkpointJson: string) => Promise<strin
 
 type ProtectedEngineEntry = (
   specJson: string,
-  onNode: EngineNodeCallback,
+  onNode: NativeNodeCallback,
   onCondition: EngineConditionCallback,
   onEvent: EngineEventCallback,
   onTransition: (proposalJson: string) => Promise<string>,
@@ -85,7 +89,7 @@ type NativeEngine = {
   engineResumeProtected?: ProtectedEngineEntry;
   engineRun(
     specJson: string,
-    onNode: EngineNodeCallback,
+    onNode: NativeNodeCallback,
     onCondition: EngineConditionCallback,
     onEvent: EngineEventCallback,
     isCancelled?: EngineCancelCallback,
@@ -93,7 +97,7 @@ type NativeEngine = {
   ): Promise<string>;
   engineResume(
     specJson: string,
-    onNode: EngineNodeCallback,
+    onNode: NativeNodeCallback,
     onCondition: EngineConditionCallback,
     onEvent: EngineEventCallback,
     isCancelled?: EngineCancelCallback,
@@ -101,7 +105,7 @@ type NativeEngine = {
   ): Promise<string>;
   engineApproveAndResume(
     specJson: string,
-    onNode: EngineNodeCallback,
+    onNode: NativeNodeCallback,
     onCondition: EngineConditionCallback,
     onEvent: EngineEventCallback,
     isCancelled?: EngineCancelCallback,
@@ -111,7 +115,7 @@ type NativeEngine = {
     specJson: string,
     signalName: string,
     payloadJson: string,
-    onNode: EngineNodeCallback,
+    onNode: NativeNodeCallback,
     onCondition: EngineConditionCallback,
     onEvent: EngineEventCallback,
     isCancelled?: EngineCancelCallback,
@@ -125,7 +129,7 @@ type NativeEngine = {
   engineReplay?(
     specJson: string,
     checkpointId: string,
-    onNode: EngineNodeCallback,
+    onNode: NativeNodeCallback,
     onCondition: EngineConditionCallback,
     onEvent: EngineEventCallback
   ): Promise<string>;
@@ -402,7 +406,8 @@ export const engineVerifyReplayDecisions = (attested: unknown, replayed: unknown
  * An async node-update producer for the Rust seam: given the (channels-only) typed
  * state, resolve to the channel update. The SDK adapts its async `NodeHandler` into
  * this directly — the Rust seam awaits the returned promise (Phase F), so a handler
- * that does real async work (I/O, an LLM call) round-trips faithfully.
+ * that does real async work (I/O, an LLM call) round-trips faithfully. It may resolve to
+ * a {@link ReviewRequest} instead, which stops the run (ADR 0063).
  */
 export type AsyncNodeFn<TState extends ChannelValues> = (
   state: TypedGraphState<TState>,
@@ -776,19 +781,22 @@ export class RustGraphRunner<TState extends ChannelValues> {
    * async work round-trips faithfully. A missing fn resolves to `"{}"` (an empty
    * update) rather than rejecting, matching the Rust side's tolerant `parse_update`.
    */
-  private readonly onNode: EngineNodeCallback = async (payloadJson) => {
+  private readonly onNode: NativeNodeCallback = async (payloadJson) => {
     const payload = JSON.parse(payloadJson) as NodePayload;
     if (payload.kind === "node") {
       const fn = this.parts.nodeFns.get(payload.nodeId);
       if (fn === undefined) {
         return "{}";
       }
-      return JSON.stringify(
-        await fn(this.liftState(payload.state), {
-          nodeId: payload.nodeId,
-          effectKey: payload.effectKey
-        })
-      );
+      const result = await fn(this.liftState(payload.state), {
+        nodeId: payload.nodeId,
+        effectKey: payload.effectKey
+      });
+      if (result instanceof ReviewRequest) {
+        const { callNumber } = result;
+        return { interrupt: JSON.stringify({ reason: RECOVERY_NEEDS_REVIEW, callNumber }) };
+      }
+      return JSON.stringify(result);
     }
     const tool = this.parts.toolFns.get(payload.name);
     if (tool === undefined) {

@@ -88,6 +88,14 @@ export function engineCosineSimilarity(aJson: string, bJson: string): number;
 export function llmComplete(requestJson: string, providerKeysJson: string): Promise<string>;
 
 /**
+ * What `onNode` resolves to when a host node interrupts the run (ADR 0063). `interrupt` is the JSON
+ * of `{ reason: "recovery_needs_review", callNumber }`; anything else fails the node.
+ */
+export interface HostNodeInterrupt {
+  interrupt: string;
+}
+
+/**
  * A JS callback invoked from Rust during a run. Receives a JSON string payload.
  *
  * `onNode` and `onCondition` may be **async**: they can return a `Promise`, and Rust

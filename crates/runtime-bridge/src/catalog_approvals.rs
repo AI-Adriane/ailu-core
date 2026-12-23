@@ -15,7 +15,8 @@
 //!    something else clears the ids stashed for the previous wait first and files the new one —
 //!    another call of the same tool at the same node is something else (ADR 0046), and so is a
 //!    human gate the resume passed and a loop came back to: each visit is decided again; and so is
-//!    a call whose grant the resume gave back, asked for again once it ran on it (ADR 0051 R1);
+//!    a call whose grant the resume gave back, asked for again once it ran on it (ADR 0051 R1). A
+//!    run stopped on an uncertain call (ADR 0063) waits on no agent: only gates are filed for it;
 //! 2. before a resume, [`approvals_to_check`] names the stashed requests to read back, and
 //!    [`resume_problems`] says why the resume may not go on: a request the store does not know or
 //!    that is still pending, a rejected gate or tool (a refused tool gate ends the run, ADR 0053
@@ -33,7 +34,9 @@ use ailu_agents_core::{
 };
 use std::collections::HashSet;
 
-use ailu_graph_runtime::{logical_run_id, SUBGRAPH_RUNS_KEY, SUBGRAPH_STATES_KEY};
+use ailu_graph_runtime::{
+    logical_run_id, RECOVERY_NEEDS_REVIEW, SUBGRAPH_RUNS_KEY, SUBGRAPH_STATES_KEY, SUSPEND_META_KEY,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -336,6 +339,15 @@ fn agent_requests(
     requests
 }
 
+/// Whether a state waits for a person to settle an uncertain call (ADR 0063). It waits on no agent:
+/// a request still listed in an agent's output was left there by a node the run has passed.
+fn waits_on_a_call(channels: &Map<String, Value>) -> bool {
+    channels.get(SUSPEND_META_KEY).is_some_and(|meta| {
+        meta["reason"] == RECOVERY_NEEDS_REVIEW
+            && meta["calls"].as_array().is_some_and(|c| !c.is_empty())
+    })
+}
+
 /// One request for the human gate a run (or a child) is suspended at, if it is suspended at one.
 fn gate_request(
     graph: &Value,
@@ -459,9 +471,10 @@ fn collect_requests(
     } else {
         format!("{run_id}:")
     };
+    let waits_on_agents = is_suspended(state) && !waits_on_a_call(channels);
     // A descendant's undecodable agent request is an unknown wait, not proof that no
     // approval is needed. Preserve the existing top-level legacy normalization contract.
-    if depth > 0 && is_suspended(state) {
+    if depth > 0 && waits_on_agents {
         for node in nodes {
             let Some(agent) = read_agent_carrier(node.get("metadata")) else {
                 continue;
@@ -485,8 +498,10 @@ fn collect_requests(
             }
         }
     }
-    if is_suspended(state) {
+    if waits_on_agents {
         requests.extend(agent_requests(nodes, channels, run_id, &prefix));
+    }
+    if is_suspended(state) {
         requests.extend(gate_request(
             graph,
             channels,
@@ -723,6 +738,11 @@ pub fn filing_plan(input: &FilingInput) -> FilingPlan {
             || (is_suspended(&input.state)
                 && waits_on_a_granted_call(&input.graph, subgraphs, &input.state))
     });
+    // The node that stopped on a call reads its channels again: it must not find an empty list there
+    // that it did not read the first time (ADR 0063).
+    let clear_approval_ids = clear_approval_ids
+        && (has_stashed_ids(&input.state)
+            || !channels_of(&input.state).is_some_and(waits_on_a_call));
     let refusal = if needs_approval_check(&input.state) {
         refusal_of(&input.graph, subgraphs, &input.state)
     } else {

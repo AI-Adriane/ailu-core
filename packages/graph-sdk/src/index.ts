@@ -31,14 +31,16 @@ export type { CompiledGraphParts, RunOptions, ApproveAndResumeOptions } from "./
 export {
   sleepUntil,
   waitForSignal,
+  recoveryNeedsReview,
   readSuspendMeta,
   readSignal,
   SLEEP_UNTIL_KEY,
   WAIT_FOR_SIGNAL_KEY,
   SUSPEND_META_KEY,
-  SIGNALS_KEY
+  SIGNALS_KEY,
+  RECOVERY_NEEDS_REVIEW
 } from "./durable.js";
-export type { SuspendMeta } from "./durable.js";
+export type { CallReference, RecoveryNeedsReview, SuspendMeta } from "./durable.js";
 
 export { readInjected, INJECTED_KEY } from "./send.js";
 

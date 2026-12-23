@@ -15,7 +15,7 @@
 
 use std::sync::Arc;
 
-use ailu_runtime_bridge::{BridgeResult, Entry, HostCallbacks};
+use ailu_runtime_bridge::{BridgeResult, Entry, HostCallbacks, HostNodeReply};
 use async_trait::async_trait;
 use serde_json::Value;
 
@@ -78,8 +78,58 @@ impl HostCallbacks for HostFns {
     }
 }
 
+// Only the Python adapter can return a typed interruption. Rust callers keep their text callback.
+pub(crate) type PythonNodeFn = Box<dyn Fn(String) -> BridgeResult<HostNodeReply> + Send + Sync>;
+
+#[derive(Default)]
+pub(crate) struct PythonHost {
+    pub on_node: Option<PythonNodeFn>,
+    pub callbacks: HostFns,
+}
+
+#[async_trait]
+impl HostCallbacks for PythonHost {
+    async fn on_node(&self, payload: Value) -> BridgeResult<String> {
+        match self.on_host_node(payload).await? {
+            HostNodeReply::Update(text) => Ok(text),
+            HostNodeReply::Interrupt(_) => Err("only a host node can interrupt the run".to_owned()),
+        }
+    }
+
+    async fn on_host_node(&self, payload: Value) -> BridgeResult<HostNodeReply> {
+        match &self.on_node {
+            Some(on_node) => on_node(payload.to_string()),
+            None => Err("no on_node function was given for a host node or host tool".to_owned()),
+        }
+    }
+
+    fn on_condition(&self, payload: Value) -> BridgeResult<bool> {
+        self.callbacks.on_condition(payload)
+    }
+
+    fn on_event(&self, payload_json: String) {
+        self.callbacks.on_event(payload_json);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.callbacks.is_cancelled()
+    }
+
+    async fn on_checkpoint(&self, checkpoint_json: String) -> BridgeResult<()> {
+        self.callbacks.on_checkpoint(checkpoint_json).await
+    }
+}
+
 /// Run one entry of the bridge over `spec_json` and return the `RunOutcome` JSON.
 pub fn run(spec_json: &str, host: HostFns, entry: Entry) -> Result<String, String> {
+    run_with_callbacks(spec_json, host, entry)
+}
+
+pub(crate) fn run_with_callbacks(
+    spec_json: &str,
+    host: impl HostCallbacks + 'static,
+    entry: Entry,
+) -> Result<String, String> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -173,6 +223,20 @@ mod tests {
 
         let result = outcome(&run(&spec(json!({})), HostFns::default(), Entry::Start).unwrap());
         assert_eq!(result["status"], json!("failed"));
+    }
+
+    #[test]
+    fn a_host_tool_cannot_interrupt_the_run() {
+        let host = PythonHost {
+            on_node: Some(Box::new(|_| Ok(HostNodeReply::Interrupt("{}".to_owned())))),
+            ..PythonHost::default()
+        };
+        let error = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(host.on_node(json!({ "kind": "tool" })))
+            .expect_err("a tool call is not a node");
+        assert!(error.contains("only a host node"), "{error}");
     }
 
     #[test]

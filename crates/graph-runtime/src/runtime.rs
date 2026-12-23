@@ -34,8 +34,16 @@ pub const SUBGRAPH_RUNS_KEY: &str = "__subgraphRuns";
 /// signal-wait metadata: `{ reason, wakeAt?, awaitingSignal? }`. `reason` is one of
 /// `"human-gate" | "interrupt" | "timer" | "signal"`. The control-plane scheduler
 /// reads `wakeAt` to know when to resume a timer; `awaitingSignal` names the signal a
-/// `resume_with_signal` must deliver. Cleared on resume.
+/// `resume_with_signal` must deliver. Cleared on resume. A [`RECOVERY_NEEDS_REVIEW`] wait
+/// keeps `{ reason, calls, injected?, approvalIds?, previous? }` instead: the state saved
+/// when a run is resumed, or cancelled before the node runs, still names its calls here.
 pub const SUSPEND_META_KEY: &str = "__suspend";
+
+/// The reason of a run stopped by a node that does not know whether a call it made took effect
+/// (ADR 0063). Under [`SUSPEND_META_KEY`], `calls` holds each [`CallReference`] to settle, own or
+/// from a child run; `injected`, `approvalIds` and `previous` hold what the resume puts back so the
+/// node reads what it read the first time.
+pub const RECOVERY_NEEDS_REVIEW: &str = "recovery_needs_review";
 
 /// Channel holding delivered external-signal payloads, keyed by signal name
 /// (`{ <signalName>: <payload> }`). A node that waited on a signal reads its payload
@@ -43,8 +51,9 @@ pub const SUSPEND_META_KEY: &str = "__suspend";
 pub const SIGNALS_KEY: &str = "__signals";
 
 /// Reserved channel exposing a [`GraphRuntime::send`]-injected input to a node handler
-/// for the current execution only (never persisted). The dynamic-message / map-reduce
-/// primitive: pre-queue inputs for a node, each execution consumes the next one.
+/// for the current execution only. It joins no channel, but a node that stops its run on a call
+/// keeps it in `__suspend.injected` (ADR 0063). The dynamic-message /
+/// map-reduce primitive: pre-queue inputs for a node, each execution consumes the next one.
 const INJECTED_KEY: &str = "__injected";
 
 /// Channel key holding the suspended child snapshots of subgraph nodes
@@ -674,6 +683,44 @@ fn clear_suspend_meta(channels: &mut BTreeMap<String, Value>) {
     channels.remove(SUSPEND_META_KEY);
 }
 
+/// The calls a run waits on a person to settle (ADR 0063); `None` when it waits on anything else.
+fn review_calls(channels: &BTreeMap<String, Value>) -> Option<Vec<Value>> {
+    let meta = channels.get(SUSPEND_META_KEY)?;
+    let calls = meta.get("calls")?.as_array().filter(|c| !c.is_empty())?;
+    (meta.get("reason")?.as_str()? == RECOVERY_NEEDS_REVIEW).then(|| calls.clone())
+}
+
+/// Name the `calls` a run waits on a person to settle (ADR 0063). `meta` is what its node read and
+/// must read again ([`enter_again`]); empty for a parent.
+fn name_calls(
+    channels: &mut BTreeMap<String, Value>,
+    calls: Vec<Value>,
+    mut meta: serde_json::Map<String, Value>,
+) {
+    meta.insert("reason".to_owned(), Value::from(RECOVERY_NEEDS_REVIEW));
+    meta.insert("calls".to_owned(), Value::Array(calls));
+    // A graph that declares this channel can read it, so its value is set aside too.
+    if let Some(previous) = channels.remove(SUSPEND_META_KEY) {
+        meta.insert("previous".to_owned(), previous);
+    }
+    channels.insert(SUSPEND_META_KEY.to_owned(), Value::Object(meta));
+}
+
+/// Undo [`name_calls`] for the node that enters again. Gives the queued input it had read, `None`
+/// inside if it had read nothing; `None` for a node that enters for the first time.
+fn enter_again(channels: &mut BTreeMap<String, Value>) -> Option<Option<Value>> {
+    review_calls(channels)?;
+    let mut meta = channels.remove(SUSPEND_META_KEY)?;
+    let meta = meta.as_object_mut()?;
+    if let Some(ids) = meta.remove("approvalIds") {
+        channels.insert(APPROVAL_IDS_CHANNEL.to_owned(), ids);
+    }
+    if let Some(previous) = meta.remove("previous") {
+        channels.insert(SUSPEND_META_KEY.to_owned(), previous);
+    }
+    Some(meta.remove("injected"))
+}
+
 /// Inject a delivered signal's payload under `__signals[name]`.
 fn set_signal_payload(channels: &mut BTreeMap<String, Value>, name: &str, payload: Value) {
     let mut map = match channels.get(SIGNALS_KEY) {
@@ -792,9 +839,10 @@ impl GraphRuntime {
 
     /// Queue an input for `node_id` in run `run_id` (the dynamic-message `send`). Each
     /// queued input is consumed, FIFO, by the node's next execution and exposed under the
-    /// reserved `__injected` channel (visible to the handler only, never persisted). The
-    /// primitive map-reduce / dynamic-dispatch seam: pre-queue N inputs for a worker node
-    /// (typically inside a cycle) and each pass processes the next one.
+    /// reserved `__injected` channel, visible to the handler only. It joins no channel, but a node
+    /// that stops its run on a call keeps it in `__suspend.injected` (ADR 0063).
+    /// The primitive map-reduce / dynamic-dispatch seam: pre-queue N inputs for a
+    /// worker node (typically inside a cycle) and each pass processes the next one.
     pub fn send(&self, run_id: &RunId, node_id: &NodeId, input: Value) {
         let key = format!("{}|{}", run_id.0, node_id.0);
         self.inbox
@@ -1020,8 +1068,11 @@ impl GraphRuntime {
         let advance = state.status == GraphStatus::Suspended
             && (is_gate || matches!(suspend_reason.as_deref(), Some("timer") | Some("signal")));
 
-        // The suspension is being resolved — drop its metadata before continuing.
-        clear_suspend_meta(&mut state.channels);
+        // The suspension is being resolved — drop its metadata before continuing. A node stopped on
+        // a call does so itself when it enters again: until then, the run still names the call.
+        if advance || review_calls(&state.channels).is_none() {
+            clear_suspend_meta(&mut state.channels);
+        }
 
         let next = if let Some(revision) = revision {
             let gate = &state.current_node_id;
@@ -1088,7 +1139,9 @@ impl GraphRuntime {
     }
 
     /// Patch a suspended run's channels and mark it runnable again — the seam a
-    /// control plane uses to inject a decision (e.g. an approval) before `resume`.
+    /// control plane uses to inject a decision (e.g. an approval) before `resume`. It advances the
+    /// state version, so after a [`RECOVERY_NEEDS_REVIEW`] stop the node would get another effect
+    /// key: resume that run without it (ADR 0063).
     pub fn update_state(
         &self,
         run_id: &RunId,
@@ -1251,7 +1304,10 @@ impl GraphRuntime {
             // safe, and why a hard abort is the embedder's problem, not the engine's.
             if self.is_cancelled() {
                 state.status = GraphStatus::Cancelled;
-                state.version += 1;
+                // A node stopped on a call has not run again: it keeps its effect key (ADR 0063).
+                if review_calls(&state.channels).is_none() {
+                    state.version += 1;
+                }
                 state.updated_at = self.now_string();
                 // Checkpoint FIRST, then emit — a consumer that reacts to the event must never
                 // observe it before the state it describes is durable.
@@ -1290,7 +1346,11 @@ impl GraphRuntime {
             .cloned()
             .ok_or_else(|| RuntimeError::NodeNotFound(node_id.0.clone()))?;
 
-        self.consume_step(&state.run_id, ctx.graph)?;
+        // A node that enters again for its call is the same step (ADR 0063).
+        let read_before = enter_again(&mut state.channels);
+        if read_before.is_none() {
+            self.consume_step(&state.run_id, ctx.graph)?;
+        }
 
         self.emit(RunEvent::NodeStarted {
             run_id: state.run_id.clone(),
@@ -1334,11 +1394,13 @@ impl GraphRuntime {
         // and expose it to the handler under the reserved `__injected` channel. Consumed
         // ONCE per execution and reused across retry attempts (a deliberate simplification
         // over the TS port, which re-consumes per attempt). The injected value is visible
-        // only to the handler — it is never persisted into the run's channels.
-        let injected = self.consume_injected_input(&state.run_id, &node_id);
+        // only to the handler. It joins the checkpoint only if the node stops its run on a call,
+        // in `__suspend.injected` (ADR 0063).
+        let injected =
+            read_before.unwrap_or_else(|| self.consume_injected_input(&state.run_id, &node_id));
 
         let mut attempt: u32 = 1;
-        let output = loop {
+        let mut output = loop {
             // Build the handler future, releasing the registry borrow before awaiting.
             let future = {
                 let handler = self
@@ -1418,8 +1480,27 @@ impl GraphRuntime {
             // No sleep between attempts (see backoff note above).
             attempt += 1;
         };
+        // ADR 0063: the node does not know whether a call it made took effect. It is not done, so
+        // nothing it returned is applied, and the version does not move: the resume enters it as
+        // the same occurrence, with the same channels, queued input and effect key.
+        if let Some(call) = output.take_review_call() {
+            let mut read = serde_json::Map::new();
+            if let Some(input) = injected {
+                read.insert("injected".to_owned(), input);
+            }
+            // Approvals already answered are no request of this wait, so a governed host clears
+            // the channel. The node read them, so they are set aside for its resume.
+            if let Some(Value::Array(ids)) = state.channels.get_mut(APPROVAL_IDS_CHANNEL) {
+                if !ids.is_empty() {
+                    read.insert("approvalIds".to_owned(), Value::Array(std::mem::take(ids)));
+                }
+            }
+            return self
+                .suspend_for_review(state, &node_id, vec![serde_json::json!(call)], read)
+                .await;
+        }
+
         // A node's update / interrupt patch never writes engine-owned channels.
-        let mut output = output;
         output.update = without_engine_owned(output.update);
         if let Some(interrupt) = output.interrupt.as_mut() {
             interrupt.patch = without_engine_owned(std::mem::take(&mut interrupt.patch));
@@ -1645,6 +1726,18 @@ impl GraphRuntime {
         Ok(persisted)
     }
 
+    /// Suspend until a person has settled `calls` ([`name_calls`]).
+    async fn suspend_for_review(
+        &self,
+        mut state: GraphState,
+        node_id: &NodeId,
+        calls: Vec<Value>,
+        meta: serde_json::Map<String, Value>,
+    ) -> Result<GraphState, RuntimeError> {
+        name_calls(&mut state.channels, calls, meta);
+        self.suspend(state, node_id, RECOVERY_NEEDS_REVIEW).await
+    }
+
     /// Run a `subgraph`-type node: resolve the registered child graph, map the
     /// parent's channels in, run the child to completion or suspension (sharing this
     /// runtime's registries / checkpointer / event bus), then map the child's
@@ -1711,6 +1804,9 @@ impl GraphRuntime {
         // resumable from exactly where they stopped.
         if child_state.status == GraphStatus::Cancelled {
             set_subgraph_state(&mut state.channels, &child_run_id, &child_state);
+            if let Some(calls) = review_calls(&child_state.channels) {
+                name_calls(&mut state.channels, calls, serde_json::Map::new());
+            }
             state.status = GraphStatus::Cancelled;
             state.version += 1;
             state.updated_at = self.now_string();
@@ -1732,6 +1828,13 @@ impl GraphRuntime {
             set_subgraph_state(&mut state.channels, &child_run_id, &child_state);
             state.version += 1;
             state.updated_at = self.now_string();
+            // ADR 0063: an uncertain call stops each parent for the same reason. Any other wait
+            // of the child still reads "human-gate" here.
+            if let Some(calls) = review_calls(&child_state.channels) {
+                return self
+                    .suspend_for_review(state, &node_id, calls, serde_json::Map::new())
+                    .await;
+            }
             return self.suspend(state, &node_id, "human-gate").await;
         }
 
@@ -1937,10 +2040,15 @@ impl GraphRuntime {
         // The items that finished on THIS entry: kept if the node does not complete now.
         let mut finished: Vec<usize> = Vec::new();
         let mut any_suspended = false;
+        // ADR 0063 — the calls to settle, over every item that still names one.
+        let mut to_review: Option<Vec<Value>> = None;
         // ADR 0044 — at least one fanned-out child stopped at a node boundary.
         let mut any_cancelled = false;
         for (index, result) in results {
             let child_run_id = &child_run_ids[index];
+            if let Some(calls) = result.as_ref().ok().and_then(|s| review_calls(&s.channels)) {
+                to_review.get_or_insert_default().extend(calls);
+            }
             let element = match result {
                 Ok(child_state) if child_state.status == GraphStatus::Suspended => {
                     any_suspended = true;
@@ -1996,6 +2104,9 @@ impl GraphRuntime {
         // ADR 0044: cancellation wins over suspension — a cancelled fan-out must not park the
         // parent on a gate that no longer has any reason to be decided.
         if any_cancelled {
+            if let Some(calls) = to_review {
+                name_calls(&mut state.channels, calls, serde_json::Map::new());
+            }
             state.status = GraphStatus::Cancelled;
             let state = self
                 .persist_boundary(state, false, |state| {
@@ -2015,6 +2126,13 @@ impl GraphRuntime {
             // the same child_run_ids from over_channel, re-attaches to whichever are still
             // suspended, and reuses the elements kept above for the ones that finished (ADR 0045
             // rev. 1 R4) — a finished item is never run again.
+            // ADR 0063: one uncertain item is enough to name the reason, whatever its siblings
+            // wait on.
+            if let Some(calls) = to_review {
+                return self
+                    .suspend_for_review(state, &node_id, calls, serde_json::Map::new())
+                    .await;
+            }
             return self.suspend(state, &node_id, "human-gate").await;
         }
 

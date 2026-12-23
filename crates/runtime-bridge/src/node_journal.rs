@@ -5,7 +5,8 @@
 //! never call it again. This module mirrors the host-tool journal ([`crate::tool_journal`]):
 //!
 //! - **Record**: every host-node execution appends `{ nodeId, inputHash, update | error }` to a
-//!   run-scoped log, in execution order.
+//!   run-scoped log, in execution order. A step unsure of a call (ADR 0063) appends
+//!   `{ nodeId, inputHash, needsReview, error }`.
 //! - **Replay**: a host node is NEVER called. Each execution is served by the first unconsumed
 //!   entry matching `(nodeId, inputHash)` — occurrence order for identical keys, so a node retried
 //!   after a recorded failure replays the failure, then the success. No match is a divergence
@@ -25,11 +26,21 @@
 
 use std::sync::Mutex;
 
+use ailu_graph_runtime::{CallReference, RECOVERY_NEEDS_REVIEW};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::tool_journal::hash_tool_input;
+
+/// What a host node that did not fail came to.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NodeAnswer {
+    /// Its channel update: the step is done.
+    Update(Value),
+    /// It does not know whether this call took effect: the run stops on it (ADR 0063).
+    NeedsReview(CallReference),
+}
 
 /// One recorded host-node execution.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -45,6 +56,54 @@ pub struct NodeResultWire {
     /// The host's error — present when the step failed (replayed as the same failure).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+impl NodeResultWire {
+    fn outcome(self) -> Result<Value, String> {
+        match self.error {
+            Some(error) => Err(error),
+            None => Ok(self.update.unwrap_or(Value::Null)),
+        }
+    }
+}
+
+/// Keep the public result literal intact. The journal adds an optional sibling to its fields.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RecordedNode {
+    #[serde(flatten)]
+    pub result: NodeResultWire,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    needs_review: Option<CallReference>,
+}
+
+impl RecordedNode {
+    pub fn new(node_id: &str, input_hash: String, outcome: &Result<NodeAnswer, String>) -> Self {
+        let (update, needs_review, error) = match outcome {
+            Ok(NodeAnswer::Update(update)) => (Some(update.clone()), None, None),
+            Ok(NodeAnswer::NeedsReview(call)) => {
+                let error = RECOVERY_NEEDS_REVIEW.to_owned();
+                (None, Some(call.clone()), Some(error))
+            }
+            Err(error) => (None, None, Some(error.clone())),
+        };
+        Self {
+            result: NodeResultWire {
+                node_id: node_id.to_owned(),
+                input_hash,
+                update,
+                error,
+            },
+            needs_review,
+        }
+    }
+
+    pub fn outcome(self) -> Result<NodeAnswer, String> {
+        match self.needs_review {
+            Some(call) => Ok(NodeAnswer::NeedsReview(call)),
+            None => self.result.outcome().map(NodeAnswer::Update),
+        }
+    }
 }
 
 /// sha256 (hex) of the channels a host node received.
@@ -71,15 +130,22 @@ pub enum NodeReplayOutcome {
 
 /// The replay-side log: recorded entries consumed once, matched by `(nodeId, inputHash)`.
 pub struct NodeReplayLog {
-    entries: Mutex<Vec<(NodeResultWire, bool)>>,
+    entries: Mutex<Vec<Option<RecordedNode>>>,
     /// The first divergence met, if any: the bridge refuses the replay with it once the run ends.
     divergence: Mutex<Option<String>>,
 }
 
 impl NodeReplayLog {
     pub fn new(entries: Vec<NodeResultWire>) -> Self {
+        Self::from_recording(entries.into_iter().map(|result| RecordedNode {
+            result,
+            needs_review: None,
+        }))
+    }
+
+    pub(crate) fn from_recording(entries: impl IntoIterator<Item = RecordedNode>) -> Self {
         Self {
-            entries: Mutex::new(entries.into_iter().map(|entry| (entry, false)).collect()),
+            entries: Mutex::new(entries.into_iter().map(Some).collect()),
             divergence: Mutex::new(None),
         }
     }
@@ -87,16 +153,24 @@ impl NodeReplayLog {
     /// Take the first unconsumed entry matching `(node_id, hash(channels))`. A miss is recorded
     /// as the replay's divergence.
     pub fn take_matching(&self, node_id: &str, channels: &Value) -> NodeReplayOutcome {
+        match self.take_recorded(node_id, channels) {
+            Ok(entry) => NodeReplayOutcome::Serve(entry.result.outcome()),
+            Err(message) => NodeReplayOutcome::Mismatch(message),
+        }
+    }
+
+    pub(crate) fn take_recorded(
+        &self,
+        node_id: &str,
+        channels: &Value,
+    ) -> Result<RecordedNode, String> {
         let input_hash = hash_node_input(channels);
         let mut entries = self.entries.lock().expect("node replay mutex poisoned");
-        for (entry, consumed) in entries.iter_mut() {
-            if !*consumed && entry.node_id == node_id && entry.input_hash == input_hash {
-                *consumed = true;
-                return NodeReplayOutcome::Serve(match (&entry.update, &entry.error) {
-                    (_, Some(error)) => Err(error.clone()),
-                    (Some(update), None) => Ok(update.clone()),
-                    (None, None) => Ok(Value::Null),
-                });
+        for slot in entries.iter_mut() {
+            if let Some(entry) = slot.take_if(|entry| {
+                entry.result.node_id == node_id && entry.result.input_hash == input_hash
+            }) {
+                return Ok(entry);
             }
         }
         let message = format!(
@@ -106,7 +180,7 @@ impl NodeReplayLog {
         if divergence.is_none() {
             *divergence = Some(message.clone());
         }
-        NodeReplayOutcome::Mismatch(message)
+        Err(message)
     }
 
     /// The first divergence this replay met, if any.

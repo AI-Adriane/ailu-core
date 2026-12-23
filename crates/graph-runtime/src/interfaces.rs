@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ailu_graph_core::{FailureCategory, GraphState, NodeId, RunId};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -22,6 +23,20 @@ use crate::types::{Checkpoint, CheckpointId, RunEvent};
 pub struct Interrupt {
     pub reason: String,
     pub patch: BTreeMap<String, Value>,
+}
+
+/// The external call a suspended run waits on a person for (ADR 0063). `occurrence` is the run's
+/// state version when the node was entered, so two passes of a loop differ. `call_number` is the
+/// host's own number for the call within that execution, so two calls of one node differ.
+/// `effect_key` is the key the host was given, kept as it was given.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallReference {
+    pub run_id: RunId,
+    pub node_id: NodeId,
+    pub occurrence: u64,
+    pub call_number: u64,
+    pub effect_key: String,
 }
 
 /// What a node returns: a partial channel update, optionally overriding routing,
@@ -76,6 +91,24 @@ impl NodeOutput {
             }),
             ..NodeOutput::default()
         }
+    }
+
+    /// An output that stops the run until a person has settled `call` (ADR 0063).
+    pub fn needs_review(call: CallReference) -> Self {
+        Self::interrupt(
+            crate::RECOVERY_NEEDS_REVIEW,
+            BTreeMap::from([(crate::SUSPEND_META_KEY.to_owned(), serde_json::json!(call))]),
+        )
+    }
+
+    /// The reason alone is a regular interrupt. Only the interrupt patch can carry a call.
+    pub(crate) fn take_review_call(&mut self) -> Option<CallReference> {
+        let interrupt = self.interrupt.as_mut()?;
+        if interrupt.reason != crate::RECOVERY_NEEDS_REVIEW {
+            return None;
+        }
+        let call = interrupt.patch.remove(crate::SUSPEND_META_KEY)?;
+        serde_json::from_value(call).ok()
     }
 
     /// An output signalling that this attempt failed with `reason`. Its update is

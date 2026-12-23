@@ -1,6 +1,7 @@
 import type { GraphState } from "@ailu-ai/graph-core";
 import type { RunEvent } from "@ailu-ai/graph-runtime";
 
+import type { CallReference } from "./durable.js";
 import { engineExplainRun } from "./rust-engine.js";
 
 /**
@@ -21,6 +22,8 @@ export type RunExplanation = {
     node: string;
     awaitingSignal?: string;
     wakeAt?: string;
+    /** The calls a person must settle first (ADR 0063). */
+    calls?: CallReference[];
     /** The concrete next action to resume. */
     nextAction: string;
   };

@@ -74,6 +74,46 @@ With `AILU_LLM_RECORD=1`, the engine records what each bound step returned. A re
 record and never calls the step again, so replaying a run never sends the message twice (see
 [Governance](./governance.md#replay-a-run)).
 
+## Stop on a call you are not sure of
+
+Your worker can die after a step has sent a message and before it has noted the answer. When you
+resume the run, the step runs again with the same `effectKey` and finds a call that started under
+that key, with no result. It cannot know whether the message left. Return `recoveryNeedsReview` and
+let a person decide:
+
+```ts
+const send: HostNodeBinding["execute"] = async ({ channels, effectKey }) => {
+  const known = await db.sends.find(effectKey);
+  if (known?.receipt !== undefined) return { receipt: known.receipt };
+  // Started, never finished: the message may have left.
+  if (known !== undefined) return recoveryNeedsReview({ callNumber: 1 });
+
+  await db.sends.insert({ effectKey });
+  const receipt = await postMessage(channels.message);
+  await db.sends.update(effectKey, { receipt });
+  return { receipt };
+};
+```
+
+The run suspends with the reason `recovery_needs_review`, and the step is not done: no update
+applies, no edge is followed, no retry is spent. `readSuspendMeta(state).calls` lists the calls to
+settle, each with its `runId`, `nodeId`, `occurrence`, `callNumber` and `effectKey`. You choose
+`callNumber`, a whole number, to tell the calls of one step apart. `occurrence` tells apart the
+passes of a loop.
+
+The engine never resumes such a run by itself. Once a person has checked, write the receipt under
+the `effectKey`, or delete the entry if the message never left. Then resume the run: the step runs
+again with the same channels and the same `effectKey`, and finds what you recorded. The state
+saved when a run is resumed, or cancelled before the step runs, still lists the call.
+
+If you drive the engine from Rust, do not pass the decision through `update_state` before `resume`:
+it advances the state version, so the step gets another effect key. The TypeScript and Python
+resumes do not use it.
+
+If the step runs in a subgraph, every parent run suspends for the same reason and lists the same
+calls. A step in a parallel branch (`fanOut`) cannot suspend a run: returning
+`recoveryNeedsReview` there fails the run.
+
 ## Wait for an external event
 
 A node can suspend the run until your system delivers a named signal: a payment webhook, a
@@ -93,7 +133,8 @@ running: your scheduler (a cron job, a delayed queue message) calls `resume` at 
 ```
 
 `readSuspendMeta(state)` tells you why a run is suspended: `human-gate`, `interrupt` (a tool
-approval), `timer` or `signal`, with `wakeAt` or `awaitingSignal`.
+approval), `timer` or `signal`, with `wakeAt` or `awaitingSignal`, or `recovery_needs_review` with
+[`calls`](#stop-on-a-call-you-are-not-sure-of).
 
 ## Cancel a run
 

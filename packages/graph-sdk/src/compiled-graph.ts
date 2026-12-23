@@ -25,6 +25,7 @@ import {
   type RustMapAgentConfig
 } from "./agent-node.js";
 import type { RustComponentConfig } from "./components.js";
+import { ReviewRequest } from "./durable.js";
 import {
   rustEngineAvailable,
   tryCreateRustRunner,
@@ -737,11 +738,15 @@ const messageDeltas = (message: unknown, nodeId: NodeId): StreamEvent[] => {
  * applies. A plain object is the update directly. A routing {@link Command}
  * (`{ goto, update? }`) contributes only its `update` map: the engine routes by the
  * graph's edges, so an in-handler `goto` is ignored (use a conditional edge). `null` /
- * primitives yield an empty update, matching Rust's tolerant `parse_update`.
+ * primitives yield an empty update, matching Rust's tolerant `parse_update`. An interruption
+ * ({@link ReviewRequest}) passes through as it is.
  */
 const toUpdateObject = (value: unknown): Record<string, unknown> => {
   if (value === null || typeof value !== "object") {
     return {};
+  }
+  if (value instanceof ReviewRequest) {
+    return value;
   }
   const maybeCommand = value as { goto?: unknown; update?: unknown };
   if (maybeCommand.goto !== undefined) {

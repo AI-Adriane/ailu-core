@@ -221,6 +221,33 @@ done = runner.signal(paused["state"], "paid", {"amount": 42})
 
 `runner.resume(state)` (or `resume_catalog_graph`) continues a timer past its step.
 
+### Stop on a call you are not sure of
+
+A step that runs again and finds a call it started, with no result, returns
+`ailu.recovery_needs_review`. The run suspends and the step is not done:
+
+```python
+def send(node: ailu.HostNodeInput):
+    known = db.find_send(node.effect_key)
+    if known and known.receipt:
+        return {"receipt": known.receipt}
+    if known:  # started, never finished: the message may have left
+        return ailu.recovery_needs_review(call_number=1)
+    db.start_send(node.effect_key)
+    receipt = post_message(node.channels["message"])
+    db.finish_send(node.effect_key, receipt)
+    return {"receipt": receipt}
+
+stopped = runner.resume(state)
+ailu.read_suspend_meta(stopped["state"])["calls"]
+# [{"runId": ..., "nodeId": "send", "occurrence": 0, "callNumber": 1, "effectKey": ...}]
+```
+
+Once a person has checked, write the receipt under the effect key, or delete the entry if the
+message never left. Then resume the run: the step runs again with the same channels and the same
+key. The rules are those of the
+[TypeScript `recoveryNeedsReview`](./long-running.md#stop-on-a-call-you-are-not-sure-of).
+
 ### Stream tokens
 
 `run_catalog_graph(..., stream_tokens=True)` (or `runner.run(stream_tokens=True)`) sends each

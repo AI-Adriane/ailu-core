@@ -21,12 +21,12 @@
 //!
 //! The JS seam callbacks are **async**: `on_node` and `on_condition` return a
 //! `Promise`, and Rust *awaits* it. `ThreadsafeFunction::call_async` (napi 3 takes the
-//! `Return = Promise<String>` from the TSFN generics, not a turbofish) resolves the
+//! `Return = Promise<_>` from the TSFN generics, not a turbofish) resolves the
 //! synchronously-returned promise object, and a further `.await` drives that promise to
 //! its JS-resolved value (napi's `Promise<T>` implements both `FromNapiValue` and
-//! `Future`). So `on_node` resolves to a JSON string and
-//! `on_condition` to a boolean-ish JSON string, each *after* any JS `await` inside
-//! the callback. `on_event` stays fire-and-forget (no return awaited).
+//! `Future`). So `on_node` resolves to a JSON string, or to a [`HostNodeInterrupt`] when a
+//! host node stops the run, and `on_condition` to a boolean-ish JSON string, each *after*
+//! any JS `await` inside the callback. `on_event` stays fire-and-forget (no return awaited).
 
 #![deny(clippy::all)]
 
@@ -34,9 +34,9 @@ use std::sync::Arc;
 
 use ailu_graph_ailu::compile_graph_yaml;
 use ailu_graph_core::{validate_graph, GraphDefinition};
-use ailu_runtime_bridge::{BridgeResult, Entry, HostCallbacks};
+use ailu_runtime_bridge::{BridgeResult, Entry, HostCallbacks, HostNodeReply};
 use async_trait::async_trait;
-use napi::bindgen_prelude::Promise;
+use napi::bindgen_prelude::{Either, Promise};
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi::Status;
 use napi_derive::napi;
@@ -50,15 +50,28 @@ use serde_json::Value;
 /// `CalleeHandled = false` const-generic (the 5th type param): JS receives
 /// `(payloadString)` with no leading error argument, `.call(...)` takes a bare
 /// `String` (not a `Result`), and a JS throw surfaces as a fatal napi exception.
-/// `Return = Promise<String>` is what the async seams (`on_node`/`on_condition`)
-/// await; `on_event` is fire-and-forget and never awaits it. `CallJsBackArgs`
+/// `Return = Promise<String>` is what the async seams that only answer text
+/// (`on_condition`, the optional callbacks) await; `on_node` is a [`NodeCallback`].
+/// `on_event` is fire-and-forget and never awaits it. `CallJsBackArgs`
 /// stays the default `T` (`String`) so the napi-generated marshalling passes the
 /// payload as a single JS string argument.
 type StringCallback = ThreadsafeFunction<String, Promise<String>, String, Status, false>;
 
+/// What `on_node` resolves to when a host node interrupts the run (ADR 0063): the interruption as
+/// JSON text, which the bridge checks. An object, never text: no update can be read as one, and an
+/// engine that does not know it fails the node instead of finishing it.
+#[napi(object)]
+pub struct HostNodeInterrupt {
+    pub interrupt: String,
+}
+
+/// The `on_node` seam: a [`StringCallback`] that may also resolve to an interruption.
+type NodeCallback =
+    ThreadsafeFunction<String, Promise<Either<String, HostNodeInterrupt>>, String, Status, false>;
+
 #[derive(Clone)]
 struct NapiCallbacks {
-    on_node: Arc<StringCallback>,
+    on_node: Arc<NodeCallback>,
     on_condition: Arc<StringCallback>,
     on_event: Arc<StringCallback>,
     /// Cooperative cancellation (ADR 0044). OPTIONAL: a JS caller built against the previous
@@ -74,7 +87,7 @@ struct NapiCallbacks {
 
 impl NapiCallbacks {
     fn new(
-        on_node: StringCallback,
+        on_node: NodeCallback,
         on_condition: StringCallback,
         on_event: StringCallback,
         is_cancelled: Option<StringCallback>,
@@ -94,7 +107,22 @@ impl NapiCallbacks {
 #[async_trait]
 impl HostCallbacks for NapiCallbacks {
     async fn on_node(&self, payload: Value) -> BridgeResult<String> {
-        call_js_string(&self.on_node, payload).await
+        match self.on_host_node(payload).await? {
+            HostNodeReply::Update(text) => Ok(text),
+            HostNodeReply::Interrupt(_) => Err("only a host node can interrupt the run".to_owned()),
+        }
+    }
+
+    async fn on_host_node(&self, payload: Value) -> BridgeResult<HostNodeReply> {
+        let promise = self
+            .on_node
+            .call_async(payload.to_string())
+            .await
+            .map_err(|error| error.to_string())?;
+        match promise.await.map_err(|error| error.to_string())? {
+            Either::A(update) => Ok(HostNodeReply::Update(update)),
+            Either::B(reply) => Ok(HostNodeReply::Interrupt(reply.interrupt)),
+        }
     }
 
     fn on_condition(&self, payload: Value) -> BridgeResult<bool> {
@@ -316,7 +344,8 @@ pub fn engine_cosine_similarity(a_json: String, b_json: String) -> napi::Result<
 /// `spec_json` is an [`ailu_runtime_bridge::spec::EngineSpec`]: the graph, the run id, optional
 /// initial channel data, the agent configs, and the ids/names whose handlers live
 /// in JS. The three callbacks bridge back to JS:
-/// - `on_node(payloadJson) -> Promise<updateJson>` for JS node handlers and JS tools,
+/// - `on_node(payloadJson) -> Promise<updateJson>` for JS node handlers and JS tools; a node
+///   handler may resolve to a [`HostNodeInterrupt`] instead (ADR 0063),
 /// - `on_condition(payloadJson) -> Promise<"true"|"false">` for named conditions,
 /// - `on_event(payloadJson)` (fire-and-forget) for run-lifecycle events,
 /// - `is_cancelled()` (OPTIONAL, ADR 0044) polled at every node boundary — `"true"` stops the
@@ -334,7 +363,7 @@ pub fn engine_cosine_similarity(a_json: String, b_json: String) -> napi::Result<
 )]
 pub async fn engine_run(
     spec_json: String,
-    on_node: StringCallback,
+    on_node: NodeCallback,
     on_condition: StringCallback,
     on_event: StringCallback,
     is_cancelled: Option<StringCallback>,
@@ -360,7 +389,7 @@ pub async fn engine_run(
 )]
 pub async fn engine_resume(
     spec_json: String,
-    on_node: StringCallback,
+    on_node: NodeCallback,
     on_condition: StringCallback,
     on_event: StringCallback,
     is_cancelled: Option<StringCallback>,
@@ -385,7 +414,7 @@ pub async fn engine_resume(
 )]
 pub async fn engine_run_protected(
     spec_json: String,
-    on_node: StringCallback,
+    on_node: NodeCallback,
     on_condition: StringCallback,
     on_event: StringCallback,
     on_transition: StringCallback,
@@ -403,7 +432,7 @@ pub async fn engine_run_protected(
 )]
 pub async fn engine_resume_protected(
     spec_json: String,
-    on_node: StringCallback,
+    on_node: NodeCallback,
     on_condition: StringCallback,
     on_event: StringCallback,
     on_transition: StringCallback,
@@ -431,7 +460,7 @@ async fn protected_outcome(spec_json: String, callbacks: NapiCallbacks, entry: E
 )]
 pub async fn engine_approve_and_resume(
     spec_json: String,
-    on_node: StringCallback,
+    on_node: NodeCallback,
     on_condition: StringCallback,
     on_event: StringCallback,
     is_cancelled: Option<StringCallback>,
@@ -465,7 +494,7 @@ pub async fn engine_signal(
     spec_json: String,
     signal_name: String,
     payload_json: String,
-    on_node: StringCallback,
+    on_node: NodeCallback,
     on_condition: StringCallback,
     on_event: StringCallback,
     is_cancelled: Option<StringCallback>,
@@ -504,7 +533,7 @@ pub async fn engine_signal(
 pub async fn engine_replay(
     spec_json: String,
     checkpoint_id: String,
-    on_node: StringCallback,
+    on_node: NodeCallback,
     on_condition: StringCallback,
     on_event: StringCallback,
 ) -> napi::Result<String> {

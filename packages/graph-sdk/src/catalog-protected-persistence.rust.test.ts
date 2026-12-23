@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import { describe, expect, expectTypeOf, it, vi } from "vitest";
 
 import {
+  recoveryNeedsReview,
   replayCatalogGraph,
   resumeCatalogGraph,
   RunAuthorityLostError,
@@ -16,6 +17,7 @@ import {
   type Checkpointer,
   type FencedCheckpointer,
   type GraphDefinition,
+  type HostNodeBinding,
   type NativePersistence,
   type NativeTransition as Proposal,
   type RequestApprovalParams,
@@ -416,6 +418,34 @@ describe("native protected persistence (ADR 0061)", () => {
         wait.release();
         await invocation.catch(() => undefined);
       }
+    }
+  );
+
+  it.each(["perNode", "entryAndOutcome"] as const)(
+    "commits a call that needs a review as one transition, and resumes the same call (%s)",
+    async (checkpoints) => {
+      const store = host();
+      const execute = vi.fn<HostNodeBinding["execute"]>(async () => ({}));
+      execute.mockResolvedValueOnce(recoveryNeedsReview({ callNumber: 1 }));
+      const nodes = [{ id: "send", execute }];
+      const stopped = await runCatalogGraph(flow("send"), {
+        ...store.options(undefined, checkpoints),
+        nodes
+      });
+      const last = store.records.at(-1);
+      expect(last?.receipt.checkpoint.graphState).toEqual(stopped.state);
+      expect(last?.gates).toEqual([]);
+      expect(closing(store.records.flatMap(({ events }) => events))).toMatchObject([
+        { type: "run_suspended", runId: root, nodeId: "send", reason: "recovery_needs_review" }
+      ]);
+
+      const done = await resumeCatalogGraph(flow("send"), stopped.state, {
+        ...store.options(undefined, checkpoints),
+        approvalEngine: store.reader,
+        nodes
+      });
+      expect(done.status).toBe("completed");
+      expect(execute.mock.calls[1]).toEqual(execute.mock.calls[0]);
     }
   );
 
