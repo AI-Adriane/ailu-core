@@ -327,7 +327,11 @@ impl ReActAgent {
             .input_blocks_channel
             .as_deref()
             .and_then(|channel| channels.get(channel))
-            .and_then(|value| serde_json::from_value::<Vec<ContentBlock>>(value.clone()).ok());
+            .map(|value| serde_json::from_value(value.clone()))
+            .transpose()
+            .map_err(|_| {
+                LlmError::MediaResolution("invalid input blocks in the media channel".to_owned())
+            })?;
 
         // `Value`'s Display is compact JSON — same output as `serde_json::to_string`. The
         // full state is injected; a `ContextBudgetMiddleware` (ADR 0025 phase 3d, installed
@@ -1012,6 +1016,28 @@ mod tests {
         assert_eq!(
             visible_seed_state(visible, json!("Shorten it")).await,
             json!({ "question": "Draft a quote", "humanFeedback": "Shorten it" })
+        );
+    }
+
+    #[tokio::test]
+    async fn vision_guard_rejects_malformed_blocks_before_sending_text() {
+        let gateway = Arc::new(CapturingGateway {
+            last: Mutex::new(None),
+        });
+        let agent = ReActAgent::new("a", "", gateway.clone()).with_input_blocks_channel("media");
+        let channels = BTreeMap::from([(
+            "media".to_owned(),
+            json!([
+                { "type": "text", "text": "read the image" },
+                { "type": "image", "source": { "kind": "unknown" } }
+            ]),
+        )]);
+        let result = agent
+            .run(&Value::Null, &channels, &HashSet::new(), None)
+            .await;
+        assert!(gateway.last.lock().unwrap().is_none());
+        assert!(
+            matches!(result, Err(LlmError::MediaResolution(reason)) if reason.contains("invalid input blocks"))
         );
     }
 

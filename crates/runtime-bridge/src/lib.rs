@@ -2162,7 +2162,27 @@ pub async fn llm_complete_json(
     provider_keys_json: &str,
 ) -> BridgeResult<String> {
     let request: ailu_llm_gateway::LlmRequest =
-        json_input::parse_struct("LLM request", request_json)?;
+        json_input::parse_struct("LLM request", request_json).map_err(|error| {
+            // Only inspect rejected input. Keep the same media error as the graph without
+            // echoing a source, prompt or key in serde's diagnostic.
+            use serde::Deserialize;
+            let input = serde_json::from_str::<Value>(request_json).unwrap_or_default();
+            if input["messages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|message| message.get("contentBlocks"))
+                .any(|blocks| {
+                    !blocks.is_null()
+                        && Vec::<ailu_llm_gateway::ContentBlock>::deserialize(blocks).is_err()
+                })
+            {
+                LlmError::MediaResolution("invalid input blocks in the message".to_owned())
+                    .to_string()
+            } else {
+                error
+            }
+        })?;
     let keys: BTreeMap<String, String> = json_input::parse("provider keys", provider_keys_json)?;
     let model = if request.model.is_empty() {
         None
@@ -6636,6 +6656,42 @@ mod tests {
             spec.extend(extra);
         }
         spec.to_string()
+    }
+
+    #[tokio::test]
+    async fn vision_guard_checkpoints_a_refusal_and_resumes_after_the_agent() {
+        let host = CheckpointHost::new(false);
+        let mut spec: Value = serde_json::from_str(&two_step_host_spec_json(
+            "vision",
+            json!({
+                "hostCheckpointer": true, "hostNodeIds": ["second"],
+                "agents": {"first": {"provider": "mock", "inputBlocksChannel": "media"}},
+                "initialData": {"media": [{"type": "image", "source": {"kind": "unknown"}}]}
+            }),
+        ))
+        .unwrap();
+        spec["graph"]["nodes"][0]["type"] = json!("agent");
+        run(spec.to_string(), host.clone(), Entry::Start)
+            .await
+            .unwrap();
+        let state = host
+            .kept
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|cp| &cp["graphState"])
+            .find(|state| state["currentNodeId"] == "second" && state["status"] == "running")
+            .cloned()
+            .expect("checkpoint after the agent");
+        let error = state["channels"]["agentResult"]["error"].clone();
+        assert!(error.as_str().unwrap().contains("invalid input blocks"));
+        spec["state"] = state;
+        let resumed: Value =
+            serde_json::from_str(&run(spec.to_string(), host, Entry::Resume).await.unwrap())
+                .unwrap();
+        assert_eq!(resumed["status"], "completed");
+        assert_eq!(resumed["state"]["channels"]["agentResult"]["error"], error);
+        assert_eq!(resumed["state"]["channels"]["receipt"], "r-1");
     }
 
     #[tokio::test]

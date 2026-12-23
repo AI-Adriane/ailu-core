@@ -7,7 +7,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use crate::error::LlmError;
-use crate::media_resolver::{resolve_request_media, MediaResolver};
+use crate::media_resolver::{prepare_request_media, MediaResolver};
 use crate::types::{LlmProvider, LlmRequest, LlmResponse};
 
 /// Observational sink for per-token deltas during [`LlmProviderAdapter::stream`] /
@@ -70,8 +70,7 @@ pub trait LlmGateway: Send + Sync {
 pub struct DefaultLlmGateway {
     adapters: HashMap<LlmProvider, Box<dyn LlmProviderAdapter>>,
     /// ADR 0030 9c: resolves multimodal `Artifact` references to inline bytes at the boundary,
-    /// before the adapter runs. `None` → no resolution (artifact refs reach adapters as-is and
-    /// are skipped there; base64/url already work).
+    /// before the adapter runs. Without one only URLs and bounded inline media can pass.
     media_resolver: Option<Arc<dyn MediaResolver>>,
 }
 
@@ -96,9 +95,7 @@ impl LlmGateway for DefaultLlmGateway {
     async fn complete(&self, mut request: LlmRequest) -> Result<LlmResponse, LlmError> {
         // ADR 0030 9c: resolve any Artifact media references to inline bytes before dispatch,
         // so the adapter only ever sees base64/url (and oversized inline media is rejected).
-        if let Some(resolver) = &self.media_resolver {
-            resolve_request_media(&mut request, resolver.as_ref()).await?;
-        }
+        prepare_request_media(&mut request, self.media_resolver.as_deref()).await?;
         let adapter = self
             .adapters
             .get(&request.provider)
@@ -112,9 +109,7 @@ impl LlmGateway for DefaultLlmGateway {
         on_delta: &TokenSink<'_>,
     ) -> Result<LlmResponse, LlmError> {
         // ADR 0030 9c: resolve Artifact media before dispatch, exactly like `complete`.
-        if let Some(resolver) = &self.media_resolver {
-            resolve_request_media(&mut request, resolver.as_ref()).await?;
-        }
+        prepare_request_media(&mut request, self.media_resolver.as_deref()).await?;
         let adapter = self
             .adapters
             .get(&request.provider)

@@ -30,6 +30,14 @@ pub async fn resolve_request_media(
     request: &mut LlmRequest,
     resolver: &dyn MediaResolver,
 ) -> Result<(), LlmError> {
+    prepare_request_media(request, Some(resolver)).await
+}
+
+// Standalone calls have no artifact store. They still need the same dispatch checks.
+pub(crate) async fn prepare_request_media(
+    request: &mut LlmRequest,
+    resolver: Option<&dyn MediaResolver>,
+) -> Result<(), LlmError> {
     for message in request.messages.iter_mut() {
         let Some(blocks) = message.content_blocks.as_mut() else {
             continue;
@@ -41,16 +49,27 @@ pub async fn resolve_request_media(
                 | ContentBlock::File { source } => source,
                 ContentBlock::Text { .. } => continue,
             };
-            let resolved = resolver.resolve(source).await?;
-            if let MediaSource::Base64 { data, .. } = &resolved {
-                if data.len() > MAX_INLINE_MEDIA_BASE64_LEN {
+            let resolved = match resolver {
+                Some(resolver) => Some(resolver.resolve(source).await?),
+                None => None,
+            };
+            match resolved.as_ref().unwrap_or(source) {
+                MediaSource::Artifact { .. } => {
+                    return Err(LlmError::MediaResolution(
+                        "artifact reference not found: no resolved media".to_owned(),
+                    ));
+                }
+                MediaSource::Base64 { data, .. } if data.len() > MAX_INLINE_MEDIA_BASE64_LEN => {
                     return Err(LlmError::MediaResolution(format!(
                         "inline media exceeds the {MAX_INLINE_MEDIA_BASE64_LEN}-byte cap; \
                          reference it from the artifact store instead"
                     )));
                 }
+                _ => {}
             }
-            *source = resolved;
+            if let Some(resolved) = resolved {
+                *source = resolved;
+            }
         }
     }
     Ok(())
