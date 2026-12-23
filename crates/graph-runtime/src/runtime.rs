@@ -766,8 +766,7 @@ pub struct GraphRuntime {
     /// original run's timestamps. The only non-determinism source — ids are seq-based.
     clock: Arc<dyn Clock>,
     steps: Mutex<HashMap<String, u64>>,
-    /// Each run and the children it entered, both ways, when a host keeps the checkpoints: what
-    /// [`Self::forget`] forgets together.
+    /// Each run and the children it entered, both ways: what [`Self::forget`] forgets together.
     links: Mutex<HashMap<RunId, HashSet<RunId>>>,
     /// Cooperative cancellation (ADR 0044). `None` — the default — means no embedder asked
     /// for cancellation, so the loop behaves exactly as before.
@@ -2113,11 +2112,9 @@ impl GraphRuntime {
         child: &RunId,
         graph: &GraphDefinition,
     ) -> Result<bool, RuntimeError> {
-        if self.checkpoint_sink.is_some() {
+        for (run, linked) in [(&parent.run_id, child), (child, &parent.run_id)] {
             let mut links = self.links.lock().expect("links mutex poisoned");
-            for (run, linked) in [(&parent.run_id, child), (child, &parent.run_id)] {
-                links.entry(run.clone()).or_default().insert(linked.clone());
-            }
+            links.entry(run.clone()).or_default().insert(linked.clone());
         }
         if self.transitions.is_none() && self.checkpointer.load(child).is_some() {
             return Ok(true);
