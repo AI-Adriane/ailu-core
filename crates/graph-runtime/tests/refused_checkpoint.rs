@@ -343,7 +343,7 @@ impl Case {
             .as_ref()
             .and_then(|last| last.graph_state.channels.get("passes")?.as_u64());
         // Each kept pass read one input.
-        for input in &self.inputs[passes.unwrap_or(0) as usize..] {
+        for input in self.inputs.iter().skip(passes.unwrap_or(0) as usize) {
             runtime.send(&RunId::from(RUN), &NodeId::from("tally"), json!(input));
         }
         if let Some(last) = last {
