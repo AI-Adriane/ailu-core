@@ -51,8 +51,9 @@ pub const RECOVERY_NEEDS_REVIEW: &str = "recovery_needs_review";
 pub const SIGNALS_KEY: &str = "__signals";
 
 /// Reserved channel exposing a [`GraphRuntime::send`]-injected input to a node handler
-/// for the current execution only (never persisted). The dynamic-message / map-reduce
-/// primitive: pre-queue inputs for a node, each execution consumes the next one.
+/// for the current execution only. It joins no channel, but a node that stops its run on a call
+/// keeps it in `__suspend.injected` until it has a result (ADR 0063). The dynamic-message /
+/// map-reduce primitive: pre-queue inputs for a node, each execution consumes the next one.
 const INJECTED_KEY: &str = "__injected";
 
 /// Channel key holding the suspended child snapshots of subgraph nodes
@@ -685,10 +686,8 @@ fn clear_suspend_meta(channels: &mut BTreeMap<String, Value>) {
 /// The calls a run waits on a person to settle (ADR 0063); `None` when it waits on anything else.
 fn review_calls(channels: &BTreeMap<String, Value>) -> Option<Vec<Value>> {
     let meta = channels.get(SUSPEND_META_KEY)?;
-    (meta.get("reason")?.as_str()? == RECOVERY_NEEDS_REVIEW).then(|| {
-        let calls = meta.get("calls").and_then(Value::as_array);
-        calls.cloned().unwrap_or_default()
-    })
+    let calls = meta.get("calls")?.as_array()?;
+    (meta.get("reason")?.as_str()? == RECOVERY_NEEDS_REVIEW).then(|| calls.clone())
 }
 
 /// Name the `calls` a run waits on a person to settle (ADR 0063). `meta` is what its node read and
@@ -840,9 +839,10 @@ impl GraphRuntime {
 
     /// Queue an input for `node_id` in run `run_id` (the dynamic-message `send`). Each
     /// queued input is consumed, FIFO, by the node's next execution and exposed under the
-    /// reserved `__injected` channel (visible to the handler only, never persisted). The
-    /// primitive map-reduce / dynamic-dispatch seam: pre-queue N inputs for a worker node
-    /// (typically inside a cycle) and each pass processes the next one.
+    /// reserved `__injected` channel, visible to the handler only. It joins no channel, but a node
+    /// that stops its run on a call keeps it in `__suspend.injected` until it has a result
+    /// (ADR 0063). The primitive map-reduce / dynamic-dispatch seam: pre-queue N inputs for a
+    /// worker node (typically inside a cycle) and each pass processes the next one.
     pub fn send(&self, run_id: &RunId, node_id: &NodeId, input: Value) {
         let key = format!("{}|{}", run_id.0, node_id.0);
         self.inbox
@@ -1394,7 +1394,8 @@ impl GraphRuntime {
         // and expose it to the handler under the reserved `__injected` channel. Consumed
         // ONCE per execution and reused across retry attempts (a deliberate simplification
         // over the TS port, which re-consumes per attempt). The injected value is visible
-        // only to the handler — it is never persisted into the run's channels.
+        // only to the handler. It joins the checkpoint only if the node stops its run on a call,
+        // in `__suspend.injected` until the node has a result (ADR 0063).
         let injected =
             read_before.unwrap_or_else(|| self.consume_injected_input(&state.run_id, &node_id));
 
@@ -1737,31 +1738,6 @@ impl GraphRuntime {
         self.suspend(state, node_id, RECOVERY_NEEDS_REVIEW).await
     }
 
-    /// The state of a child whose checkpoint was refused while it names a call to settle, as if it
-    /// had been kept: the next checkpoint of the parent holds it (ADR 0063 D4). Any other error
-    /// stays one.
-    fn keep_named_calls(
-        &self,
-        child: &RunId,
-        result: Result<GraphState, RuntimeError>,
-    ) -> Result<GraphState, RuntimeError> {
-        result.or_else(|error| {
-            let RuntimeError::CheckpointSaveFailed(refused, _) = &error else {
-                return Err(error);
-            };
-            // The error can come from a run below the child: only its own checkpoint counts.
-            let last = self.checkpointer.load(child);
-            let last = last.filter(|last| {
-                last.id.0 == *refused && review_calls(&last.graph_state.channels).is_some()
-            });
-            let mut state = last.ok_or(error)?.graph_state;
-            if state.status == GraphStatus::Running {
-                state.status = GraphStatus::Suspended;
-            }
-            Ok(state)
-        })
-    }
-
     /// Run a `subgraph`-type node: resolve the registered child graph, map the
     /// parent's channels in, run the child to completion or suspension (sharing this
     /// runtime's registries / checkpointer / event bus), then map the child's
@@ -1809,11 +1785,10 @@ impl GraphRuntime {
         // The recursive child run is boxed to break the async-recursion cycle
         // (execute_node → execute_subgraph → start/resume → run_loop → execute_node).
         let child_state = if resume_child {
-            Box::pin(self.resume_with_ctx(&child_run_id, child_ctx, None)).await
+            Box::pin(self.resume_with_ctx(&child_run_id, child_ctx, None)).await?
         } else {
-            Box::pin(self.start_with_ctx(child_run_id.clone(), child_initial, child_ctx)).await
+            Box::pin(self.start_with_ctx(child_run_id.clone(), child_initial, child_ctx)).await?
         };
-        let child_state = self.keep_named_calls(&child_run_id, child_state)?;
 
         if child_state.status == GraphStatus::Failed {
             return Err(RuntimeError::SubgraphFailed(subgraph_id.0.clone()));
@@ -1917,9 +1892,7 @@ impl GraphRuntime {
     /// A per-item child FAILURE (or a runtime error resuming/starting it) is captured as
     /// `{ "error": ... }` at that array index — it does NOT fail the whole node (deliberate
     /// deviation from `execute_subgraph`'s single-child behavior, matching `map_node_handler`'s
-    /// existing per-spawn convention: one bad item shouldn't sink the rest). An item stopped
-    /// on a call that nobody settled is no failure: it waits, even if its checkpoint was refused
-    /// (ADR 0063 D4).
+    /// existing per-spawn convention: one bad item shouldn't sink the rest).
     async fn execute_map_subgraph(
         &self,
         node: &NodeDefinition,
@@ -2073,7 +2046,6 @@ impl GraphRuntime {
         let mut any_cancelled = false;
         for (index, result) in results {
             let child_run_id = &child_run_ids[index];
-            let result = self.keep_named_calls(child_run_id, result);
             if let Some(calls) = result.as_ref().ok().and_then(|s| review_calls(&s.channels)) {
                 to_review.get_or_insert_default().extend(calls);
             }
