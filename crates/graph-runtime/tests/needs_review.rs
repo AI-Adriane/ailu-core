@@ -707,29 +707,34 @@ async fn the_refused_stop_of_a_run_or_a_child_fails_the_call_and_the_resume_ente
 
 #[tokio::test]
 async fn the_reason_without_its_calls_is_no_stop() {
-    let mut graph = single("root");
-    graph["recursionLimit"] = json!(2);
-    let entries = Entries::default();
-    let runtime = runtime(&[graph], &entries, |_, _| false);
-    let run = RunId::from("run");
-    for input in ["a", "b"] {
-        runtime.send(&run, &NodeId::from("send"), json!(input));
+    let reason = "recovery_needs_review";
+    for meta in [
+        json!({ "reason": reason }),
+        json!({ "reason": reason, "calls": [] }),
+    ] {
+        let mut graph = single("root");
+        graph["recursionLimit"] = json!(2);
+        let entries = Entries::default();
+        let runtime = runtime(&[graph], &entries, |_, _| false);
+        let run = RunId::from("run");
+        for input in ["a", "b"] {
+            runtime.send(&run, &NodeId::from("send"), json!(input));
+        }
+        runtime.start(run.clone(), Channels::new()).await.unwrap();
+        let patch = Channels::from([(SUSPEND_META_KEY.to_owned(), meta.clone())]);
+        // The node runs again as any other: it reads the next input and spends a step.
+        runtime.update_state(&run, patch.clone()).unwrap();
+        let done = runtime.resume(&run).await.unwrap();
+        assert_eq!(done.status, GraphStatus::Completed, "{meta}");
+        let read = ["a", "b"].map(|input| Some(json!(input)));
+        assert_eq!(injected(&entries), read, "{meta}");
+        runtime.update_state(&run, patch).unwrap();
+        let limited = runtime.resume(&run).await;
+        assert!(
+            matches!(limited, Err(RuntimeError::RecursionLimit(_))),
+            "{meta}: {limited:?}"
+        );
     }
-    runtime.start(run.clone(), Channels::new()).await.unwrap();
-    let meta = json!({ "reason": "recovery_needs_review" });
-    let patch = Channels::from([(SUSPEND_META_KEY.to_owned(), meta)]);
-    // The node runs again as any other: it reads the next input and spends a step.
-    runtime.update_state(&run, patch.clone()).unwrap();
-    let done = runtime.resume(&run).await.unwrap();
-    assert_eq!(done.status, GraphStatus::Completed);
-    let read = ["a", "b"].map(|input| Some(json!(input)));
-    assert_eq!(injected(&entries), read);
-    runtime.update_state(&run, patch).unwrap();
-    let limited = runtime.resume(&run).await;
-    assert!(
-        matches!(limited, Err(RuntimeError::RecursionLimit(_))),
-        "{limited:?}"
-    );
 }
 
 #[tokio::test]

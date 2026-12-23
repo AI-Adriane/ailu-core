@@ -299,6 +299,13 @@ async fn the_stop_files_no_request_an_agent_left_behind() {
     assert!(asked[0]["state"].get("__approvalIds").is_none());
     assert_eq!(asked[0], asked[1]);
     assert_eq!(asked[1], asked[2]);
+
+    // Without a call, the reason alone is no such stop: the request is filed.
+    let host = Host::new([unsure(1)]);
+    let mut state = drive(&spec, &host, Entry::Start).await["state"].clone();
+    assert!(plan(&spec, &state, &Value::Null).requests.is_empty());
+    state["channels"]["__suspend"]["calls"] = json!([]);
+    assert_eq!(plan(&spec, &state, &Value::Null).requests.len(), 1);
 }
 
 #[tokio::test]
