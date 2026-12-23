@@ -67,16 +67,16 @@ started. The resume runs that step again with the same `effectKey`. The tool cal
 no such key.
 
 If you drive the engine from Rust, your runtime outlives the call. After a failed save it forgets
-the run, its subgraph runs and each run that shares one of them, such as a fork: `resume` ends with
+the run, its subgraph runs and each run that entered one of them, such as a fork: `resume` ends with
 `NoCheckpoint`. Give it the last checkpoint you kept of the run, with
 `runtime.checkpointer().save(checkpoint)`, or build a new runtime. Then resume:
 
 - Queue again the inputs sent since that checkpoint, and make again the changes made with
-  `update_state`. If you send inputs to subgraph runs, build a new runtime: the old one may still
-  hold those of a subgraph run that had not started.
-- While that checkpoint still waits for what the refused call brought (`resume_with_signal`,
-  `resume_for_changes`), make the same call again. A plain `resume` goes past the wait without it.
-- `resume` answers every gate that the checkpoint holds, those of the subgraph runs included.
+  `update_state`. If you send inputs to subgraph runs, build a new runtime: the old one still holds
+  those of a subgraph run that the run had not reached yet.
+- While that checkpoint still waits for what the refused call brought, make the same call again
+  (`resume_with_signal`, `resume_for_changes`), not a plain `resume`.
+- `resume` behaves as on a new runtime.
 - A call that you drop is not a refused checkpoint: resume its run on a new runtime.
 - Make one call at a time on a run and its forks.
 

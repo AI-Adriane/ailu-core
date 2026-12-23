@@ -28,8 +28,9 @@ used for several calls still remembered the refused checkpoint. From now on:
    even while an earlier item still waits. The items in flight are dropped, as under
    [protected persistence](./0061-protected-persistence.md), and no step starts afterwards.
 2. The runtime forgets the run: its checkpoints, the count of its steps and the inputs queued by
-   `send`. With it go its subgraph runs, and each run that shares one of them, such as a fork.
-   Resuming any of them ends with `NoCheckpoint`.
+   `send`. With it go its subgraph runs, and each run that entered one of them on this runtime,
+   such as a fork. Resuming any of them ends with `NoCheckpoint`. An input sent to a subgraph run
+   that the run had not reached yet stays queued, because nothing ties the two together so far.
 3. The host goes on from what it kept. It saves the last checkpoint it kept of the run into the
    runtime (`runtime.checkpointer().save(..)`) and resumes the run. The rest is what a new runtime
    would do: same steps, same effect keys, same events, same checkpoints. Only the number that ends
@@ -42,12 +43,11 @@ checkpoint sees no change.
 Limits:
 
 - Queue again the inputs sent since that checkpoint, and make again the changes made with
-  `update_state`. The runtime may still hold the inputs of a subgraph run that had not started. A
-  host that sends inputs to subgraph runs resumes on a new runtime instead.
+  `update_state`. A host that sends inputs to subgraph runs resumes on a new runtime instead: an
+  input that stayed (point 2) would be queued twice.
 - While that checkpoint still waits for what the refused call brought, make the same call again
-  (`resume_with_signal`, `resume_for_changes`). A plain `resume` goes past the wait without it.
-- `resume` answers every gate that the checkpoint holds, those of the subgraph runs included, as on
-  a new runtime.
+  (`resume_with_signal`, `resume_for_changes`), not a plain `resume`.
+- `resume` behaves as on a new runtime.
 - A step that another item was running may still finish at the host, and so may a `save` that had
   started. The resume runs that step again under the same effect key, as after a crash. The tool
   call of an agent has no such key.
