@@ -136,12 +136,11 @@ Three optional fields hold what the node reads again, so that its channels are t
 - `previous`: what `__suspend` held before the stop. Only a graph that declares this channel can have
   a value there, and it is always `null`.
 
-All of `__suspend` stays in the checkpoints of the run until the node has a result: at the stop, at
-the entry of a resume and at a cancellation. Any process can go on from any of them.
-Limits lists the exceptions.
-`readSuspendMeta` therefore gives the calls whatever the status of the run, while `explainRun` lists
-them only for a suspended run. The tool approvals that a host passes to a resume (`approvedTools`)
-are added to the channels, as at any other resume.
+The checkpoint of the stop holds all of `__suspend`. So do the one at the entry of a resume and the
+one of a cancellation before the node runs. Any process can go on from any of these three.
+`readSuspendMeta` therefore gives the calls of a running or cancelled run too, while `explainRun`
+lists them only for a suspended run. The tool approvals that a host passes to a resume
+(`approvedTools`) are added to the channels, as at any other resume.
 
 ### D4. The same write as any other suspension
 
@@ -255,7 +254,9 @@ still lists a tool request: it expects that request to have been filed (D4).
   or in a child run that starts over.
 - This record does not change what happens when the host's store refuses a checkpoint
   (ADR 0049). The start or the resume fails with `CheckpointSaveFailed`, except in an item of a
-  `mapSubgraph`: the item ends in `{ error }` and the run goes on. If the item had stopped on a call,
-  the parent goes on, and its checkpoints can leave that call out. The host finds it in its own
-  record. Under protected persistence, a refused transition always stops the run.
+  `mapSubgraph`: the item ends in `{ error }` and the run goes on. Under protected persistence, a
+  refused transition always stops the run.
+- When an item that had stopped on a call ends in `{ error }`, for this reason or another, the parent
+  goes on, and its checkpoints can leave that call out. So can the checkpoint of a run that fails
+  before the node runs again. The host finds the call in its own record.
 - The callbacks of the C ABI return text only, so a host over the C ABI cannot give this answer yet.

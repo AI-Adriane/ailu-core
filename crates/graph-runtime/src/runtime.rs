@@ -35,8 +35,8 @@ pub const SUBGRAPH_RUNS_KEY: &str = "__subgraphRuns";
 /// `"human-gate" | "interrupt" | "timer" | "signal"`. The control-plane scheduler
 /// reads `wakeAt` to know when to resume a timer; `awaitingSignal` names the signal a
 /// `resume_with_signal` must deliver. Cleared on resume. A [`RECOVERY_NEEDS_REVIEW`] wait
-/// keeps `{ reason, calls, injected?, approvalIds?, previous? }` instead, until its node has a
-/// result: a resumed or cancelled run still names its calls here.
+/// keeps `{ reason, calls, injected?, approvalIds?, previous? }` instead: the state saved
+/// when a run is resumed, or cancelled before the node runs, still names its calls here.
 pub const SUSPEND_META_KEY: &str = "__suspend";
 
 /// The reason of a run stopped by a node that does not know whether a call it made took effect
@@ -52,7 +52,7 @@ pub const SIGNALS_KEY: &str = "__signals";
 
 /// Reserved channel exposing a [`GraphRuntime::send`]-injected input to a node handler
 /// for the current execution only. It joins no channel, but a node that stops its run on a call
-/// keeps it in `__suspend.injected` until it has a result (ADR 0063). The dynamic-message /
+/// keeps it in `__suspend.injected` (ADR 0063). The dynamic-message /
 /// map-reduce primitive: pre-queue inputs for a node, each execution consumes the next one.
 const INJECTED_KEY: &str = "__injected";
 
@@ -840,8 +840,8 @@ impl GraphRuntime {
     /// Queue an input for `node_id` in run `run_id` (the dynamic-message `send`). Each
     /// queued input is consumed, FIFO, by the node's next execution and exposed under the
     /// reserved `__injected` channel, visible to the handler only. It joins no channel, but a node
-    /// that stops its run on a call keeps it in `__suspend.injected` until it has a result
-    /// (ADR 0063). The primitive map-reduce / dynamic-dispatch seam: pre-queue N inputs for a
+    /// that stops its run on a call keeps it in `__suspend.injected` (ADR 0063).
+    /// The primitive map-reduce / dynamic-dispatch seam: pre-queue N inputs for a
     /// worker node (typically inside a cycle) and each pass processes the next one.
     pub fn send(&self, run_id: &RunId, node_id: &NodeId, input: Value) {
         let key = format!("{}|{}", run_id.0, node_id.0);
@@ -1395,7 +1395,7 @@ impl GraphRuntime {
         // ONCE per execution and reused across retry attempts (a deliberate simplification
         // over the TS port, which re-consumes per attempt). The injected value is visible
         // only to the handler. It joins the checkpoint only if the node stops its run on a call,
-        // in `__suspend.injected` until the node has a result (ADR 0063).
+        // in `__suspend.injected` (ADR 0063).
         let injected =
             read_before.unwrap_or_else(|| self.consume_injected_input(&state.run_id, &node_id));
 

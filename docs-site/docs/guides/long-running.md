@@ -103,8 +103,8 @@ passes of a loop.
 
 The engine never resumes such a run by itself. Once a person has checked, write the receipt under
 the `effectKey`, or delete the entry if the message never left. Then resume the run: the step runs
-again with the same channels and the same `effectKey`, and finds what you recorded. The state of a
-run that was resumed or cancelled still lists the call until the step has a result.
+again with the same channels and the same `effectKey`, and finds what you recorded. The state
+saved when a run is resumed, or cancelled before the step runs, still lists the call.
 
 If you drive the engine from Rust, do not pass the decision through `update_state` before `resume`:
 it advances the state version, so the step gets another effect key. The TypeScript and Python

@@ -637,9 +637,9 @@ def read_suspend_meta(state: Any) -> Optional[Dict[str, Any]]:
     or ``"recovery_needs_review"``. For the last one, ``calls`` holds the calls to
     settle, each ``{"runId", "nodeId", "occurrence", "callNumber", "effectKey"}``:
     ``occurrence`` is the run's state version when the step was entered, so two
-    passes of a loop differ. A run that was resumed or cancelled still lists them
-    until the step has a result: read its ``status`` to know whether it is
-    suspended. ``None`` when the state carries no suspension.
+    passes of a loop differ. The state saved when a run is resumed, or
+    cancelled before the step runs, still lists them: read its ``status`` to know
+    whether the run is suspended. ``None`` when the state carries no suspension.
     ``state`` is a run state (or a :class:`HostNodeInput`).
     """
     raw = _channels(state).get(SUSPEND_META_KEY)
