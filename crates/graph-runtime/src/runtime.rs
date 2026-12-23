@@ -2350,17 +2350,13 @@ impl GraphRuntime {
     /// this runtime remembers of them, the host may not hold (ADR 0049 D1).
     fn forget(&self, run_id: &RunId) {
         let mut links = self.links.lock().expect("links mutex poisoned");
+        let mut steps = self.steps.lock().expect("steps mutex poisoned");
+        let mut inbox = self.inbox.lock().expect("inbox mutex poisoned");
         let mut runs = vec![run_id.clone()];
         while let Some(run) = runs.pop() {
             self.checkpointer.forget(&run);
-            self.steps
-                .lock()
-                .expect("steps mutex poisoned")
-                .remove(run.as_str());
-            self.inbox
-                .lock()
-                .expect("inbox mutex poisoned")
-                .remove(&run);
+            steps.remove(run.as_str());
+            inbox.remove(&run);
             runs.extend(links.remove(&run).into_iter().flatten());
         }
     }
