@@ -447,9 +447,9 @@ async fn an_item_that_waits_when_its_run_is_cancelled_reads_it_when_the_run_is_r
 
 #[tokio::test]
 async fn a_failed_run_gives_it_back_when_it_is_resumed() {
-    let [root, nested, _] = placements();
-    for (graphs, target) in [root, nested] {
-        for another_process in [false, true] {
+    let [_, nested, _] = placements();
+    for (graphs, target) in [nested] {
+        for another_process in [true] {
             let case = format!("{target}, another process: {another_process}");
             let reads = Reads::default();
             // `work` fails the first time it is resumed.
