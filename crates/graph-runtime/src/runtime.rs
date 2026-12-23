@@ -5742,6 +5742,95 @@ mod tests {
         assert_eq!(holders, Vec::<String>::new());
     }
 
+    /// What the node of a child run reads when the run of its parent resumes from `channels`: once
+    /// for a subgraph, once for an item of a `mapSubgraph`.
+    async fn read_by_a_child(
+        input_mapping: Option<BTreeMap<String, String>>,
+        channels: Value,
+    ) -> [Value; 2] {
+        let map = MapSubgraph {
+            over_channel: "items".to_owned(),
+            join_at: "results".to_owned(),
+        };
+        let read = Arc::new(Mutex::new(Vec::new()));
+        for map_subgraph in [None, Some(map)] {
+            let seen = Arc::clone(&read);
+            let mut nodes = InMemoryNodeRegistry::new();
+            nodes.register(
+                NodeId::from("look"),
+                sync_handler(move |s| {
+                    seen.lock().unwrap().push(json!(s.channels));
+                    NodeOutput::default()
+                }),
+            );
+            let child = GraphDefinition {
+                id: GraphId::from("child"),
+                ..graph(vec![node("look", NodeType::Action)], vec![], "look", vec![])
+            };
+            let sub = NodeDefinition {
+                subgraph_id: Some(GraphId::from("child")),
+                map_subgraph,
+                input_mapping: input_mapping.clone(),
+                ..node("sub", NodeType::Subgraph)
+            };
+            let def = graph(
+                vec![node("gate", NodeType::HumanGate), sub],
+                vec![edge("e", "gate", "sub", EdgeType::Default, None)],
+                "gate",
+                vec![],
+            );
+            let runtime = GraphRuntime::new(def, nodes, InMemoryConditionRegistry::new())
+                .with_subgraphs(vec![child]);
+            let waiting = json!({
+                "runId": "run", "graphId": "g", "currentNodeId": "gate", "status": "suspended",
+                "channels": channels, "version": 1, "createdAt": "0", "updatedAt": "0"
+            });
+            let run_id = RunId::from("run");
+            runtime.checkpointer().save(Checkpoint {
+                id: CheckpointId("run:left".to_owned()),
+                run_id: run_id.clone(),
+                graph_state: serde_json::from_value(waiting).unwrap(),
+                created_at: "0".to_owned(),
+            });
+            let done = runtime.resume(&run_id).await.unwrap();
+            assert_eq!(done.status, GraphStatus::Completed);
+        }
+        let read = std::mem::take(&mut *read.lock().unwrap());
+        read.try_into().expect("each child reads once")
+    }
+
+    #[tokio::test]
+    async fn an_input_mapping_gives_no_continuation_to_a_child() {
+        // ADR 0053 « Rollback » (K6): the mapping reads the state as a handler does.
+        let continuations = json!({ "assistant": { "v": 1, "body": "TRANSCRIPT-0053" } });
+        let named = [("loop", AGENT_RESUME_KEY), ("states", SUBGRAPH_STATES_KEY)]
+            .map(|(to, from)| (to.to_owned(), from.to_owned()));
+        let channels = json!({
+            "items": [{}],
+            AGENT_RESUME_KEY: continuations,
+            SUBGRAPH_STATES_KEY: { "run:other": left_waiting("run:other", &continuations) }
+        });
+        for read in read_by_a_child(Some(BTreeMap::from(named)), channels).await {
+            assert_eq!(read["states"]["run:other"]["status"], "suspended");
+            let text = read.to_string();
+            assert!(!text.contains("TRANSCRIPT-0053"), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_input_mapping_gives_a_child_the_channels_it_names() {
+        let channels = json!({ "n": 1, "secret": 2, "items": [{ "own": 3 }] });
+        let mapping =
+            [("m", "n"), ("absent", "missing")].map(|(to, from)| (to.to_owned(), from.to_owned()));
+        let read = read_by_a_child(Some(BTreeMap::from(mapping)), channels.clone()).await;
+        assert_eq!(read, [json!({ "m": 1 }), json!({ "m": 1, "own": 3 })]);
+
+        let mut with_its_item = channels.clone();
+        with_its_item["own"] = json!(3);
+        let read = read_by_a_child(None, channels.clone()).await;
+        assert_eq!(read, [channels, with_its_item]);
+    }
+
     #[tokio::test]
     async fn a_continuation_left_by_a_newer_engine_reaches_no_handler_condition_or_event() {
         // ADR 0053 « Rollback » (K6): a run checkpointed by a 2.8 engine holds an agent's loop in
