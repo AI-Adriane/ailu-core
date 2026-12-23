@@ -184,11 +184,10 @@ fn read_input_blocks(value: &Value) -> Result<Vec<ContentBlock>, LlmError> {
     if let Ok(blocks) = Vec::<ContentBlock>::deserialize(value) {
         return Ok(blocks);
     }
-    let declares_media = |entry: &Value| {
-        matches!(
-            entry.get("type").and_then(Value::as_str),
-            Some("image" | "audio" | "file")
-        )
+    let declares_media = |entry: &Value| match entry.get("type").and_then(Value::as_str) {
+        Some("image" | "audio" | "file") => entry.get("source").is_some_and(Value::is_object),
+        Some("image_url" | "input_image") => entry.get("image_url").is_some(),
+        _ => false,
     };
     if declares_media(value)
         || value

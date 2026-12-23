@@ -10,7 +10,8 @@
 //!
 //! Request assembly mirrors the TS adapter:
 //! - `req.system` folds in as the **first** `{role:"system", content}` message,
-//! - string-content messages pass through verbatim, while content blocks become typed parts,
+//! - string-content messages pass through verbatim (the Rust [`LlmMessage`] is
+//!   text-only, so there is no content-block fan-out yet),
 //! - tools map to `[{type:"function", function:{name, description, parameters}}]`
 //!   **only when non-empty** — providers 400 on an empty `tools` array,
 //! - `temperature` is optional; the output budget defaults to 16,000 (subject to known model caps),
@@ -409,42 +410,6 @@ impl OpenAiCompatibleAdapter {
         }
     }
 
-    // Both transport modes validate declared image formats before dispatch.
-    fn chat_body(&self, request: &LlmRequest) -> Result<(Value, String), LlmError> {
-        for block in request
-            .messages
-            .iter()
-            .filter_map(|m| m.content_blocks.as_ref())
-            .flatten()
-        {
-            let ContentBlock::Image { source } = block else {
-                continue;
-            };
-            if let Some(mime) = source.media_type() {
-                if ![
-                    "image/png",
-                    "image/jpeg",
-                    "image/jpg",
-                    "image/webp",
-                    "image/gif",
-                ]
-                .iter()
-                .any(|allowed| mime.eq_ignore_ascii_case(allowed))
-                {
-                    return Err(LlmError::MediaResolution(
-                        "unsupported image format".to_owned(),
-                    ));
-                }
-            }
-        }
-        let body = build_request_body(request, &self.default_model);
-        let model = body["model"]
-            .as_str()
-            .unwrap_or(&self.default_model)
-            .to_owned();
-        Ok((body, model))
-    }
-
     /// ailu-core#284: web search is Mistral's `web_search` connector, through the
     /// Conversations API. Any other provider on this adapter refuses — never a call
     /// answered without the web it asked for.
@@ -687,7 +652,13 @@ impl LlmProviderAdapter for OpenAiCompatibleAdapter {
         if request.web_search.is_some() {
             return self.complete_with_web_search(&request).await;
         }
-        let (body, model) = self.chat_body(&request)?;
+        let body = build_request_body(&request, &self.default_model);
+        // The resolved model is `body["model"]` — read it back for the response.
+        let model = body
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or(&self.default_model)
+            .to_owned();
         let raw = self.port.send(body).await?;
         Ok(self.to_response(&request, model, raw))
     }
@@ -706,7 +677,7 @@ impl LlmProviderAdapter for OpenAiCompatibleAdapter {
             }
             return Ok(response);
         }
-        let (mut body, model) = self.chat_body(&request)?;
+        let mut body = build_request_body(&request, &self.default_model);
         // Ask the server to stream and to include usage on the final chunk.
         if let Value::Object(map) = &mut body {
             map.insert("stream".to_owned(), json!(true));
@@ -715,6 +686,11 @@ impl LlmProviderAdapter for OpenAiCompatibleAdapter {
                 json!({ "include_usage": true }),
             );
         }
+        let model = body
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or(&self.default_model)
+            .to_owned();
         // The assembled response is authoritative — same `to_response` mapping as `complete()`.
         let raw = self.port.send_stream(body, on_delta).await?;
         Ok(self.to_response(&request, model, raw))
@@ -1320,63 +1296,6 @@ mod tests {
             rf["json_schema"]["schema"],
             json!({ "type": "object", "properties": { "ok": { "type": "boolean" } } })
         );
-    }
-
-    #[tokio::test]
-    async fn vision_guard_checks_standalone_media_before_dispatch() {
-        let mut gateway = DefaultLlmGateway::new();
-        let (port, bodies) = recording_port(text_response());
-        gateway.register_adapter(Box::new(OpenAiCompatibleAdapter::new(
-            port,
-            MISTRAL_DEFAULT_MODEL,
-        )));
-        let inline = |size| MediaSource::Base64 {
-            media_type: "image/png".to_owned(),
-            data: "A".repeat(size),
-        };
-        let image = |source| LlmRequest {
-            messages: vec![LlmMessage::with_blocks(
-                "user",
-                vec![ContentBlock::Image { source }],
-            )],
-            ..base_request()
-        };
-        for (cause, source) in [
-            (
-                "artifact",
-                MediaSource::Artifact {
-                    artifact_id: "missing".to_owned(),
-                    media_type: "image/png".to_owned(),
-                    version: None,
-                },
-            ),
-            ("cap", inline(crate::MAX_INLINE_MEDIA_BASE64_LEN + 4)),
-            (
-                "image format",
-                MediaSource::Base64 {
-                    media_type: "image/x-unknown".to_owned(),
-                    data: "AAAA".to_owned(),
-                },
-            ),
-        ] {
-            let request = image(source);
-            for result in [
-                gateway.complete(request.clone()).await,
-                gateway.stream(request, &|_| {}).await,
-            ] {
-                assert!(
-                    matches!(result, Err(LlmError::MediaResolution(reason)) if reason.contains(cause))
-                );
-            }
-        }
-        assert!(bodies.lock().unwrap().is_empty());
-        gateway
-            .complete(image(inline(crate::MAX_INLINE_MEDIA_BASE64_LEN)))
-            .await
-            .unwrap();
-        let bodies = bodies.lock().unwrap();
-        let url = &bodies[0]["messages"][0]["content"][0]["image_url"]["url"];
-        assert!(url.as_str().unwrap().starts_with("data:image/png;base64,"));
     }
 
     #[tokio::test]

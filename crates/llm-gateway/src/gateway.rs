@@ -70,7 +70,7 @@ pub trait LlmGateway: Send + Sync {
 pub struct DefaultLlmGateway {
     adapters: HashMap<LlmProvider, Box<dyn LlmProviderAdapter>>,
     /// ADR 0030 9c: resolves multimodal `Artifact` references to inline bytes at the boundary,
-    /// before the adapter runs. Without one only URLs and bounded inline media can pass.
+    /// before the adapter runs. Without one, reject artifact references and pass inline media through.
     media_resolver: Option<Arc<dyn MediaResolver>>,
 }
 
@@ -93,8 +93,7 @@ impl DefaultLlmGateway {
 #[async_trait]
 impl LlmGateway for DefaultLlmGateway {
     async fn complete(&self, mut request: LlmRequest) -> Result<LlmResponse, LlmError> {
-        // ADR 0030 9c: resolve any Artifact media references to inline bytes before dispatch,
-        // so the adapter only ever sees base64/url (and oversized inline media is rejected).
+        // ADR 0030 9c: resolve artifact references or report that resolution is unavailable.
         prepare_request_media(&mut request, self.media_resolver.as_deref()).await?;
         let adapter = self
             .adapters

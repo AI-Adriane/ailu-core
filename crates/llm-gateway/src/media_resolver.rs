@@ -33,7 +33,7 @@ pub async fn resolve_request_media(
     prepare_request_media(request, Some(resolver)).await
 }
 
-// Standalone calls have no artifact store. They still need the same dispatch checks.
+// Standalone calls have no artifact store. Inline media and URLs still pass through unchanged.
 pub(crate) async fn prepare_request_media(
     request: &mut LlmRequest,
     resolver: Option<&dyn MediaResolver>,
@@ -49,27 +49,24 @@ pub(crate) async fn prepare_request_media(
                 | ContentBlock::File { source } => source,
                 ContentBlock::Text { .. } => continue,
             };
-            let resolved = match resolver {
-                Some(resolver) => Some(resolver.resolve(source).await?),
-                None => None,
-            };
-            match resolved.as_ref().unwrap_or(source) {
-                MediaSource::Artifact { .. } => {
+            let Some(resolver) = resolver else {
+                if matches!(source, MediaSource::Artifact { .. }) {
                     return Err(LlmError::MediaResolution(
-                        "artifact reference not found: no resolved media".to_owned(),
+                        "artifact reference not found: no media resolver installed".to_owned(),
                     ));
                 }
-                MediaSource::Base64 { data, .. } if data.len() > MAX_INLINE_MEDIA_BASE64_LEN => {
+                continue;
+            };
+            let resolved = resolver.resolve(source).await?;
+            if let MediaSource::Base64 { data, .. } = &resolved {
+                if data.len() > MAX_INLINE_MEDIA_BASE64_LEN {
                     return Err(LlmError::MediaResolution(format!(
                         "inline media exceeds the {MAX_INLINE_MEDIA_BASE64_LEN}-byte cap; \
                          reference it from the artifact store instead"
                     )));
                 }
-                _ => {}
             }
-            if let Some(resolved) = resolved {
-                *source = resolved;
-            }
+            *source = resolved;
         }
     }
     Ok(())

@@ -2162,27 +2162,7 @@ pub async fn llm_complete_json(
     provider_keys_json: &str,
 ) -> BridgeResult<String> {
     let request: ailu_llm_gateway::LlmRequest =
-        json_input::parse_struct("LLM request", request_json).map_err(|error| {
-            // Only inspect rejected input. Keep the same media error as the graph without
-            // echoing a source, prompt or key in serde's diagnostic.
-            use serde::Deserialize;
-            let input = serde_json::from_str::<Value>(request_json).unwrap_or_default();
-            if input["messages"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|message| message.get("contentBlocks"))
-                .any(|blocks| {
-                    !blocks.is_null()
-                        && Vec::<ailu_llm_gateway::ContentBlock>::deserialize(blocks).is_err()
-                })
-            {
-                LlmError::MediaResolution("invalid input blocks in the message".to_owned())
-                    .to_string()
-            } else {
-                error
-            }
-        })?;
+        json_input::parse_struct("LLM request", request_json)?;
     let keys: BTreeMap<String, String> = json_input::parse("provider keys", provider_keys_json)?;
     let model = if request.model.is_empty() {
         None
