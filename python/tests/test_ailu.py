@@ -693,7 +693,7 @@ def test_a_store_that_cannot_keep_a_checkpoint_of_a_map_item_stops_the_run():
         ailu.run_catalog_graph(
             graph,
             run_id="run-item",
-            initial_data={"items": [{}, {}]},
+            initial_data={"items": [{"name": "a"}, {"name": "b"}]},
             checkpointer=store,
             **options,
         )
@@ -709,6 +709,7 @@ def test_a_store_that_cannot_keep_a_checkpoint_of_a_map_item_stops_the_run():
     receipts = [result["receipt"] for result in done["state"]["channels"]["results"]]
     assert receipts == ["r-1", "r-1"], receipts
     assert len({call.effect_key for call in calls}) == 2, calls
+    assert len({(call.channels["name"], call.effect_key) for call in calls}) == 2, calls
     assert len(after_calls) == 1
 
 

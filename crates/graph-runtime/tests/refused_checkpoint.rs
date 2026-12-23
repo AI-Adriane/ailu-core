@@ -4,9 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::{pending, poll_fn, ready, Future};
 use std::pin::{pin, Pin};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll, Wake, Waker};
 
 use ailu_graph_core::{
     EdgeDefinition, EdgeId, EdgeType, GraphDefinition, GraphId, GraphState, MapSubgraph,
@@ -69,12 +69,18 @@ impl Host {
         self.seen.lock().unwrap().clone()
     }
 
+    fn count(&self, which: fn(&&Seen) -> bool) -> usize {
+        self.seen.lock().unwrap().iter().filter(which).count()
+    }
+
     /// How many checkpoints it holds.
     fn kept(&self) -> usize {
-        let seen = self.seen.lock().unwrap();
-        seen.iter()
-            .filter(|seen| matches!(seen, Seen::Kept(_)))
-            .count()
+        self.count(|seen| matches!(seen, Seen::Kept(_)))
+    }
+
+    /// How many checkpoints it refused.
+    fn refused(&self) -> usize {
+        self.count(|seen| matches!(seen, Seen::Refused))
     }
 
     /// The last checkpoint of the run itself, the one the host goes on from.
@@ -260,12 +266,13 @@ fn two_items() -> Value {
 }
 
 /// A run: its graph then its subgraphs, its first channels, the inputs sent to its step `tally`,
-/// and how many items a map runs at a time.
+/// how many items a map runs at a time, and whether a fork of it goes first (see [`Case::begin`]).
 struct Case {
     graphs: Vec<GraphDefinition>,
     channels: Value,
     inputs: &'static [&'static str],
     at_a_time: usize,
+    forked: bool,
 }
 
 impl Case {
@@ -275,6 +282,14 @@ impl Case {
             channels,
             inputs: &[],
             at_a_time: 8,
+            forked: false,
+        }
+    }
+
+    fn forked(graphs: Vec<GraphDefinition>) -> Self {
+        Case {
+            forked: true,
+            ..Case::new(graphs, two_items())
         }
     }
 
@@ -335,6 +350,27 @@ impl Case {
         runtime
     }
 
+    fn first_channels(&self) -> BTreeMap<String, Value> {
+        serde_json::from_value(self.channels.clone()).unwrap()
+    }
+
+    /// The runtime that goes on with the run. When `forked`, the run waits already and this runtime
+    /// is new: it is given the run back, and a fork of the run ends the children that both name.
+    fn begin(&self, host: &Arc<Host>) -> GraphRuntime {
+        let runtime = self.engine(host);
+        if self.forked {
+            let run = RunId::from(RUN);
+            ended(
+                host,
+                self.engine(host).start(run.clone(), self.first_channels()),
+            );
+            let waiting = host.last().unwrap();
+            runtime.checkpointer().save(waiting.clone());
+            ended(host, runtime.replay_from(&run, &waiting.id));
+        }
+        runtime
+    }
+
     /// Give `runtime` what the host holds of the run, then call it until the run ends or a
     /// checkpoint is refused. Each call decides what the one before returned waiting for.
     fn go(&self, host: &Host, runtime: &GraphRuntime) -> String {
@@ -352,10 +388,7 @@ impl Case {
         let run = RunId::from(RUN);
         for _ in 0..9 {
             let end = match host.last() {
-                None => {
-                    let channels = serde_json::from_value(self.channels.clone()).unwrap();
-                    ended(host, runtime.start(run.clone(), channels))
-                }
+                None => ended(host, runtime.start(run.clone(), self.first_channels())),
                 Some(last) if last.graph_state.channels.contains_key(SUSPEND_META_KEY) => {
                     ended(host, runtime.resume_with_signal(&run, "go", json!("now")))
                 }
@@ -369,25 +402,40 @@ impl Case {
     }
 }
 
-/// Poll one call to its end. `None`: it hangs, since everything else here answers within a few
-/// turns.
-fn drive<T>(call: impl Future<Output = T>) -> Option<T> {
+/// Whether a call has asked for another poll.
+struct Woken(AtomicBool);
+
+impl Wake for Woken {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Poll one call each time it is woken, as an executor does. `Err`: it hangs, or it is still
+/// pending after the poll in which the host refused a checkpoint.
+fn drive<T>(host: &Host, call: impl Future<Output = T>) -> Result<T, &'static str> {
+    let refused = host.refused();
+    let woken = Arc::new(Woken(AtomicBool::new(true)));
+    let waker = Waker::from(woken.clone());
     let mut call = pin!(call);
-    let mut cx = Context::from_waker(Waker::noop());
-    (0..1000).find_map(|_| match call.as_mut().poll(&mut cx) {
-        Poll::Ready(end) => Some(end),
-        Poll::Pending => None,
-    })
+    while woken.0.swap(false, Ordering::Relaxed) {
+        match call.as_mut().poll(&mut Context::from_waker(&waker)) {
+            Poll::Ready(end) => return Ok(end),
+            Poll::Pending if host.refused() > refused => return Err("goes on after a refusal"),
+            Poll::Pending => {}
+        }
+    }
+    Err("never ends")
 }
 
 /// How one call ends, and all that the host still sees of it once it has refused a checkpoint.
 fn ended(host: &Host, call: impl Future<Output = Result<GraphState, RuntimeError>>) -> String {
     let before = host.seen().len();
-    let mut end = match drive(call) {
-        None => "never ends".to_owned(),
-        Some(Err(RuntimeError::CheckpointSaveFailed(..))) => "refused".to_owned(),
-        Some(Err(error)) => error.to_string(),
-        Some(Ok(state)) => format!("{:?}", state.status),
+    let mut end = match drive(host, call) {
+        Err(how) => how.to_owned(),
+        Ok(Err(RuntimeError::CheckpointSaveFailed(..))) => "refused".to_owned(),
+        Ok(Err(error)) => error.to_string(),
+        Ok(Ok(state)) => format!("{:?}", state.status),
     };
     let after: Vec<Value> = host
         .seen()
@@ -628,17 +676,32 @@ fn after_any_refusal_the_run_goes_on_as_on_a_new_runtime() {
         let state = host.last().unwrap().graph_state;
         (state.status, state.channels)
     };
+    let shared = vec![main_graph(subgraph("sub", "child")), gated("child")];
+    // The run names these children in the snapshots of its items only.
+    let shared_by_items = vec![
+        main_graph(each_item("each", "middle")),
+        chain("middle", vec![subgraph("deep", "child")]),
+        gated("child"),
+    ];
+    let cases = [
+        ("tour", Case::tour()),
+        ("nested", Case::nested()),
+        ("forked", Case::forked(shared)),
+        ("forked items", Case::forked(shared_by_items)),
+    ];
     let mut wrong = Vec::new();
-    for (name, mut case) in [("tour", Case::tour()), ("nested", Case::nested())] {
+    for (name, mut case) in cases {
         for at_a_time in [8, 1] {
             case.at_a_time = at_a_time;
             let whole = Host::new(&[]);
-            case.go(&whole, &case.engine(&whole));
-            for rank in 0..whole.kept() {
+            let runtime = case.begin(&whole);
+            let first = whole.kept();
+            case.go(&whole, &runtime);
+            for rank in first..whole.kept() {
                 let at = format!("{name}, {at_a_time} at a time, checkpoint {rank}");
                 let [same, new] = [false, true].map(|new| {
                     let host = Host::new(&[format!("#{rank}").as_str()]);
-                    let mut runtime = case.engine(&host);
+                    let mut runtime = case.begin(&host);
                     let refused = case.go(&host, &runtime);
                     if new {
                         runtime = case.engine(&host);

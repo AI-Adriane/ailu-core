@@ -186,7 +186,7 @@ describe("@ailu-ai/graph-sdk — the host keeps each checkpoint (ADR 0049 D1)", 
       runCatalogGraph(mapGraph, {
         ...options,
         runId: "run-item" as never,
-        initialData: { items: [{}, {}] },
+        initialData: { items: [{ proposal: "p-1" }, { proposal: "p-2" }] },
         checkpointer: {
           save: async (checkpoint) => {
             if (
@@ -208,6 +208,8 @@ describe("@ailu-ai/graph-sdk — the host keeps each checkpoint (ADR 0049 D1)", 
     expect(done.status).toBe("completed");
     expect(done.state.channels.results).toMatchObject([{ receipt: "r-1" }, { receipt: "r-1" }]);
     expect(new Set(send.calls.map((call) => call.effectKey)).size).toBe(2);
+    const keyOfItem = send.calls.map((call) => `${call.channels.proposal}: ${call.effectKey}`);
+    expect(new Set(keyOfItem).size).toBe(2);
     expect(afterRuns).toBe(1);
   });
 
