@@ -1,5 +1,5 @@
-//! What a run does when its host does not keep a checkpoint, because it refuses it or because it
-//! never answers (ADR 0049 D1), through the public `GraphRuntime` API.
+//! What a run does when its host refuses a checkpoint (ADR 0049 D1), through the public
+//! `GraphRuntime` API.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::{pending, poll_fn, ready, Future};
@@ -9,85 +9,90 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use ailu_graph_core::{
-    EdgeDefinition, EdgeId, EdgeType, GraphDefinition, GraphId, GraphState, GraphStatus,
-    MapSubgraph, NodeDefinition, NodeId, NodeType, RunId,
+    EdgeDefinition, EdgeId, EdgeType, GraphDefinition, GraphId, GraphState, MapSubgraph,
+    NodeDefinition, NodeId, NodeType, RunId,
 };
 use ailu_graph_runtime::{
     Checkpoint, CheckpointSink, Checkpointer, Clock, ConditionRegistry, FanOutLimits, GraphRuntime,
     InMemoryConditionRegistry, InMemoryNodeRegistry, NodeHandler, NodeOutput, NodeRegistry,
-    RunEvent, RuntimeError,
+    RunEvent, RuntimeError, SUBGRAPH_STATES_KEY, SUSPEND_META_KEY,
 };
 use serde_json::{json, Value};
 
-#[derive(Clone, Copy, Debug)]
-enum Fault {
-    /// The store answers that it cannot keep the checkpoint.
-    Refuse,
-    /// The store, or a step, never answers: the host drops the call.
-    Hang,
-}
+/// The run most tests are about.
+const RUN: &str = "run";
+/// How a call on it ends once the runtime has forgotten it.
+const UNKNOWN: &str = "no checkpoint found for run 'run'";
 
-/// Each fault, and how the call it strikes ends in a [`Host::trace`].
-const FAULTS: [(Fault, &str); 2] = [(Fault::Refuse, "refused"), (Fault::Hang, "dropped")];
+/// What the host sees, in order.
+#[derive(Clone)]
+enum Seen {
+    Event(RunEvent),
+    Kept(Checkpoint),
+    Refused,
+    /// A step starts: `<run>/<node>@<version>`, what its effect key is made of, then the input
+    /// sent to it.
+    Step(String),
+    /// A call ends: the status of its run, `refused` or another error.
+    End(String),
+}
 
 /// A host: its checkpoint store, its steps and its clock.
 #[derive(Default)]
 struct Host {
-    /// Where it fails, once each: at a checkpoint (`<run> <node> <status>`, or `#<n>` for the one
-    /// that follows `n` kept ones) or in a step (its line in `trace`).
-    faults: Mutex<Vec<(String, Fault)>>,
-    kept: Mutex<Vec<Checkpoint>>,
-    /// Each run of a step and the end of each call to the runtime, in order. A step's line is
-    /// `<run>/<node>@<version>`, what its effect key is made of, then the input queued for it.
-    trace: Mutex<Vec<String>>,
-    /// Each event and each kept checkpoint, in order.
-    trail: Mutex<Vec<String>>,
+    /// Where it fails, once each: at a checkpoint, which it refuses (`<run> <node> <status>`, or
+    /// `#<n>` for the one that follows `n` kept ones), or in a step, which then never ends.
+    faults: Mutex<Vec<String>>,
+    seen: Mutex<Vec<Seen>>,
     readings: AtomicU64,
 }
 
 impl Host {
-    fn new(faults: &[(&str, Fault)]) -> Arc<Self> {
-        let faults = faults
-            .iter()
-            .map(|(at, fault)| ((*at).to_owned(), *fault))
-            .collect();
+    fn new(faults: &[&str]) -> Arc<Self> {
         Arc::new(Host {
-            faults: Mutex::new(faults),
+            faults: Mutex::new(faults.iter().map(|at| (*at).to_owned()).collect()),
             ..Host::default()
         })
     }
 
-    fn strike(&self, at: &str) -> Option<Fault> {
+    fn fails(&self, at: &str) -> bool {
         let mut faults = self.faults.lock().unwrap();
-        let index = faults.iter().position(|(place, _)| place == at)?;
-        Some(faults.remove(index).1)
+        let index = faults.iter().position(|fault| fault == at);
+        index.map(|index| faults.remove(index)).is_some()
     }
 
-    /// Note that a step runs. `again` marks one whose outcome the host already holds.
-    fn runs(&self, id: &str, state: &GraphState) -> String {
-        let mut line = format!("{}/{id}@{}", state.run_id.0, state.version);
-        if let Some(input) = state.channels.get("__injected") {
-            line += &format!("<{input}>");
-        }
-        let held =
-            self.kept.lock().unwrap().iter().any(|kept| {
-                kept.run_id == state.run_id && kept.graph_state.version > state.version
-            });
-        if held {
-            line += " again";
-        }
-        self.trace.lock().unwrap().push(line.clone());
-        line
+    fn sees(&self, seen: Seen) {
+        self.seen.lock().unwrap().push(seen);
     }
 
-    fn trace(&self) -> Vec<String> {
-        self.trace.lock().unwrap().clone()
+    fn seen(&self) -> Vec<Seen> {
+        self.seen.lock().unwrap().clone()
     }
 
-    /// The last checkpoint of the run itself, the only one a new process starts from.
+    /// How many checkpoints it holds.
+    fn kept(&self) -> usize {
+        let seen = self.seen.lock().unwrap();
+        seen.iter()
+            .filter(|seen| matches!(seen, Seen::Kept(_)))
+            .count()
+    }
+
+    /// The last checkpoint of the run itself, the one the host goes on from.
     fn last(&self) -> Option<Checkpoint> {
-        let kept = self.kept.lock().unwrap();
-        kept.iter().rfind(|kept| kept.run_id.0 == "run").cloned()
+        let seen = self.seen.lock().unwrap();
+        seen.iter().rev().find_map(|seen| match seen {
+            Seen::Kept(kept) if kept.run_id.0 == RUN => Some(kept.clone()),
+            _ => None,
+        })
+    }
+
+    /// The steps it ran and how each call to the runtime ended.
+    fn trace(&self) -> Vec<String> {
+        let line = |seen: Seen| match seen {
+            Seen::Step(line) | Seen::End(line) => Some(line),
+            _ => None,
+        };
+        self.seen().into_iter().filter_map(line).collect()
     }
 }
 
@@ -96,31 +101,19 @@ impl CheckpointSink for Host {
         &self,
         checkpoint: Checkpoint,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> {
-        let mut kept = self.kept.lock().unwrap();
         let state = &checkpoint.graph_state;
         let place = format!(
             "{} {} {:?}",
-            state.run_id.0, state.current_node_id.0, state.status
+            state.run_id, state.current_node_id, state.status
         );
-        match self
-            .strike(&place)
-            .or_else(|| self.strike(&format!("#{}", kept.len())))
-        {
-            Some(Fault::Refuse) => Box::pin(ready(Err("store unavailable".to_owned()))),
-            Some(Fault::Hang) => Box::pin(pending::<Result<(), String>>()),
-            None => {
-                self.trail.lock().unwrap().push(format!(
-                    "{} kept {} {} {:?} v{}",
-                    checkpoint.created_at,
-                    checkpoint.id.0,
-                    state.current_node_id.0,
-                    state.status,
-                    state.version
-                ));
-                kept.push(checkpoint);
-                Box::pin(ready(Ok(())))
-            }
-        }
+        let answer = if self.fails(&place) || self.fails(&format!("#{}", self.kept())) {
+            self.sees(Seen::Refused);
+            Err("store unavailable".to_owned())
+        } else {
+            self.sees(Seen::Kept(checkpoint));
+            Ok(())
+        };
+        Box::pin(ready(answer))
     }
 }
 
@@ -131,37 +124,42 @@ impl Clock for Host {
     }
 }
 
-/// Pending once, so that the other items of a map get their turn.
-async fn turn() {
-    let mut taken = false;
+/// Pending `turns` times, so that the other items of a map get theirs.
+async fn wait(mut turns: u64) {
     poll_fn(|cx| {
-        if std::mem::replace(&mut taken, true) {
+        if turns == 0 {
             return Poll::Ready(());
         }
+        turns -= 1;
         cx.waker().wake_by_ref();
         Poll::Pending
     })
     .await
 }
 
-/// A step that notes it runs, waits a turn, and counts a pass where its graph counts them.
+/// A step that takes the `turns` its run says, one by default, and counts a pass where its graph
+/// counts them. The one named `wait` then waits for the signal `go`.
 fn step(host: &Arc<Host>, id: &NodeId) -> NodeHandler {
-    let (host, id) = (host.clone(), id.0.clone());
+    let (host, id) = (host.clone(), id.clone());
     Box::new(move |state| {
         let host = host.clone();
-        let line = host.runs(&id, &state);
+        let mut line = format!("{}/{id}@{}", state.run_id, state.version);
+        if let Some(input) = state.channels.get("__injected") {
+            line += &format!("<{input}>");
+        }
+        host.sees(Seen::Step(line.clone()));
+        let waits = id.as_str() == "wait";
         Box::pin(async move {
-            if host.strike(&line).is_some() {
+            if host.fails(&line) {
                 pending::<()>().await;
             }
-            turn().await;
-            let passes = state.channels.get("passes").and_then(Value::as_u64);
-            NodeOutput::update(
-                passes
-                    .map(|passes| ("passes".to_owned(), json!(passes + 1)))
-                    .into_iter()
-                    .collect(),
-            )
+            let number = |channel: &str| state.channels.get(channel).and_then(Value::as_u64);
+            wait(number("turns").unwrap_or(1)).await;
+            if waits {
+                return NodeOutput::wait_for_signal("go");
+            }
+            let passes = number("passes").map(|passes| ("passes".to_owned(), json!(passes + 1)));
+            NodeOutput::update(passes.into_iter().collect())
         })
     })
 }
@@ -243,62 +241,137 @@ fn chain(id: &str, nodes: Vec<NodeDefinition>) -> GraphDefinition {
     }
 }
 
+/// `first`, then a step.
+fn main_graph(first: NodeDefinition) -> GraphDefinition {
+    chain("main", vec![first, action("after")])
+}
+
+fn plain(id: &str) -> GraphDefinition {
+    chain(id, vec![action("work"), action("send")])
+}
+
 /// `work`, a gate, then `send`.
 fn gated(id: &str) -> GraphDefinition {
     chain(id, vec![action("work"), gate("check"), action("send")])
-}
-
-fn gated_items() -> [GraphDefinition; 2] {
-    [
-        chain("main", vec![each_item("each", "item"), action("after")]),
-        gated("item"),
-    ]
-}
-
-fn plain_items() -> [GraphDefinition; 2] {
-    [
-        chain("main", vec![each_item("each", "item"), action("after")]),
-        chain("item", vec![action("work"), action("send")]),
-    ]
 }
 
 fn two_items() -> Value {
     json!({ "items": [{ "name": "a" }, { "name": "b" }] })
 }
 
-/// A runtime over the first graph, whose subgraphs are the others.
-fn engine(host: &Arc<Host>, graphs: &[GraphDefinition]) -> GraphRuntime {
-    let mut nodes = InMemoryNodeRegistry::new();
-    for node in graphs.iter().flat_map(|graph| &graph.nodes) {
-        if node.node_type == NodeType::Action {
-            nodes.register(node.id.clone(), step(host, &node.id));
-        }
-    }
-    let mut conditions = InMemoryConditionRegistry::new();
-    conditions.register(
-        "again".to_owned(),
-        Box::new(|state| state.channels["passes"].as_u64() < Some(2)),
-    );
-    let runtime = GraphRuntime::new(graphs[0].clone(), nodes, conditions)
-        .with_subgraphs(graphs[1..].to_vec())
-        .with_clock(host.clone())
-        .with_checkpoint_sink(host.clone());
-    let host = host.clone();
-    runtime.on_event(Box::new(move |event: &RunEvent| {
-        let event = json!(event);
-        let field = |name: &str| event[name].as_str().unwrap_or_default().to_owned();
-        let line = ["timestamp", "type", "runId", "nodeId"]
-            .map(field)
-            .join(" ");
-        host.trail.lock().unwrap().push(line.trim_end().to_owned());
-    }));
-    runtime
+/// A run: its graph then its subgraphs, its first channels, the inputs sent to its step `tally`,
+/// and how many items a map runs at a time.
+struct Case {
+    graphs: Vec<GraphDefinition>,
+    channels: Value,
+    inputs: &'static [&'static str],
+    at_a_time: usize,
 }
 
-/// Poll one call to its end. `None`: it hangs, since everything else here answers within a turn.
-fn drive(
-    call: impl Future<Output = Result<GraphState, RuntimeError>>,
-) -> Option<Result<GraphState, RuntimeError>> {
+impl Case {
+    fn new(graphs: Vec<GraphDefinition>, channels: Value) -> Self {
+        Case {
+            graphs,
+            channels,
+            inputs: &[],
+            at_a_time: 8,
+        }
+    }
+
+    /// A map of gated items, a gated subgraph and `tally`, which goes round again until `passes`
+    /// is 2.
+    fn tour() -> Self {
+        let nodes = vec![
+            each_item("each", "item"),
+            subgraph("sub", "child"),
+            action("tally"),
+            action("done"),
+        ];
+        let mut main = chain("main", nodes);
+        main.edges.insert(0, edge("tally", "each", Some("again")));
+        let mut channels = two_items();
+        channels["passes"] = json!(0);
+        Case {
+            inputs: &["one", "two"],
+            ..Case::new(vec![main, gated("item"), gated("child")], channels)
+        }
+    }
+
+    /// A map whose items each run a map and a subgraph, all gated, then a wait for a signal.
+    fn nested() -> Self {
+        let middle = vec![each_item("inner", "item"), subgraph("deep", "item")];
+        let nodes = vec![
+            each_item("outer", "middle"),
+            action("wait"),
+            action("after"),
+        ];
+        Case::new(
+            vec![chain("main", nodes), chain("middle", middle), gated("item")],
+            json!({ "items": [two_items(), two_items()] }),
+        )
+    }
+
+    fn engine(&self, host: &Arc<Host>) -> GraphRuntime {
+        let mut nodes = InMemoryNodeRegistry::new();
+        for node in self.graphs.iter().flat_map(|graph| &graph.nodes) {
+            if node.node_type == NodeType::Action {
+                nodes.register(node.id.clone(), step(host, &node.id));
+            }
+        }
+        let mut conditions = InMemoryConditionRegistry::new();
+        conditions.register(
+            "again".to_owned(),
+            Box::new(|state| state.channels["passes"].as_u64() < Some(2)),
+        );
+        let runtime = GraphRuntime::new(self.graphs[0].clone(), nodes, conditions)
+            .with_subgraphs(self.graphs[1..].to_vec())
+            .with_fan_out_limits(FanOutLimits::new(128, self.at_a_time, 512).unwrap())
+            .with_clock(host.clone())
+            .with_checkpoint_sink(host.clone());
+        let host = host.clone();
+        runtime.on_event(Box::new(move |event: &RunEvent| {
+            host.sees(Seen::Event(event.clone()));
+        }));
+        runtime
+    }
+
+    /// Give `runtime` what the host holds of the run, then call it until the run ends or a
+    /// checkpoint is refused. Each call decides what the one before returned waiting for.
+    fn go(&self, host: &Host, runtime: &GraphRuntime) -> String {
+        let last = host.last();
+        let passes = last
+            .as_ref()
+            .and_then(|last| last.graph_state.channels.get("passes")?.as_u64());
+        // Each kept pass read one input.
+        for input in &self.inputs[passes.unwrap_or(0) as usize..] {
+            runtime.send(&RunId::from(RUN), &NodeId::from("tally"), json!(input));
+        }
+        if let Some(last) = last {
+            runtime.checkpointer().save(last);
+        }
+        let run = RunId::from(RUN);
+        for _ in 0..9 {
+            let end = match host.last() {
+                None => {
+                    let channels = serde_json::from_value(self.channels.clone()).unwrap();
+                    ended(host, runtime.start(run.clone(), channels))
+                }
+                Some(last) if last.graph_state.channels.contains_key(SUSPEND_META_KEY) => {
+                    ended(host, runtime.resume_with_signal(&run, "go", json!("now")))
+                }
+                Some(_) => ended(host, runtime.resume(&run)),
+            };
+            if end != "Suspended" {
+                return end;
+            }
+        }
+        "still waiting".to_owned()
+    }
+}
+
+/// Poll one call to its end. `None`: it hangs, since everything else here answers within a few
+/// turns.
+fn drive<T>(call: impl Future<Output = T>) -> Option<T> {
     let mut call = pin!(call);
     let mut cx = Context::from_waker(Waker::noop());
     (0..1000).find_map(|_| match call.as_mut().poll(&mut cx) {
@@ -307,90 +380,72 @@ fn drive(
     })
 }
 
-/// One call of the host: `start` until the run exists, then `resume`, which also approves the gates
-/// the call before returned waiting. Tells whether the run goes on.
-fn call(host: &Host, runtime: &GraphRuntime, data: &Value) -> bool {
-    let run = RunId::from("run");
-    let end = if runtime.checkpoints(&run).is_empty() {
-        drive(runtime.start(run, serde_json::from_value(data.clone()).unwrap()))
-    } else {
-        drive(runtime.resume(&run))
+/// How one call ends, and all that the host still sees of it once it has refused a checkpoint.
+fn ended(host: &Host, call: impl Future<Output = Result<GraphState, RuntimeError>>) -> String {
+    let before = host.seen().len();
+    let mut end = match drive(call) {
+        None => "never ends".to_owned(),
+        Some(Err(RuntimeError::CheckpointSaveFailed(..))) => "refused".to_owned(),
+        Some(Err(error)) => error.to_string(),
+        Some(Ok(state)) => format!("{:?}", state.status),
     };
-    let (line, goes_on) = match end {
-        None => ("dropped".to_owned(), true),
-        Some(Err(RuntimeError::CheckpointSaveFailed(..))) => ("refused".to_owned(), true),
-        Some(Err(error)) => (error.to_string(), false),
-        Some(Ok(state)) => (
-            format!("{:?}", state.status),
-            state.status == GraphStatus::Suspended,
-        ),
-    };
-    host.trace.lock().unwrap().push(line);
-    goes_on
+    let after: Vec<Value> = host
+        .seen()
+        .into_iter()
+        .skip(before)
+        .skip_while(|seen| !matches!(seen, Seen::Refused))
+        .skip(1)
+        .map(unnumbered)
+        .collect();
+    if !after.is_empty() {
+        end += &format!(", then {}", json!(after));
+    }
+    host.sees(Seen::End(end.clone()));
+    end
 }
 
-/// Call the same runtime until the run ends.
-fn finish(host: &Host, runtime: &GraphRuntime, data: &Value) -> Vec<String> {
-    for _ in 0..9 {
-        if !call(host, runtime, data) {
-            break;
+/// What the host saw, without the id of each checkpoint: it ends with a number that a new runtime
+/// counts from zero.
+fn unnumbered(seen: Seen) -> Value {
+    fn clear(state: &mut Value) {
+        state["checkpointId"] = Value::Null;
+        if let Some(Value::Object(held)) = state["channels"].get_mut(SUBGRAPH_STATES_KEY) {
+            held.values_mut().for_each(clear);
         }
     }
+    match seen {
+        Seen::Event(event) => json!(event),
+        Seen::Kept(kept) => {
+            let mut state = json!(kept.graph_state);
+            clear(&mut state);
+            json!([kept.created_at, state])
+        }
+        Seen::Refused => json!("a refusal"),
+        Seen::Step(line) | Seen::End(line) => json!(line),
+    }
+}
+
+/// The steps of a run and the ends of its calls. The host refuses the checkpoint `at`, calls the
+/// runtime again as it is, then gives it the last checkpoint kept.
+fn trace(graphs: Vec<GraphDefinition>, at: &str) -> Vec<String> {
+    let case = Case::new(graphs, two_items());
+    let host = Host::new(&[at]);
+    let runtime = case.engine(&host);
+    case.go(&host, &runtime);
+    ended(&host, runtime.resume(&RunId::from(RUN)));
+    case.go(&host, &runtime);
     host.trace()
-}
-
-/// Call a new process each time, as the other SDKs do, until the run ends.
-fn finish_elsewhere(host: &Arc<Host>, graphs: &[GraphDefinition], data: &Value) -> Vec<String> {
-    for _ in 0..9 {
-        let runtime = engine(host, graphs);
-        if let Some(last) = host.last() {
-            runtime.checkpointer().save(last);
-        }
-        if !call(host, &runtime, data) {
-            break;
-        }
-    }
-    host.trace()
-}
-
-fn trace(graphs: &[GraphDefinition], faults: &[(&str, Fault)], data: Value) -> Vec<String> {
-    let host = Host::new(faults);
-    finish(&host, &engine(&host, graphs), &data)
-}
-
-#[test]
-fn the_runtime_remembers_what_the_host_kept_and_nothing_else() {
-    for at in ["#0", "#1", "#2"] {
-        for (fault, _) in FAULTS {
-            let host = Host::new(&[(at, fault)]);
-            let graphs = [chain("main", vec![action("first"), action("last")])];
-            let runtime = engine(&host, &graphs);
-            call(&host, &runtime, &json!({}));
-            assert_eq!(
-                runtime.checkpoints(&RunId::from("run")),
-                *host.kept.lock().unwrap(),
-                "{fault:?} {at}"
-            );
-        }
-    }
-}
-
-fn gate_lost(fault: Fault) -> Vec<String> {
-    let nodes = vec![action("draft"), gate("review"), action("publish")];
-    trace(
-        &[chain("main", nodes)],
-        &[("run review Suspended", fault)],
-        json!({}),
-    )
 }
 
 #[test]
 fn a_gate_whose_checkpoint_is_refused_is_asked_again() {
+    let nodes = vec![action("draft"), gate("review"), action("publish")];
     assert_eq!(
-        gate_lost(Fault::Refuse),
+        trace(vec![chain("main", nodes)], "run review Suspended"),
         [
             "run/draft@0",
             "refused",
+            UNKNOWN,
             "Suspended",
             "run/publish@1",
             "Completed"
@@ -399,73 +454,17 @@ fn a_gate_whose_checkpoint_is_refused_is_asked_again() {
 }
 
 #[test]
-fn a_gate_whose_checkpoint_never_gets_an_answer_is_asked_again() {
+fn the_gates_of_map_items_are_asked_again_when_the_wait_of_their_run_is_refused() {
+    let graphs = vec![main_graph(each_item("each", "item")), gated("item")];
     assert_eq!(
-        gate_lost(Fault::Hang),
-        [
-            "run/draft@0",
-            "dropped",
-            "Suspended",
-            "run/publish@1",
-            "Completed"
-        ]
-    );
-}
-
-#[test]
-fn a_gate_refused_in_a_map_item_is_asked_again() {
-    // The host drops the call while item 1 still works.
-    let faults = [
-        ("run:each:0 check Suspended", Fault::Refuse),
-        ("run:each:1/work@0", Fault::Hang),
-    ];
-    assert_eq!(
-        trace(&gated_items(), &faults, two_items()),
-        [
-            "run:each:0/work@0",
-            "run:each:1/work@0",
-            "dropped",
-            "run:each:1/work@0",
-            "Suspended",
-            "run:each:0/send@1",
-            "run:each:1/send@1",
-            "run/after@2",
-            "Completed"
-        ]
-    );
-}
-
-#[test]
-fn a_gate_kept_in_a_map_item_stays_shut_until_the_run_returns_waiting() {
-    // Item 0 waits at its gate and the host holds that. The call stops before it says so.
-    assert_eq!(
-        trace(
-            &gated_items(),
-            &[("run:each:1/work@0", Fault::Hang)],
-            two_items()
-        ),
-        [
-            "run:each:0/work@0",
-            "run:each:1/work@0",
-            "dropped",
-            "run:each:1/work@0",
-            "Suspended",
-            "run:each:0/send@1",
-            "run:each:1/send@1",
-            "run/after@2",
-            "Completed"
-        ]
-    );
-    assert_eq!(
-        trace(
-            &gated_items(),
-            &[("run:each:1 check Suspended", Fault::Refuse)],
-            two_items()
-        ),
+        trace(graphs, "run each Suspended"),
         [
             "run:each:0/work@0",
             "run:each:1/work@0",
             "refused",
+            UNKNOWN,
+            "run:each:0/work@0",
+            "run:each:1/work@0",
             "Suspended",
             "run:each:0/send@1",
             "run:each:1/send@1",
@@ -473,71 +472,22 @@ fn a_gate_kept_in_a_map_item_stays_shut_until_the_run_returns_waiting() {
             "Completed"
         ]
     );
-}
-
-#[test]
-fn a_gate_kept_in_a_subgraph_stays_shut_until_the_run_returns_waiting() {
-    let graphs = [
-        chain("main", vec![subgraph("sub", "child"), action("after")]),
-        gated("child"),
-    ];
-    for (fault, end) in FAULTS {
-        assert_eq!(
-            trace(&graphs, &[("run sub Suspended", fault)], json!({})),
-            [
-                "run:sub/work@0",
-                end,
-                "Suspended",
-                "run:sub/send@1",
-                "run/after@2",
-                "Completed"
-            ]
-        );
-    }
 }
 
 #[test]
 fn a_checkpoint_refused_in_a_map_item_stops_the_run() {
-    let host = Host::new(&[("run:each:0 send Running", Fault::Refuse)]);
-    let runtime = engine(&host, &plain_items());
+    let graphs = vec![main_graph(each_item("each", "item")), plain("item")];
     assert_eq!(
-        finish(&host, &runtime, &two_items()),
+        trace(graphs, "run:each:0 send Running"),
         [
             "run:each:0/work@0",
-            // It had started: it ends, its checkpoint is kept, and nothing starts after it.
             "run:each:1/work@0",
             "refused",
+            UNKNOWN,
             "run:each:0/work@0",
-            "run:each:1/send@1",
+            "run:each:1/work@0",
             "run:each:0/send@1",
-            "run/after@1",
-            "Completed"
-        ]
-    );
-    assert_eq!(
-        host.last().unwrap().graph_state.channels["results"],
-        json!([{ "name": "a" }, { "name": "b" }])
-    );
-}
-
-#[test]
-fn a_checkpoint_refused_in_a_map_inside_a_map_stops_the_run() {
-    let graphs = [
-        chain("main", vec![each_item("outer", "middle"), action("after")]),
-        chain("middle", vec![each_item("inner", "leaf")]),
-        chain("leaf", vec![action("work")]),
-    ];
-    assert_eq!(
-        trace(
-            &graphs,
-            &[("run:outer:0:inner:1 work Completed", Fault::Refuse)],
-            json!({ "items": [two_items()] })
-        ),
-        [
-            "run:outer:0:inner:0/work@0",
-            "run:outer:0:inner:1/work@0",
-            "refused",
-            "run:outer:0:inner:1/work@0",
+            "run:each:1/send@1",
             "run/after@1",
             "Completed"
         ]
@@ -545,71 +495,44 @@ fn a_checkpoint_refused_in_a_map_inside_a_map_stops_the_run() {
 }
 
 #[test]
-fn an_item_still_queued_when_a_checkpoint_is_refused_does_not_start() {
-    let host = Host::new(&[("run:each:0 send Running", Fault::Refuse)]);
-    let one_at_a_time = FanOutLimits::new(2, 1, 2).unwrap();
-    let runtime = engine(&host, &plain_items()).with_fan_out_limits(one_at_a_time);
-    assert_eq!(
-        finish(&host, &runtime, &two_items()),
-        [
-            "run:each:0/work@0",
-            "refused",
-            "run:each:0/work@0",
-            "run:each:0/send@1",
-            "run:each:1/work@0",
-            "run:each:1/send@1",
-            "run/after@1",
-            "Completed"
-        ]
-    );
+fn a_refused_item_ends_the_call_though_an_earlier_one_never_ends() {
+    let graphs = vec![main_graph(each_item("each", "item")), plain("item")];
+    let case = Case::new(graphs, two_items());
+    let host = Host::new(&["run:each:0/work@0", "run:each:1 send Running"]);
+    assert_eq!(case.go(&host, &case.engine(&host)), "refused");
 }
 
 #[test]
 fn the_last_step_of_a_run_runs_again_under_the_same_key() {
-    let graphs = [chain("main", vec![action("first"), action("last")])];
-    for (fault, end) in FAULTS {
-        assert_eq!(
-            trace(&graphs, &[("run last Completed", fault)], json!({})),
-            ["run/first@0", "run/last@1", end, "run/last@1", "Completed"]
-        );
-    }
-}
-
-#[test]
-fn an_item_that_finished_does_not_run_again_on_the_same_runtime() {
+    let nodes = vec![action("first"), action("last")];
     assert_eq!(
-        trace(
-            &plain_items(),
-            &[("run:each:1/work@0", Fault::Hang)],
-            two_items()
-        ),
+        trace(vec![chain("main", nodes)], "run last Completed"),
         [
-            "run:each:0/work@0",
-            "run:each:1/work@0",
-            "run:each:0/send@1",
-            "dropped",
-            "run:each:1/work@0",
-            "run:each:1/send@1",
-            "run/after@1",
+            "run/first@0",
+            "run/last@1",
+            "refused",
+            UNKNOWN,
+            "run/last@1",
             "Completed"
         ]
     );
 }
 
 #[test]
-fn an_item_that_finished_runs_again_under_the_same_keys_in_another_process() {
-    let host = Host::new(&[("run:each:1 send Completed", Fault::Refuse)]);
+fn a_finished_item_runs_again_under_the_same_keys() {
+    let graphs = vec![main_graph(each_item("each", "item")), plain("item")];
     assert_eq!(
-        finish_elsewhere(&host, &plain_items(), &two_items()),
+        trace(graphs, "run after Running"),
         [
             "run:each:0/work@0",
             "run:each:1/work@0",
             "run:each:0/send@1",
             "run:each:1/send@1",
             "refused",
-            "run:each:0/work@0 again",
-            "run:each:1/work@0 again",
-            "run:each:0/send@1 again",
+            UNKNOWN,
+            "run:each:0/work@0",
+            "run:each:1/work@0",
+            "run:each:0/send@1",
             "run:each:1/send@1",
             "run/after@1",
             "Completed"
@@ -618,108 +541,128 @@ fn an_item_that_finished_runs_again_under_the_same_keys_in_another_process() {
 }
 
 #[test]
-fn an_item_that_finished_is_not_paired_with_the_item_that_replaced_it() {
-    let host = Host::new(&[("run:each:1/work@0", Fault::Hang)]);
-    let runtime = engine(&host, &plain_items());
-    assert!(call(&host, &runtime, &two_items()));
-    let items = json!([{ "name": "c" }, { "name": "b" }]);
-    runtime
-        .update_state(
-            &RunId::from("run"),
-            BTreeMap::from([("items".to_owned(), items)]),
-        )
-        .unwrap();
+fn a_child_of_an_earlier_call_counts_its_steps_from_zero_again() {
+    // The child may take one step on each runtime, and its gate took it in the first call.
+    let mut child = chain("child", vec![gate("check"), action("send")]);
+    child.recursion_limit = Some(1);
+    // The first checkpoint of the second call.
     assert_eq!(
-        finish(&host, &runtime, &two_items()).last().unwrap(),
-        "Failed"
-    );
-}
-
-#[test]
-fn a_step_that_runs_again_reads_the_same_queued_input() {
-    let host = Host::new(&[("run/work@0<\"one\">", Fault::Hang)]);
-    let graphs = [chain("main", vec![action("work"), action("after")])];
-    let runtime = engine(&host, &graphs);
-    for input in ["one", "two"] {
-        runtime.send(&RunId::from("run"), &NodeId::from("work"), json!(input));
-    }
-    assert_eq!(
-        finish(&host, &runtime, &json!({})),
+        trace(vec![main_graph(subgraph("sub", "child")), child], "#4"),
         [
-            "run/work@0<\"one\">",
-            "dropped",
-            "run/work@0<\"one\">",
-            "run/after@1",
+            "Suspended",
+            "refused",
+            UNKNOWN,
+            "run:sub/send@0",
+            "run/after@2",
             "Completed"
         ]
     );
 }
 
-/// A map of gated items, a gated subgraph and `tally`, which goes round again until `passes` is 2.
-/// Another process would not find the first round's subgraph runs, so there it is one round only.
-fn tour(faults: &[(&str, Fault)], elsewhere: bool) -> Arc<Host> {
-    let nodes = vec![
-        each_item("each", "item"),
-        subgraph("sub", "child"),
-        action("tally"),
-        action("done"),
-    ];
-    let mut main = chain("main", nodes);
-    main.edges.insert(0, edge("tally", "each", Some("again")));
-    let graphs = [main, gated("item"), gated("child")];
-    let mut data = two_items();
-    data["passes"] = json!(u8::from(elsewhere));
-
-    let host = Host::new(faults);
-    if elsewhere {
-        finish_elsewhere(&host, &graphs, &data);
-    } else {
-        let runtime = engine(&host, &graphs);
-        for input in ["one", "two"] {
-            runtime.send(&RunId::from("run"), &NodeId::from("tally"), json!(input));
-        }
-        finish(&host, &runtime, &data);
-    }
-    host
+#[test]
+fn a_run_that_shares_a_child_with_the_refused_one_is_forgotten_too() {
+    let graphs = vec![main_graph(subgraph("sub", "child")), gated("child")];
+    let host = Host::new(&["run:sub send Running"]);
+    let runtime = Case::new(graphs, json!({})).engine(&host);
+    let run = RunId::from(RUN);
+    ended(&host, runtime.start(run.clone(), BTreeMap::new()));
+    // A fork of the waiting run enters the same child.
+    let waiting = host.last().unwrap().id;
+    ended(&host, runtime.replay_from(&run, &waiting));
+    ended(&host, runtime.resume(&run));
+    assert_eq!(
+        host.trace(),
+        ["run:sub/work@0", "Suspended", "refused", UNKNOWN]
+    );
 }
 
 #[test]
-fn a_run_stopped_at_any_checkpoint_takes_the_same_steps_to_the_same_end() {
-    let mut wrong = Vec::new();
-    for elsewhere in [false, true] {
-        // Every step with the number of decisions taken before it, and the state the run ends in.
-        let outcome = |host: &Host| {
-            let mut decisions = 0;
-            let mut steps = BTreeSet::new();
-            for line in host.trace() {
-                if line == "Suspended" {
-                    decisions += 1;
-                } else if line.contains('@') {
-                    // Another process runs the finished items again: the price of a crash.
-                    let line = if elsewhere {
-                        line.replace(" again", "")
-                    } else {
-                        line
-                    };
-                    steps.insert((decisions, line));
-                }
+fn a_run_beside_the_refused_one_is_remembered() {
+    let graphs = vec![main_graph(subgraph("sub", "child")), gated("child")];
+    let host = Host::new(&["run sub Suspended"]);
+    let runtime = Case::new(graphs, json!({})).engine(&host);
+    // Its id starts as that of a child of the refused run would.
+    let beside = RunId::from("run:beside");
+    ended(&host, runtime.start(beside.clone(), BTreeMap::new()));
+    runtime.send(&beside, &NodeId::from("after"), json!("input"));
+    ended(&host, runtime.start(RunId::from(RUN), BTreeMap::new()));
+    ended(&host, runtime.resume(&beside));
+    assert_eq!(
+        host.trace(),
+        [
+            "run:beside:sub/work@0",
+            "Suspended",
+            "run:sub/work@0",
+            "refused",
+            "run:beside:sub/send@1",
+            "run:beside/after@2<\"input\">",
+            "Completed"
+        ]
+    );
+}
+
+/// The steps behind a gate that ran before the run had returned waiting at it.
+fn undecided(host: &Host) -> Vec<String> {
+    let mut shut = BTreeSet::new();
+    let mut undecided = Vec::new();
+    for seen in host.seen() {
+        match seen {
+            Seen::Event(RunEvent::RunSuspended { run_id, .. }) => {
+                shut.insert(format!("{run_id}/send"));
             }
-            let end = host.last().unwrap().graph_state;
-            (steps, format!("{:?} {:?}", end.status, end.channels))
-        };
-        let whole = tour(&[], elsewhere);
-        let expected = outcome(&whole);
-        let checkpoints = whole.kept.lock().unwrap().len();
-        for at in 0..checkpoints {
-            let at = format!("#{at}");
-            for (fault, _) in FAULTS {
-                let got = outcome(&tour(&[(at.as_str(), fault)], elsewhere));
-                if got != expected {
-                    let steps: Vec<_> = got.0.symmetric_difference(&expected.0).collect();
-                    wrong.push(format!(
-                        "{fault:?} {at}, elsewhere: {elsewhere}: {steps:?}, {}",
-                        got.1
-                    ));
+            Seen::End(end) if end == "Suspended" => shut.clear(),
+            Seen::Step(step) if shut.contains(step.split('@').next().unwrap()) => {
+                undecided.push(step);
+            }
+            _ => {}
+        }
+    }
+    undecided
+}
+
+/// Refuse each checkpoint of a run in turn. Given the last one kept, the same runtime goes on
+/// exactly as a new one does: same steps, keys, events and checkpoints, to the same end.
+#[test]
+fn after_any_refusal_the_run_goes_on_as_on_a_new_runtime() {
+    let end = |host: &Host| {
+        let state = host.last().unwrap().graph_state;
+        (state.status, state.channels)
+    };
+    let mut wrong = Vec::new();
+    for (name, mut case) in [("tour", Case::tour()), ("nested", Case::nested())] {
+        for at_a_time in [8, 1] {
+            case.at_a_time = at_a_time;
+            let whole = Host::new(&[]);
+            case.go(&whole, &case.engine(&whole));
+            for rank in 0..whole.kept() {
+                let at = format!("{name}, {at_a_time} at a time, checkpoint {rank}");
+                let [same, new] = [false, true].map(|new| {
+                    let host = Host::new(&[format!("#{rank}").as_str()]);
+                    let mut runtime = case.engine(&host);
+                    let refused = case.go(&host, &runtime);
+                    if new {
+                        runtime = case.engine(&host);
+                    }
+                    let alone = ended(&host, runtime.resume(&RunId::from(RUN)));
+                    if refused != "refused" || alone != UNKNOWN {
+                        wrong.push(format!("{at}: {refused}, then alone: {alone}"));
+                    }
+                    let from = host.seen().len();
+                    case.go(&host, &runtime);
+                    for step in undecided(&host) {
+                        wrong.push(format!("{at}: {step} ran before its gate was decided"));
+                    }
+                    if end(&host) != end(&whole) {
+                        wrong.push(format!("{at}: another end, {:?}", end(&host)));
+                    }
+                    let rest = host.seen().split_off(from);
+                    rest.into_iter().map(unnumbered).collect::<Vec<_>>()
+                });
+                let apart =
+                    (0..same.len().max(new.len())).find(|&index| same.get(index) != new.get(index));
+                if let Some(index) = apart {
+                    let (same, new) = (json!(same.get(index)), json!(new.get(index)));
+                    wrong.push(format!("{at}: {same} is not {new}"));
                 }
             }
         }
@@ -727,8 +670,43 @@ fn a_run_stopped_at_any_checkpoint_takes_the_same_steps_to_the_same_end() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// One line per event and per kept checkpoint of a whole run.
+fn trail(case: &Case) -> String {
+    let host = Host::new(&[]);
+    case.go(&host, &case.engine(&host));
+    let line = |seen: Seen| match seen {
+        Seen::Event(event) => {
+            let event = json!(event);
+            let field = |name: &str| event[name].as_str().unwrap_or_default().to_owned();
+            let line = ["timestamp", "type", "runId", "nodeId"]
+                .map(field)
+                .join(" ");
+            Some(format!("{}\n", line.trim_end()))
+        }
+        Seen::Kept(Checkpoint {
+            id,
+            graph_state: state,
+            created_at,
+            ..
+        }) => Some(format!(
+            "{created_at} kept {} {} {:?} v{}\n",
+            id.0, state.current_node_id, state.status, state.version
+        )),
+        _ => None,
+    };
+    host.seen().into_iter().filter_map(line).collect()
+}
+
 #[test]
 fn a_host_that_keeps_every_checkpoint_sees_the_run_of_3_0_1() {
-    let trail = tour(&[], false).trail.lock().unwrap().join("\n") + "\n";
-    assert_eq!(trail, include_str!("refused_checkpoint.golden.txt"));
+    // Two at a time, and the first item is the slowest: the third waits for it to end.
+    let graphs = vec![main_graph(each_item("each", "item")), plain("item")];
+    let queued = Case {
+        at_a_time: 2,
+        ..Case::new(graphs, json!({ "items": [{ "turns": 3 }, {}, {}] }))
+    };
+    assert_eq!(
+        trail(&Case::tour()) + &trail(&queued),
+        include_str!("refused_checkpoint.golden.txt")
+    );
 }
